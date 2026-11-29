@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { action, contract, tag } from "./contract";
+import { action, contract, scopeTag, tag } from "./contract";
 import { leases } from "./lease";
 import { EVOLUTION_INTERVAL, MAX_PROPOSALS, eventTypes, inspectEvents, proposalInput, proposalKey, type Proposal, type Request } from "./model";
 
@@ -46,7 +46,7 @@ const resultInput = z.object({
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     companionRoot: { type: "string", label: "Абсолютный путь к Companion", default: "" },
-    projectIds: { type: "string", label: "ID проектов через запятую (пусто: все)", default: "" },
+    project: { type: "project", label: "Проект Companion" },
     handoffDirectory: { type: "string", label: "Общий каталог с обёрткой Codex (необязательно)", default: "" },
   });
   const kv = bb.storage.kv;
@@ -60,6 +60,11 @@ export default async function plugin(bb: BbPluginApi) {
   const active = new Map<string, string>();
   let disposed = false;
   let evolutionJob: string | undefined;
+  let agentConfig = await settings.get();
+
+  function inScope(projectId: string, cfg: typeof agentConfig) {
+    return !disposed && Boolean(cfg.project) && cfg.project === projectId && isAbsolute(cfg.companionRoot);
+  }
 
   function serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
     const next = Promise.resolve(pending.get(id)).catch(() => {}).then(work);
@@ -97,10 +102,25 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function enabled(projectId: string) {
     const cfg = await settings.get();
-    const projects = cfg.projectIds.split(",").map(p => p.trim()).filter(Boolean);
-    return !disposed && isAbsolute(cfg.companionRoot) && (!projects.length || projects.includes(projectId)) ? cfg : null;
+    return inScope(projectId, cfg) ? cfg : null;
   }
-  async function send(id: string, job: Job, body: string) {
+  async function send(id: string, state: State, job: Job, cfg: typeof agentConfig, body: string) {
+    const thread = await threads.get({ threadId: id });
+    const stillInScope = async () => {
+      const current = await enabled(thread.projectId);
+      return !thread.archivedAt && current?.companionRoot === job.root && current.handoffDirectory === cfg.handoffDirectory;
+    };
+    if (!await stillInScope()) {
+      await discardWork(id, state, cfg.handoffDirectory);
+      return;
+    }
+    if (isAbsolute(cfg.handoffDirectory)) {
+      await carryLease(id, cfg.handoffDirectory, job.kind === "scan" ? state.pendingScan?.session : undefined);
+      if (!await stillInScope()) {
+        await discardWork(id, state, cfg.handoffDirectory);
+        return;
+      }
+    }
     const content = `COMPANION_JOB ${job.id}\n${body}`;
     return threads.send({
       threadId: id, mode: "start", originPluginId: bb.pluginId,
@@ -144,7 +164,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(contract, {
-    board_get: async ({ keys }) => Object.fromEntries(await Promise.all(keys.map(async id => [id, view(await read(id))]))),
+    board_get: async ({ keys }) => {
+      const cfg = await settings.get();
+      return Object.fromEntries(await Promise.all(keys.map(async id => {
+        const thread = cfg.project && isAbsolute(cfg.companionRoot)
+          ? await threads.get({ threadId: id }).catch(() => null) : null;
+        return [id, view(thread && !thread.archivedAt && inScope(thread.projectId, cfg) ? await read(id) : empty())];
+      })));
+    },
     board_action: ({ threadId: id, action: input }) => serialize(id, async () => {
       const thread = await threads.get({ threadId: id });
       const cfg = await enabled(thread.projectId);
@@ -181,8 +208,7 @@ export default async function plugin(bb: BbPluginApi) {
       state.job = job;
       await save(id, state);
       try {
-        await carryLease(id, cfg.handoffDirectory);
-        await send(id, job, [
+        await send(id, state, job, cfg, [
           "Пользователь выбрал предложения кнопкой «Применить». Не начинай менять файлы без проверки задания.",
           constraints(cfg.companionRoot),
           `Сначала вызови ${toolName} с phase=begin и jobId=${job.id}; если получишь отказ, остановись. Примени только пункты, возвращённые инструментом, и только в Companion.`,
@@ -197,6 +223,7 @@ export default async function plugin(bb: BbPluginApi) {
       return view(state);
     }),
   });
+  bb.agents.configure(({ project }) => ({ skills: [], tools: inScope(project.id, agentConfig) ? [toolName] : [] }));
 
   bb.agents.registerTool({
     name: toolName,
@@ -353,8 +380,7 @@ export default async function plugin(bb: BbPluginApi) {
       throw err;
     }
     try {
-      await carryLease(id, cfg.handoffDirectory, pending.session);
-      await send(id, job, [
+      await send(id, state, job, cfg, [
         "Служебная проверка Companion после основного ответа. Ничего не записывай.",
         `Сначала вызови ${toolName} с phase=begin и jobId=${job.id}; если получишь отказ, остановись. Используй путь root из ответа инструмента.`,
         constraints(),
@@ -380,11 +406,17 @@ export default async function plugin(bb: BbPluginApi) {
       if (!cfg || !isAbsolute(cfg.handoffDirectory)) return;
       const [start] = await threads.events.list({ threadId: thread.id, types: ["turn/started"], order: "desc", limit: "1" });
       if (start?.type !== "turn/started" || !start.data.providerThreadId) return;
-      if ((await threads.get({ threadId: thread.id })).status !== "active") return;
+      const current = await threads.get({ threadId: thread.id });
+      if (current.status !== "active" || current.archivedAt) return;
       const state = await read(thread.id);
       state.handoffSession = start.data.providerThreadId;
       state.handoffDirectory = cfg.handoffDirectory;
       await save(thread.id, state);
+      const currentConfig = await enabled(current.projectId);
+      if (currentConfig?.companionRoot !== cfg.companionRoot || currentConfig.handoffDirectory !== cfg.handoffDirectory) {
+        await clearHandoff(thread.id, state, cfg.handoffDirectory);
+        return;
+      }
       await lease.acquire(thread.id, start.data.providerThreadId, cfg.handoffDirectory);
       active.set(thread.id, start.data.providerThreadId);
     });
@@ -438,11 +470,18 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.events.on("thread.idle", ({ thread }) => serialize(thread.id, () => settle(thread.id)));
   bb.events.on("thread.failed", ({ thread }) => serialize(thread.id, async () => {
+    if (!outstanding.has(thread.id)) return;
     await clearHandoff(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
   }));
   bb.events.on("thread.archived", ({ thread }) => serialize(thread.id, async () => {
-    await discardWork(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
+    if (outstanding.has(thread.id)) {
+      await discardWork(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
+    }
+    if (inScope(thread.projectId, agentConfig)) bb.rpc.experimental_invalidate([tag(thread.id)]);
   }));
+  bb.events.on("thread.unarchived", ({ thread }) => {
+    if (inScope(thread.projectId, agentConfig)) bb.rpc.experimental_invalidate([tag(thread.id)]);
+  });
   bb.events.on("thread.deleted", ({ thread }) => serialize(thread.id, () => removeDeletedThread(thread.id)));
   async function reconcile(id: string) {
     let thread: Awaited<ReturnType<typeof threads.get>>;
@@ -482,6 +521,12 @@ export default async function plugin(bb: BbPluginApi) {
       .catch(() => {})
       .finally(() => { reconciling.delete(id); });
   }
+  settings.onChange((next, previous) => {
+    agentConfig = next;
+    if (next.project === previous.project && next.companionRoot === previous.companionRoot) return;
+    bb.rpc.experimental_invalidate([scopeTag]);
+    for (const id of outstanding) scheduleReconcile(id);
+  });
   for (const key of await kv.list("thread:")) {
     const id = key.slice("thread:".length);
     const state = await read(id);

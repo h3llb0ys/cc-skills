@@ -5,6 +5,7 @@ import { MAX_PROPOSALS, proposal } from "./model";
 
 const threadId = z.string().min(1).max(100);
 export const tag = (id: string) => `companion:${id}`;
+export const scopeTag = "companion:project";
 export const action = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("apply"), ids: z.array(z.string().uuid()).min(1).max(MAX_PROPOSALS) }),
   z.object({ kind: z.literal("remove"), id: z.string().uuid() }),
@@ -22,7 +23,7 @@ export const contract = defineRpcContract({
   board_get: {
     input: z.object({ keys: z.array(threadId).max(20) }),
     output: z.record(z.string(), board),
-    keyTags: id => [tag(id)],
+    keyTags: id => [tag(id), scopeTag],
   },
   board_action: {
     input: z.object({ threadId, action }),

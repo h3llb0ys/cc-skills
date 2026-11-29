@@ -22,17 +22,28 @@
 ## Установка
 
 Из каталога плагина: `npm ci --include=dev`, `bb plugin build .`,
-`bb plugin install .`. Затем укажи абсолютный путь к Companion:
+`bb plugin install .`. В настройках плагина выбери **Проект Companion** из списка
+проектов BB и укажи абсолютный путь к репозиторию Companion. Из CLI:
 
 ```sh
+bb plugin config companion set project proj_example
 bb plugin config companion set companionRoot /absolute/path/to/companion
 ```
 
-В `projectIds` можно указать ID через запятую. Пустое значение включает проверку
-во всех проектах BB. Без `companionRoot` проверки отключены. Для удалённого
-провайдера путь Companion должен быть доступен агенту на его машине.
+Без выбранного проекта или `companionRoot` проверки отключены. На каждой установке
+BB выбери свой проект. Плагин сравнивает ID, поэтому переименование проекта и
+работа из его worktree не влияют на фильтр. Старая настройка `projectIds` больше
+не используется. Для удалённого провайдера путь Companion должен быть доступен
+агенту на его машине.
+
+BB обновляет область проверок и карточек сразу. Список инструментов уже открытой
+сессии провайдера обновится при её следующем запуске.
 
 ## Передача проверки от Codex
+
+Чтобы хуки Companion срабатывали только в его репозитории, включи локальные
+определения в `<Companion>/.codex/hooks.json` и отключи глобальные определения
+Companion в Codex. Изменение набора хуков проверь в новой сессии Codex.
 
 Без передачи ответственности проверки в Codex выполняют существующие хуки.
 Плагин запускает автоматическую проверку в Codex только после подтверждения от
@@ -40,8 +51,8 @@ bb plugin config companion set companionRoot /absolute/path/to/companion
 
 Чтобы BB полностью брал проверку на себя, на общей локальной машине BB и Codex
 задать `handoffDirectory` (например, абсолютный путь к `tmp/bb-checkpoints`
-в Companion) и в вызове **Companion Stop** в глобальном и, если применимо, локальном
-`hooks.json` вставить перед существующей командой:
+в Companion) и в вызове **Companion Stop** в локальном
+`<Companion>/.codex/hooks.json` вставить перед существующей командой:
 
 ```text
 python3 /absolute/path/to/cc-skills/bb/companion/codex-hook.py /absolute/path/to/lease-directory <исходная команда>

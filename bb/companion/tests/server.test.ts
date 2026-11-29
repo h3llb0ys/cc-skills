@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import plugin from "../server";
-import { action, board } from "../contract";
+import { action, board, scopeTag, tag } from "../contract";
 import { type Event } from "../model";
 
 type Board = z.infer<typeof board>;
@@ -21,7 +21,9 @@ async function harness(providerId = "claude") {
   const storage = new Map<string, unknown>();
   const listeners = new Map<string, Handler>();
   let close: () => void | Promise<void> = () => {};
-  const config = { companionRoot: "/example/companion", projectIds: "", handoffDirectory: "" };
+  const config = { companionRoot: "/example/companion", project: "project" as string | undefined, handoffDirectory: "" };
+  let onChange!: (next: typeof config, prior: typeof config) => void;
+  let agentConfig!: (ctx: { project: { id: string } }) => { tools: string[] };
   let operations!: {
     board_action(args: { threadId: string; action: z.infer<typeof action> }): Promise<Board>;
     board_get(args: { keys: string[] }): Promise<Record<string, Board>>;
@@ -29,12 +31,16 @@ async function harness(providerId = "claude") {
   let tool!: { execute(args: object, context: object): Promise<string | { isError: boolean }> };
   const invalidated: string[][] = [];
   let onSend: (() => void) | undefined;
+  let onStoreJob: (() => void) | undefined;
   const api = {
     pluginId: "companion",
-    settings: { define: () => ({ get: async () => config }) },
+    settings: { define: () => ({ get: async () => ({ ...config }), onChange: (fn: typeof onChange) => { onChange = fn; } }) },
     storage: { kv: {
       get: async (key: string) => structuredClone(storage.get(key)),
-      set: async (key: string, value: unknown) => { storage.set(key, structuredClone(value)); },
+      set: async (key: string, value: unknown) => {
+        storage.set(key, structuredClone(value));
+        if ((value as { job?: unknown })?.job) onStoreJob?.();
+      },
       delete: async (key: string) => { storage.delete(key); },
       list: async (prefix: string) => [...storage.keys()].filter(key => key.startsWith(prefix)),
     }},
@@ -43,7 +49,7 @@ async function harness(providerId = "claude") {
       register: (_: unknown, handlers: typeof operations) => { operations = handlers; },
       experimental_invalidate(tags: string[]) { invalidated.push(tags); },
     },
-    agents: { registerTool: (item: typeof tool) => { tool = item; } },
+    agents: { registerTool: (item: typeof tool) => { tool = item; }, configure: (fn: typeof agentConfig) => { agentConfig = fn; } },
     onDispose: (hook: () => void) => { close = hook; },
     sdk: { threads: {
       get: async () => thread,
@@ -79,12 +85,72 @@ async function harness(providerId = "claude") {
   return {
     close: () => close(), config, event, idle, emit, jobId, tries, thread, storage, invalidated,
     setOnSend: (fn: (() => void) | undefined) => { onSend = fn; },
+    setOnStoreJob: (fn: () => void) => { onStoreJob = fn; },
+    selectProject(project: typeof config.project) {
+      const prior = { ...config };
+      config.project = project;
+      onChange({ ...config }, prior);
+    },
+    tools: (id: string) => agentConfig({ project: { id } }).tools,
     current: async () => (await operations.board_get({ keys: [thread.id] }))[thread.id],
     action: (input: z.infer<typeof action>) => operations.board_action({ threadId: thread.id, action: input }),
     result: (arg: object) => tool.execute({ proposals: [], appliedIds: [], phase: "finish", incomplete: false, ...arg },
       { threadId: thread.id, projectId: thread.projectId }),
   };
 }
+
+test("runs only in the selected BB project and hides its board after scope changes", async () => {
+  const h = await harness();
+  try {
+    await h.action({ kind: "add", text: "Предложение Companion" });
+    assert.equal((await h.current()).proposals.length, 1);
+    h.event("client/turn/requested", { requestId: "r", initiator: "user",
+      input: [{ type: "text", text: "Запомни важное правило для будущей работы" }] });
+    h.event("turn/input/accepted", { clientRequestId: "r" }, "main");
+    h.event("turn/completed", { status: "completed" }, "main");
+    assert.deepEqual(h.tools("project"), ["companion_checkpoint_result"]);
+    for (const project of [undefined, "other-project"]) {
+      h.selectProject(project);
+      assert.deepEqual(h.invalidated.at(-1), [scopeTag]);
+      assert.deepEqual(h.tools("project"), []);
+      await h.idle();
+      assert.equal(h.tries.length, 0);
+      assert.equal((await h.current()).proposals.length, 0);
+      await assert.rejects(h.action({ kind: "add", text: "Постороннее предложение" }), /выключен/);
+    }
+    h.selectProject("project");
+    assert.equal((await h.current()).proposals.length, 1);
+    h.thread.id = "outside";
+    h.thread.projectId = "other-project";
+    await h.emit("thread.archived");
+    assert.equal(h.storage.has("thread:outside"), false);
+  } finally { await h.close(); }
+});
+
+test("changing the project while persisting a job cancels it before dispatch", async () => {
+  const h = await harness();
+  try {
+    const { proposals: [proposal] } = await h.action({ kind: "add", text: "Сохрани это улучшение" });
+    h.setOnStoreJob(() => h.selectProject("other-project"));
+    await h.action({ kind: "apply", ids: [proposal.id] });
+    assert.equal(h.tries.length, 0);
+    h.selectProject("project");
+    const current = await h.current();
+    assert.deepEqual(current.applying, []);
+    assert.deepEqual(current.proposals, [proposal]);
+  } finally { await h.close(); }
+});
+
+test("archive and restore invalidate a board with no running job", async () => {
+  const h = await harness();
+  try {
+    await h.action({ kind: "add", text: "Предложение для треда" });
+    const before = h.invalidated.length;
+    await h.emit("thread.archived");
+    await h.emit("thread.unarchived");
+    assert.deepEqual(h.invalidated.slice(before), [[tag(h.thread.id)], [tag(h.thread.id)]]);
+  } finally { await h.close(); }
+});
 
 test("a long turn keeps its early correction; child and service completions do not launch another scan", async () => {
   const h = await harness();
