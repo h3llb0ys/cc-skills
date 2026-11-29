@@ -6,16 +6,19 @@ import { mountCompactRows } from '../lib/compact-rows';
 export function CompactRows() {
  const { values } = useSettings();
  const enabled = values?.compactRows === true;
- useEffect(() => enabled ? mountCompactRows(document) : undefined, [enabled]);
+ const firstKind = values?.badgeOrder === 'mr' ? 'mr' : 'jira';
+ useEffect(() => enabled ? mountCompactRows(document, { firstKind }) : undefined, [enabled, firstKind]);
  return null;
 }
 
 export function CompactRowsPreview() {
+ const { values } = useSettings();
+ const firstKind = values?.badgeOrder === 'mr' ? 'mr' : 'jira';
  const ref = useRef<HTMLDivElement>(null);
  useEffect(() => {
   const preview = ref.current;
-  return preview ? mountCompactRows(preview.ownerDocument, preview) : undefined;
- }, []);
+  return preview ? mountCompactRows(preview.ownerDocument, { preview, firstKind }) : undefined;
+ }, [firstKind]);
 
  return <div ref={ref} className="section-style-compact-preview">
   <div data-compact-preview-row style={{ width: '100%' }}>

@@ -11,7 +11,12 @@ export default function plugin(bb: BbPluginApi) {
  bb.settings.define({
   compactRows: {
    type: 'boolean', label: 'Компактные строки', default: false,
-   description: 'Шевроны слева, Jira и MR справа, остальные ссылки и worktree в меню строки.',
+   description: 'Один бейдж рядом с названием, несколько — группами под ним. Worktree и ветка в меню строки.',
+  },
+  badgeOrder: {
+   type: 'select', label: 'Порядок бейджей', options: ['jira', 'mr'], default: 'jira',
+   experimental_optionLabels: { jira: 'Сначала Jira, затем GitLab MR', mr: 'Сначала GitLab MR, затем Jira' },
+   description: 'Группа с более высоким приоритетом показывается первой в компактных строках.',
   },
  });
  let queue: Promise<unknown> = Promise.resolve();

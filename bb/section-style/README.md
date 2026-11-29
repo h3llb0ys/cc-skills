@@ -33,11 +33,13 @@ unmounted while scrolling keep their state.
 ## Compact thread rows
 
 Enable **Компактные строки** in the Section Style settings for the standard
-thread list. Native chevrons move to the left. Jira Thread Links and GitLab MR
-contribute their first visible link beside the title. Extra links and the
-Workspace Tools worktree or branch details go in the row menu. The count
-includes extra links. At narrow widths the row menu holds all links.
-The contributors retain their own visibility and color settings.
+thread list. Native chevrons move to the left. A single link stays beside the
+title. Two or more links form a dense second line, next to any native metadata
+such as the MR cycle status. **Порядок бейджей** chooses which group appears
+first (Jira by default). The row fits as many badges as its width allows.
+`+N` opens the remaining links and Workspace Tools details, while `···`
+opens workspace details when all links fit. Worktree and branch retain their
+configured colors.
 
 ## Installation
 

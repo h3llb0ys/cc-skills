@@ -15,3 +15,7 @@ sidebar provider, use that provider's own appearance controls.
 With Rail navigation and the standard Thread list, two buttons in the sidebar
 header collapse expanded thread branches or those branches and open groups.
 Both act on rows currently rendered by BB.
+
+In compact rows, one Jira or GitLab badge stays beside the title. Two or more
+go under it, grouped in the order selected under **Порядок бейджей**. The
+row menu shows overflow links and Workspace Tools worktree and branch details.
