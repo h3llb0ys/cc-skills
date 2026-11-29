@@ -3,7 +3,7 @@ import { useMemo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import * as Popover from "@radix-ui/react-popover";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
-import { defaults, labels, type Watch } from "../contract";
+import { defaults, labels, watchTitle, type Watch } from "../contract";
 import { useHeaderMode } from "../hooks/use-header-mode";
 import { useSidebarRows } from "../hooks/sidebar-rows";
 import { useSubscriptions } from "../hooks/use-subscriptions";
@@ -55,7 +55,7 @@ function SidebarSubscriptions({ mode }: { mode: HeaderMode }) {
   const rows = useSidebarRows();
   const byThread = useMemo(() => {
     const watches = (data?.watches ?? []).map(w => ({
-      ...w, name: w.title || w.channel || w.url,
+      ...w, name: watchTitle(w),
       problem: watchProblem(w) ||
         (!w.schedule ? "Расписание не включено" : undefined),
     }));

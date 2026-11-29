@@ -75,3 +75,23 @@ it("switches the thread preview and collapses the channel without hiding its sub
     expect(saved).toBe("off");
   } finally { view.lifecycle.unmount(); }
 });
+
+
+it("filters only active subscriptions waiting for the owner and displays aliases", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const row: Watch = { id: "a".repeat(20), chat: "thread1", owner: "p", title: "Исходный заголовок", alias: "Короткое имя",
+    kind: "thread", url: "https://mm.example/team/pl/a", interval: 5, rule: "QA", draft: false, timezone: "UTC",
+    status: "answer", until: null, push: null, schedule: "schedule", paused: false };
+  const view = renderSlot({ component: app.navPanels[0]!.experimental_sidebar! }, { subPath: "" }, {
+    rpc: { listLayout: () => "flat", list: () => ({ watches: [row,
+      { ...row, id: "b".repeat(20), alias: "На паузе", suspended: true }], colors: defaults }) },
+  });
+  try {
+    await view.findByText("Короткое имя");
+    fireEvent.click(view.getByRole("button", { name: "Ждут меня · 1" }));
+    expect(view.queryByText("На паузе")).toBeNull();
+    expect(view.getByText("Короткое имя")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Все · 2" }));
+    expect(view.getByText("На паузе")).toBeTruthy();
+  } finally { view.lifecycle.unmount(); }
+});

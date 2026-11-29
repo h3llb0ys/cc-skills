@@ -21,21 +21,28 @@ export type WatchSettings = z.infer<typeof settings>;
 export const watch = settings.extend({
   rule: z.string(), // Existing records with an empty rule can still be opened and edited.
   id, url, chat: z.string(), summary_thread: z.string().optional(), owner: z.string(), title: z.string().optional(),
+  alias: z.string().optional(), first_review_result: z.object({ at: z.number().int().nonnegative(), count: z.number().int().nonnegative(), question: z.boolean() }).optional(),
   kind: z.enum(["thread", "channel"]).default("thread"), channel: z.string().nullable().optional(),
   status: z.union([signal, z.literal("normal")]).default("normal"),
   delivery_problem: z.string().optional(),
   dispatch_problem: z.string().optional(),
   review_stage: z.enum(["queued", "reading", "reviewing"]).optional(),
-  latest_summary: z.object({ id: z.number().int().positive(), created: z.number().int(), opened: z.boolean().optional() }).optional(),
+  latest_summary: z.object({ id: z.number().int().positive(), created: z.number().int(), opened: z.boolean().optional(), has_draft: z.boolean().optional(),
+    thread: z.string().optional(), seq: z.number().int().positive().optional() }).optional(),
+  older_drafts: z.boolean().optional(),
   last_check_quiet: z.boolean().optional(),
   last_review_notified: z.boolean().optional(),
   processing_pending: z.boolean().optional(),
   last_processed_at: z.number().int().nonnegative().optional(),
   last_checked_at: z.number().int().nonnegative().optional(),
   schedule: z.string().nullable(), setup_pending: z.boolean().optional(), suspended: z.boolean().optional(), paused: z.boolean(), timezone: z.string(),
-  push_problem: z.string().optional(), source_problem: z.string().optional(), source_link_blocked: z.boolean().optional(),
+  push_problem: z.string().optional(), source_problem: z.string().optional(),
+  connection_issue: z.enum(["server", "configuration", "expired"]).optional(), source_link_blocked: z.boolean().optional(),
 });
 export type Watch = z.infer<typeof watch>;
+export function watchTitle(w: Pick<Watch, "alias" | "title" | "channel" | "url">) {
+  return w.alias || w.title || w.channel || w.url;
+}
 export const palette = z.object({ answer: color.nullable(), attention: color.nullable(), resolved: color.nullable() });
 const credentials = z.object({ url: z.string().max(4096), cookie: z.string().max(65536) });
 const connectionState = z.object({
@@ -64,14 +71,21 @@ export const contract = defineRpcContract({
   setListLayout: { input: z.enum(listLayouts), output: z.null() },
   headerMode: { input: z.null(), output: z.enum(headerModes), tags: () => ["header-mode"] },
   setHeaderMode: { input: z.enum(headerModes), output: z.null() },
-  board: { input: z.object({ answer: offset, attention: offset, resolved: offset, chat: thread.optional() }), output: z.record(signal, section) },
+  board: { input: z.object({ answer: offset, attention: offset, resolved: offset, chat: thread.optional(), handled: z.boolean().optional() }), output: z.record(signal, section) },
+  findWatches: { input: z.object({ url, revision: offset }), output: z.array(z.object({
+    id, chat: thread, interval: z.number(), draft: z.boolean(), suspended: z.boolean(), setup_pending: z.boolean().optional(), ended: z.boolean().optional(),
+  })) },
+  renameWatch: { input: z.object({ id, alias: z.string().trim().max(80) }), output: z.null() },
+  setHandled: { input: z.object({ id: cursor, revision: cursor, handled: z.boolean() }), output: z.null() },
   readCard: { input: z.object({ id: cursor, revision: cursor }), output: z.null() },
   setPaused: { input: z.object({ id, suspended: z.boolean() }), output: z.null() },
   check: { input: z.object({ id }), output: z.object({
     outcome: z.enum(["busy", "reviewing", "quiet", "failed"]), problem: z.string().optional() }) },
-  inbox: { input: z.object({ chat: thread, before: cursor.optional() }), output: z.object({
+  inbox: { input: z.object({ chat: thread, before: cursor.optional(), watch: id.optional() }), output: z.object({
     rows: z.array(summary), latest: summary.nullable(), unread: z.number(), more: z.boolean(), child: z.string().nullable(),
   }) },
+  summaryLink: { input: z.object({ chat: thread, id: cursor }),
+    output: z.object({ link: z.object({ thread, seq: cursor }).nullable() }) },
   openSummary: { input: z.object({ chat: thread, id: cursor }), output: summary.extend({ body: z.string(), draft: z.string() }) },
   sourceServer: { input: z.null(), output: z.string(), tags: () => ["connection"] },
   connection: { input: z.null(), output: connectionState, tags: () => ["connection"] },

@@ -9,6 +9,9 @@ const sdk = vi.hoisted(() => ({
   targets: [] as string[],
 }));
 vi.mock("@get-bb/plugin-sdk/app", () => ({
+  useRealtime: () => {},
+  useBbNavigate: () => ({}),
+  experimental_useRpcQuery: () => ({}),
   useRpc: () => ({ call: sdk.call }),
   useBbContext: () => ({ threadId: "bound" }),
   experimental_useSidebarThreads: () => ({

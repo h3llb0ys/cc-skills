@@ -355,6 +355,7 @@ it("opens the board first, keeps read questions active and copies the edited rep
   try {
     const href = item.url.replace("https:", "mattermost:");
     expect((await view.findByRole("link", { name: item.headline })).getAttribute("href")).toBe(href);
+    fireEvent.click(view.getByLabelText("Раскрыть подробности"));
     fireEvent.keyDown(view.getByLabelText("Выбрать, где открыть: " + item.headline), { key: "Enter" });
     expect((await view.findByRole("menuitem", { name: "В браузере" })).getAttribute("href")).toBe(item.url);
     fireEvent.keyDown(view.getByRole("menu"), { key: "Escape" });
@@ -692,5 +693,178 @@ it("keeps an open draft while the watch receives another summary", async () => {
     await view.behavior.emitRealtime("changed", {});
     expect((view.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Моя правка");
     expect(view.getByText("Первый вопрос")).toBeTruthy();
+  } finally { view.lifecycle.unmount(); }
+});
+
+
+it("moves a question between active and handled without treating it as resolved", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const item = { id: 42, revision: 2, url: "https://mm.example/team/pl/abc", headline: "Подтвердить дату",
+    body: "Детали вопроса", draft: "", author: "", opened: false, source: "#qa", updated: 1800000000, chat: "target" };
+  const empty = { total: 0, rows: [] };
+  let handled = false;
+  const update = vi.fn(input => { handled = contract.setHandled.input.parse(input).handled; return null; });
+  const view = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: {
+    board: input => ({
+      answer: !!contract.board.input.parse(input).handled === handled ? { rows: [item], total: 1 } : empty,
+      attention: empty, resolved: empty,
+    }), setHandled: update,
+  } });
+  try {
+    await view.findByText(item.headline);
+    expect(view.getByText(item.body).closest("[hidden]")).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Отметить разобранным" }));
+    await waitFor(() => expect(view.queryByText(item.headline)).toBeNull());
+    expect(update.mock.calls.at(-1)?.[0]).toEqual({ id: 42, revision: 2, handled: true });
+    fireEvent.click(view.getByRole("button", { name: "Разобранные" }));
+    fireEvent.click(await view.findByRole("button", { name: "Вернуть во входящие" }));
+    await waitFor(() => expect(view.queryByText(item.headline)).toBeNull());
+    fireEvent.click(view.getByRole("button", { name: "Активные" }));
+    await view.findByText("Ждут ответа");
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("shows an existing destination with an icon and allows another BB thread", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const targets = ["first", "second"].map(id => ({ id, displayTitle: "Тред " + id, projectId: "p",
+    environment: { id: "env" } } as ReturnType<typeof import("@get-bb/plugin-sdk/app").experimental_useSidebarThreads>["threads"][number]));
+  const create = vi.fn(() => null);
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, {
+    sidebarThreads: { threads: targets },
+    rpc: { findWatches: () => [{ id: "a".repeat(20), chat: "first", interval: 10, draft: true, suspended: false }],
+      create },
+  });
+  try {
+    fireEvent.click(view.getByRole("button", { name: "Добавить подписку" }));
+    fireEvent.change(view.getByLabelText("Ссылка на канал или ветку Mattermost"), { target: { value: "https://mm.example/team/pl/abc" } });
+    fireEvent.change(view.getByLabelText("Куда присылать"), { target: { value: "first" } });
+    const open = await view.findByRole("button", { name: "Открыть тред BB" });
+    expect(open.textContent).toBe("");
+    fireEvent.click(open);
+    expect(view.inspection.navigateCalls).toContainEqual({ method: "toThread", threadId: "first" });
+    const createButton = view.getByRole("button", { name: "Создать подписку" }) as HTMLButtonElement;
+    expect(createButton.disabled).toBe(true);
+    expect(view.getByText("Дополнительно", { exact: false }).closest("details")?.open).toBe(false);
+    fireEvent.change(view.getByLabelText("Куда присылать"), { target: { value: "second" } });
+    fireEvent.click(createButton);
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(view.inspection.rpcCalls.some(call => call.method === "create")).toBe(true);
+  } finally { view.lifecycle.unmount(); }
+});
+
+
+it("offers connection repair only for the configured Mattermost base", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const shared = { chat: "t", owner: "p", schedule: "job", interval: 5, rule: "QA", until: null, push: null,
+    paused: false, timezone: "UTC", source_problem: "Сессия Mattermost истекла. Проверьте cookie в настройках." };
+  const watches = ["old", "configured"].flatMap((base, baseIndex) => ["a", "b"].map((end, index) => ({
+    ...shared, id: String(baseIndex * 2 + index).repeat(20),
+    url: `https://mm.example/${base}/team/pl/${end.repeat(26)}`,
+  })));
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, { rpc: {
+    list: () => ({ watches, colors: { answer: null, attention: null, resolved: null } }),
+    sourceServer: () => "https://mm.example/configured",
+    connection: () => ({ url: "https://mm.example/saved", envUrl: "https://mm.example/configured", hasCookie: true }),
+  } });
+  try {
+    const repair = await view.findByText(/Настроить подключение/);
+    expect(view.getAllByText(/Сессия истекла · подписок: 2/)).toHaveLength(2);
+    expect(repair.getAttribute("title")).toBe("https://mm.example/configured");
+    expect(view.queryByText("Проверьте cookie в настройках.", { exact: false })).toBeNull();
+    expect((await view.findByLabelText("Адрес сервера Mattermost") as HTMLInputElement).value).toBe("https://mm.example/configured");
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("opens an older draft after a newer summary without a draft", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const watch = { id: "a".repeat(20), chat: "t", owner: "p", url: "https://mm.example/team/pl/a",
+    title: "QA", schedule: "job", interval: 5, rule: "QA", until: null, push: null, paused: false, timezone: "UTC",
+    older_drafts: true, latest_summary: { id: 2, created: 1800000000, has_draft: false } };
+  const summary = { id: 1, created: 1799999999, opened: 0, headline: "Первый вопрос", source: "QA",
+    status: "answer", url: watch.url };
+  const history = vi.fn(() => ({ rows: [summary], more: false, unread: 1, latest: summary, child: null }));
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, { rpc: {
+    list: () => ({ watches: [watch], colors: { answer: null, attention: null, resolved: null } }),
+    inbox: history,
+    openSummary: () => ({ ...summary, body: "Разбор", draft: "Сохранённый ответ" }),
+    summaryLink: () => ({ link: null }),
+  } });
+  try {
+    fireEvent.click(await view.findByText("Старые черновики"));
+    fireEvent.click(await view.findByRole("button", { name: /Первый вопрос/ }));
+    fireEvent.click(await view.findByText("Черновик ответа"));
+    expect((view.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Сохранённый ответ");
+    expect(view.inspection.rpcCalls.some(call => call.method === "summaryLink")).toBe(true);
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("keeps a second rename form open when the first save finishes", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const base = { chat: "t", owner: "p", url: "https://mm.example/team/pl/a", schedule: "job", interval: 5,
+    rule: "QA", until: null, push: null, paused: false, timezone: "UTC" };
+  let finish!: (value: null) => void;
+  const pending = new Promise<null>(resolve => { finish = resolve; });
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, { rpc: {
+    list: () => ({ watches: [{ ...base, id: "a".repeat(20), title: "Первый" }, { ...base, id: "b".repeat(20), title: "Второй" }],
+      colors: { answer: null, attention: null, resolved: null } }),
+    renameWatch: () => pending,
+  } });
+  async function rename(title: string, alias: string) {
+    fireEvent.keyDown(await view.findByRole("button", { name: "Действия: " + title }), { key: "Enter" });
+    fireEvent.click(await view.findByRole("menuitem", { name: "Переименовать для себя" }));
+    fireEvent.change(await view.findByLabelText("Имя в BB"), { target: { value: alias } });
+  }
+  try {
+    await rename("Первый", "Имя A");
+    fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await rename("Второй", "Имя B");
+    await act(async () => finish(null));
+    expect((view.getByLabelText("Имя в BB") as HTMLInputElement).value).toBe("Имя B");
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("restarts an in-flight duplicate lookup when connection settings change", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const target = { id: "first", displayTitle: "Первый", projectId: "p", environment: { id: "env" } } as
+    ReturnType<typeof import("@get-bb/plugin-sdk/app").experimental_useSidebarThreads>["threads"][number];
+  let rejectOld!: (cause: Error) => void;
+  const pending = new Promise<never>((_, reject) => { rejectOld = reject; });
+  const find = vi.fn((input: unknown) => contract.findWatches.input.parse(input).revision === 0 ? pending :
+    [{ id: "a".repeat(20), chat: "first", interval: 10, draft: true, suspended: false }]);
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, {
+    sidebarThreads: { threads: [target] }, rpc: { findWatches: find },
+  });
+  try {
+    fireEvent.click(view.getByRole("button", { name: "Добавить подписку" }));
+    fireEvent.change(view.getByLabelText("Ссылка на канал или ветку Mattermost"), { target: { value: "https://mm.example/team/pl/abc" } });
+    await waitFor(() => expect(find).toHaveBeenCalledTimes(1));
+    await view.behavior.emitRealtime("changed", {});
+    await view.findByRole("button", { name: "Открыть тред BB" });
+    await act(async () => rejectOld(new Error("Сессия истекла")));
+    expect(view.getByRole("button", { name: "Открыть тред BB" })).toBeTruthy();
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("does not leave an editor opened from the sidebar when a prior edit finishes", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  const panel = app.navPanels[0]!;
+  const Panel = panel.component;
+  const a = "a".repeat(20), b = "b".repeat(20);
+  const row = { chat: "t", owner: "p", url: "https://mm.example/team/pl/a", schedule: "job", interval: 5,
+    rule: "QA", until: null, push: null, paused: false, timezone: "UTC" };
+  let finish!: (value: null) => void;
+  const pending = new Promise<null>(resolve => { finish = resolve; });
+  const edit = vi.fn(() => pending);
+  const view = renderSlot(panel, { subPath: "edit/" + a }, { rpc: {
+    list: () => ({ watches: [{ ...row, id: a, interval: 5 }, { ...row, id: b, interval: 15 }],
+      colors: { answer: null, attention: null, resolved: null } }), edit,
+  } });
+  try {
+    fireEvent.click(await view.findByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(edit).toHaveBeenCalledTimes(1));
+    view.lifecycle.rerender(<Panel subPath={"edit/" + b} />);
+    await act(async () => finish(null));
+    expect(view.inspection.navigateCalls).toHaveLength(0);
+    expect((view.getByLabelText("Интервал, минуты") as HTMLInputElement).value).toBe("15");
   } finally { view.lifecycle.unmount(); }
 });

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
 import { contract } from "../contract";
 
-export function ConnectionSettings() {
+export function ConnectionSettings({ expectedUrl }: { expectedUrl?: string }) {
   const rpc = useRpc<typeof contract>();
   const connection = experimental_useRpcQuery({ contract, method: "connection", input: null });
   const [savedOverride, setSavedOverride] = useState<NonNullable<typeof connection.data> | null>(null);
@@ -18,7 +18,7 @@ export function ConnectionSettings() {
     }
   }, [connection.data, savedOverride]);
   const activeConnection = savedOverride ?? connection.data;
-  const url = editedUrl ?? activeConnection?.url ?? "";
+  const url = expectedUrl ?? editedUrl ?? activeConnection?.url ?? "";
   const reuse = !!activeConnection?.hasCookie && url.trim().replace(/\/+$/, "") === activeConnection.url;
   async function submit(action: "save" | "test") {
     setPending(action);
@@ -42,6 +42,8 @@ export function ConnectionSettings() {
   }
   if (connection.error && !activeConnection) return <div role="alert">Не удалось загрузить настройки подключения. <button onClick={() => void connection.refetch()}>Повторить</button></div>;
   if (!activeConnection) return <p>Загрузка настроек…</p>;
+  if (expectedUrl && (activeConnection.envUrl || activeConnection.url) && (activeConnection.envUrl || activeConnection.url) !== expectedUrl)
+    return <small>Сохранённое подключение относится к другому серверу.</small>;
   return <form className="mm-ui mm-sheet" onSubmit={e => { e.preventDefault(); void submit("save"); }}>
     {activeConnection.envUrl && (
       <p role="status">
@@ -54,7 +56,7 @@ export function ConnectionSettings() {
     )}
     {activeConnection.needsRepair && <p role="alert">Проверьте настройки подключения. Введите адрес сервера и cookie заново.</p>}
     <fieldset disabled={pending !== null} className="mm-fields">
-      <label className="wide">Адрес сервера Mattermost<input type="url" required value={url} placeholder="https://mattermost.example.org"
+      <label className="wide">Адрес сервера Mattermost<input type="url" required readOnly={!!expectedUrl} value={url} placeholder="https://mattermost.example.org"
         onChange={e => { setUrl(e.target.value); setMessage(""); setError(""); }} /></label>
       <label className="wide">Cookie<input type="password" autoComplete="new-password" spellCheck={false}
         placeholder={reuse ? "Сохранена · введите новую для замены" : "MMAUTHTOKEN=…"} value={cookie}

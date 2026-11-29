@@ -16,19 +16,19 @@ from urllib.parse import urlsplit
 
 import board
 import inbox
-from client import ApiError, AuthError, Client, ConfigError, IncompletePage, SiteMismatch, ordered, timestamp
+from client import ApiError, AuthError, Client, ConfigError, IncompletePage, SiteMismatch, mmid, ordered, timestamp
 
 
 class ChannelUnavailable(ValueError):
     pass
 
 
-CORE_TABLES = {"watches", "channel_scan_posts", "board_cards", "board_sources"}
+CORE_TABLES = {"watches", "channel_scan_posts", "board_cards", "board_sources", "watch_aliases"}
 
 
 def schema_ready(db):
     tables = {row[0] for row in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('watches', 'channel_scan_posts', 'board_cards', 'board_sources')"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('watches', 'channel_scan_posts', 'board_cards', 'board_sources', 'watch_aliases')"
     )}
     return CORE_TABLES.issubset(tables) and inbox.is_initialized(db) and board.is_initialized(db)
 
@@ -68,6 +68,7 @@ def connect(readonly=False):
         db.execute("CREATE TABLE IF NOT EXISTS watches (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS channel_scan_posts (
             watch TEXT NOT NULL, post TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(watch,post))""")
+        db.execute("CREATE TABLE IF NOT EXISTS watch_aliases (watch TEXT PRIMARY KEY, alias TEXT NOT NULL)")
         db.commit()
     except BaseException:
         if db.in_transaction:
@@ -104,7 +105,7 @@ def initial_review_pending(state):
 def public(state):
     data = {k: v for k, v in state.items()
             if k in ("id", "url", "platform", "chat", "owner", "interval", "rule", "push",
-                     "until", "next", "schedule", "setup_pending", "paused", "suspended", "timezone", "push_problem", "source_problem", "dispatch_problem", "delivery_problem", "last_checked_at", "last_processed_at", "last_check_quiet", "destination", "kind", "channel", "title", "draft", "status")}
+                     "until", "next", "schedule", "setup_pending", "paused", "suspended", "timezone", "push_problem", "source_problem", "connection_issue", "dispatch_problem", "delivery_problem", "last_checked_at", "last_processed_at", "last_check_quiet", "destination", "kind", "channel", "title", "first_review_result", "draft", "status")}
     data["processing_pending"] = not state["paused"] and not state.get("suspended") and bool(state.get("batch") or state.get("unprepared") or initial_review_pending(state))
     if state.get("channel_scan"):
         data["review_stage"] = "reading"
@@ -402,6 +403,8 @@ def prepare_batch(db, state, reminder_due):
         deadline = time.monotonic() + 20
         with outside_write_lock(db, state) as verify:
             client = Client(timeout=10) if scanning else Client()
+            if state["url"].rsplit("/", 3)[0] != client.base:
+                raise SiteMismatch("Ссылка относится к другому серверу Mattermost. Проверьте адрес в настройках подключения.")
             client.before_request = verify
             me = client.api("users/me")
             if scanning:
@@ -414,10 +417,12 @@ def prepare_batch(db, state, reminder_due):
                 # Resume from this page on the next scheduler heartbeat.
                 state["next"] = min(state["next"], int(time.time()) + 1)
                 state.pop("source_problem", None)
+                state.pop("connection_issue", None)
                 state.pop("source_link_blocked", None)
                 return False
         state["last_checked_at"] = int(time.time())
         state.pop("source_problem", None)
+        state.pop("connection_issue", None)
         state.pop("source_link_blocked", None)
         state["auth_notified"] = False
         current = versions(posts)
@@ -521,9 +526,16 @@ def tick(db, state, now, force=False):
                                             or (state.get("kind") == "channel" and isinstance(error, ApiError)
                                                 and error.status in (403, 404)))
             state["source_problem"] = str(error)
+            if isinstance(error, SiteMismatch):
+                state["connection_issue"] = "server"
+            elif isinstance(error, ConfigError):
+                state["connection_issue"] = "configuration"
+            else:
+                state.pop("connection_issue", None)
             return idle
         except AuthError:
             state["source_link_blocked"] = source_link_blocked(state)
+            state["connection_issue"] = "expired"
             state["source_problem"] = "Сессия Mattermost истекла. Проверьте cookie в настройках."
             if state["auth_notified"]:
                 return idle
@@ -579,7 +591,7 @@ def review(state, now):
     return result
 
 
-def notify(db, state, message, draft, headline, url, status_key):
+def notify(db, state, message, draft, headline, url, status_key, summary_id):
     labels = {"answer": "Ждут ответа", "attention": "Стоит посмотреть", "resolved": "Решено"}
     status = labels.get(status_key)
     heading = "Уведомление Mattermost" + (f" · {status}" if status else "")
@@ -588,15 +600,18 @@ def notify(db, state, message, draft, headline, url, status_key):
     if draft:
         body += "\n\nЧерновик ответа\n" + draft
     if state["platform"] == "bb":
+        marker = uuid.uuid4().hex if draft else ""
+        if marker:
+            body += f"\n\n<!-- mattermost-summary:{marker} -->"
         if state.get("destination") == "shared" and not state.get("auth"):
             with named_lock("chat", state["chat"]):
-                child = inbox.deliver_to_child(db, state, body, run)
+                child = inbox.deliver_to_child(db, state, body, run, summary_id, marker)
             if status_key == "answer":
                 # The full summary has already reached the child. A parent nudge
                 # must never cause it to be sent a second time.
                 return f"Ждут твоего ответа · {headline}\n{url}\nСводка: @thread:{child}"
             return None
-        run(["bb", "thread", "tell", state["chat"], "--mode", "queue", "--message-file", "-"], body)
+        inbox.send_summary(db, summary_id, state["chat"], marker, body, run)
     else:
         run(["orca", "orchestration", "send", "--to", "bot:" + state["owner"], "--chat", state["chat"],
              "--type", "handoff", "--subject", "Mattermost", "--body-file", "-"], body)
@@ -699,36 +714,85 @@ def handle(args):
         db = stack.enter_context(closing(connect(readonly=args.action == "review")))
         stack.enter_context(db)
         if args.action == "watch" and args.url == "list":
-            rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened FROM watches w
+            rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened, last.draft, d.thread, d.seq, a.alias,
+                EXISTS(SELECT 1 FROM summary_sources older JOIN summaries h ON h.id=older.summary
+                  WHERE older.watch=w.id AND h.chat=json_extract(w.data,'$.chat') AND h.platform=json_extract(w.data,'$.platform')
+                    AND h.id<last.id AND h.draft!='')
+                FROM watches w
+                LEFT JOIN watch_aliases a ON a.watch=w.id
                 LEFT JOIN summaries last ON last.id=(
                     SELECT ss.summary FROM summary_sources ss JOIN summaries h ON h.id=ss.summary
                     WHERE ss.watch=w.id AND h.chat=json_extract(w.data,'$.chat')
+                      AND h.platform=json_extract(w.data,'$.platform')
                     ORDER BY ss.summary DESC LIMIT 1)
+                LEFT JOIN summary_delivery d ON d.summary=last.id
                 LEFT JOIN summary_threads s
                 ON json_extract(w.data, '$.destination') = 'shared' AND s.chat = json_extract(w.data, '$.chat')
                 WHERE ? IS NULL OR json_extract(w.data, '$.platform') = ?""", (args.platform, args.platform))
             watches = []
             now = time.time()
-            for data, child, summary_id, created, opened in rows:
+            for data, child, summary_id, created, opened, draft, thread, seq, alias, older_drafts in rows:
                 watch = public(json.loads(data))
                 if ended(watch, now):
                     watch.update(paused=True, processing_pending=False)
+                if older_drafts:
+                    watch["older_drafts"] = True
+                if alias:
+                    watch["alias"] = alias
                 if child:
                     watch["summary_thread"] = child
                 if summary_id:
-                    watch["latest_summary"] = {"id": summary_id, "created": created, "opened": bool(opened)}
+                    watch["latest_summary"] = {"id": summary_id, "created": created, "opened": bool(opened), "has_draft": bool(draft)}
+                    if thread and seq:
+                        watch["latest_summary"].update(thread=thread, seq=seq)
                 watches.append(watch)
             return watches
+        if args.action == "find-watches":
+            client = Client(timeout=10)
+            if urlsplit(args.url).path.rstrip("/").split("/")[-2:-1] == ["channels"]:
+                _, channel = client.channel(args.url)
+                source = channel["id"]
+                kind = "channel"
+            else:
+                _, post_id = client.link(args.url, "pl")
+                post = client.api("posts/" + mmid(post_id))
+                source = post.get("root_id") or post["id"]
+                kind = "thread"
+            results = []
+            for (data,) in db.execute("SELECT data FROM watches WHERE json_extract(data,'$.platform')='bb'"):
+                state = json.loads(data)
+                if state["url"].rsplit("/", 3)[0] != client.base:
+                    continue
+                if state.get("kind", "thread") != kind:
+                    continue
+                binding = watch_id(client.base, source, "bb", state["owner"], state["chat"])
+                matches = state.get("binding", state["id"]) == binding or (
+                    state.get("channel_id") == source if kind == "channel" else state["url"].rsplit("/", 1)[-1] == source)
+                if matches:
+                    results.append(dict(id=state["id"], chat=state["chat"], interval=state["interval"],
+                                        draft=state.get("draft", False), suspended=bool(state.get("suspended")),
+                                        setup_pending=bool(state.get("setup_pending")), ended=ended(state, time.time())))
+            return results
         if args.action == "board":
             db.execute("BEGIN")
             now = int(time.time())
-            return {status: board.listing(db, status, getattr(args, status), now, args.chat) for status in board.SIGNALS}
+            return {status: board.listing(db, status, getattr(args, status), now, args.chat, args.handled) for status in board.SIGNALS}
+        if args.action == "summary-link":
+            return inbox.delivery_receipt(db, args.chat, args.summary)
         if args.action == "inbox":
-            return inbox.listing(db, args.chat, args.before)
+            return inbox.listing(db, args.chat, args.before, args.watch)
         if args.action == "review":
             db.execute("BEGIN")
         elif args.action != "watch":
             db.execute("BEGIN IMMEDIATE")
+        if args.action == "set-handled":
+            if not db.execute("SELECT 1 FROM board_sources WHERE card=? AND revision=?", (args.card, args.revision)).fetchone():
+                raise ValueError("Вопрос обновился. Открой свежую версию.")
+            if args.handled:
+                db.execute("INSERT OR REPLACE INTO board_handled VALUES (?,?)", (args.card, args.revision))
+            else:
+                db.execute("DELETE FROM board_handled WHERE card=? AND revision=?", (args.card, args.revision))
+            return {"handled": args.handled}
         if args.action == "read-card":
             return {"matched": board.mark_read(db, args.card, args.revision)}
         if args.action == "open-summary":
@@ -930,6 +994,15 @@ def handle(args):
                 result = {"outcome": "failed", "problem": problem}
             else:
                 result = {"outcome": "reviewing" if state.get("lease", 0) > now or state.get("channel_scan") else "quiet"}
+        elif args.action == "rename-watch":
+            alias = args.alias.strip()
+            if state["platform"] != "bb" or len(alias) > 80 or any(not c.isprintable() for c in alias):
+                raise ValueError("Имя подписки должно быть одной строкой до 80 символов")
+            if alias:
+                db.execute("INSERT OR REPLACE INTO watch_aliases VALUES (?,?)", (args.id, alias))
+            else:
+                db.execute("DELETE FROM watch_aliases WHERE watch=?", (args.id,))
+            return dict(public(state), alias=alias) if alias else public(state)
         elif args.action == "edit":
             if ended(state, now):
                 raise ValueError("Наблюдение завершено")
@@ -1004,6 +1077,7 @@ def handle(args):
                         raise
             db.execute("BEGIN IMMEDIATE")
             board.discard(db, args.id)
+            db.execute("DELETE FROM watch_aliases WHERE watch=?", (args.id,))
             db.execute("DELETE FROM channel_scan_posts WHERE watch=?", (args.id,))
             db.execute("DELETE FROM watches WHERE id=?", (args.id,))
             return {"stopped": args.id, "removed_schedule": snapshot["schedule"]}
@@ -1072,6 +1146,8 @@ def handle(args):
                     board.reconcile(db, state, args, message, draft, headline, now, closed, previous)
                 if status is not None:
                     state["status"] = status
+            initial_count = len(state["batch"]["posts"]) if (
+                state["platform"] == "bb" and not state["auth"] and initial_review_pending(state) and state.get("batch")) else None
             recheck = args.recheck_at
             pending = state.get("recheck")
             if state["auth"]:
@@ -1094,15 +1170,18 @@ def handle(args):
                     raise ValueError("This watch has ended")
                 # Persist summary, consume receipt and mark delivery uncertain BEFORE external I/O so
                 # a crash after external delivery cannot duplicate it on retry.
-                inbox.record(db, state, headline, message, draft, url, event_status, now)
+                summary_id = inbox.record(db, state, headline, message, draft, url, event_status, now)
                 delivery_state = dict(state)
                 if state["platform"] == "orca":
                     state["delivery_problem"] = "Orca не подтвердила доставку. Сводка сохранена во Входящих; повторно не отправляем."
                 else:
                     state["delivery_problem"] = f"BB не подтвердил доставку «{headline}». Сводка сохранена в общей панели Mattermost в разделе «Подписки»."
             if not state["auth"]:
+                processed = int(time.time())
+                if initial_count is not None:
+                    state["first_review_result"] = dict(at=processed, count=initial_count, question=state.get("status") == "answer")
                 state["last_review_notified"] = bool(message)
-                state["last_processed_at"] = int(time.time())
+                state["last_processed_at"] = processed
                 state.pop("initial_review_pending", None)
             state.pop("batch", None)
             state.pop("worker_thread", None)
@@ -1115,7 +1194,7 @@ def handle(args):
             if delivery_state is not None:
                 parent_notice = None
                 try:
-                    parent_notice = notify(db, delivery_state, message, draft, headline, url, event_status)
+                    parent_notice = notify(db, delivery_state, message, draft, headline, url, event_status, summary_id)
                 except (OSError, subprocess.SubprocessError) as error:
                     if state["platform"] == "orca":
                         pass  # Uncertain delivery already persisted above.

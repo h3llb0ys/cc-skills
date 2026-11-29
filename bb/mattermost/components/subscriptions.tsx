@@ -5,7 +5,7 @@ import { groupWatches } from "../group-watches";
 import { useAsyncAction } from "../hooks/use-async-action";
 import { useEffect, useState } from "react";
 import { experimental_useSidebarThreads, experimental_Icon as Icon, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
-import { contract, defaults, type Watch } from "../contract";
+import { contract, defaults, watchTitle, type Watch } from "../contract";
 import { WatchAction } from "./watch-action";
 import { WatchEditor } from "./watch-editor";
 import { OpenSource } from "./open-source";
@@ -14,7 +14,7 @@ import { PauseWatch } from "./pause-watch";
 import { WatchMarker, type Colors } from "./status";
 import type { useSubscriptions } from "../hooks/use-subscriptions";
 
-type Detail = { kind: "edit" | "remove"; id: string } | { kind: "create"; id?: never } | null;
+type Detail = { kind: "edit" | "remove" | "rename"; id: string } | { kind: "create"; id?: never } | null;
 
 function RemoveWatch({ watch, cancel, removed }: { watch: Watch; cancel(): void; removed(): void }) {
   const rpc = useRpc<typeof contract>();
@@ -23,7 +23,7 @@ function RemoveWatch({ watch, cancel, removed }: { watch: Watch; cancel(): void;
     removed();
   });
   return <div className="mm-sheet" role="group" aria-label="Подтверждение удаления">
-    <span>Удалить подписку «{watch.title || watch.channel || watch.url}»{watch.schedule ? " и её автоматизацию в BB" : ""}?</span>
+    <span>Удалить подписку «{watchTitle(watch)}»{watch.schedule ? " и её автоматизацию в BB" : ""}?</span>
     <div className="mm-actions">
       <button type="button" disabled={pending} onClick={() => void remove()}>{pending ? "Удаляем…" : "Удалить"}</button>
       <button type="button" disabled={pending} onClick={cancel}>Отмена</button>
@@ -44,7 +44,7 @@ function FinishSetup({ watch, refresh }: { watch: Watch; refresh: () => Promise<
   </div>;
 }
 
-export function SubscriptionList({ query, threadId, layout, grouped = false, rows = query.data?.watches ?? [] }: { query: ReturnType<typeof useSubscriptions>; threadId?: string; grouped?: boolean; layout?: WidgetLayout; rows?: Watch[] }) {
+export function SubscriptionList({ query, threadId, layout, grouped = false, sharedProblems, rows = query.data?.watches ?? [] }: { query: ReturnType<typeof useSubscriptions>; threadId?: string; grouped?: boolean; sharedProblems?: Set<string>; layout?: WidgetLayout; rows?: Watch[] }) {
   const nav = useBbNavigate();
   const { threads } = experimental_useSidebarThreads();
   const [detail, setDetail] = useState<Detail>(null);
@@ -52,10 +52,14 @@ export function SubscriptionList({ query, threadId, layout, grouped = false, row
   const colors = query.data?.colors ?? defaults;
   const names = new Map(threads.map(t => [t.id, t.displayTitle]));
 
-  function closeDetail() { setDetail(null); void query.refetch(); }
+  function closeDetail(opened: Detail) {
+    setDetail(current => current === opened ? null : current);
+    void query.refetch();
+  }
 
   function row(w: Watch) {
-    return <WatchRow key={w.id} w={w} selected={detail?.id === w.id ? detail.kind : null} setDetail={setDetail} close={closeDetail}
+    return <WatchRow key={w.id} w={w} selected={detail?.id === w.id ? detail.kind : null} setDetail={setDetail} close={() => closeDetail(detail)}
+      suppressSourceError={sharedProblems?.has(w.id) ?? false}
       layout={layout} chatTitle={grouped || layout ? undefined : names.get(w.chat) ?? w.chat} colors={colors} refresh={query.refetch} />;
   }
   return <section className="mm-ui">
@@ -66,7 +70,7 @@ export function SubscriptionList({ query, threadId, layout, grouped = false, row
         <Icon name="Plus" className="mm-action-glyph" aria-hidden />
       </button>
     </header>
-    {creating && <WatchEditor threadId={threadId} close={closeDetail} />}
+    {creating && <WatchEditor threadId={threadId} close={() => closeDetail(detail)} />}
     {query.error && <div role="alert">Ошибка загрузки подписок <button onClick={() => void query.refetch()}>Повторить</button></div>}
     {!rows.length && !creating && !query.error && <p>{query.isLoading ? "Загрузка…" : "Подписок пока нет. Нажми «+», чтобы добавить канал или ветку."}</p>}
     {layout ? <WidgetRows rows={rows} layout={layout} row={row} /> : grouped ? [...groupWatches(rows)].map(([id, items]) => <details key={id} open><summary>{names.get(id) ?? id} · {items.length}</summary>{items.map(row)}</details>) : rows.map(row)}
@@ -74,9 +78,9 @@ export function SubscriptionList({ query, threadId, layout, grouped = false, row
 }
 
 
-function WatchRow({ layout, w, selected, setDetail, close, colors, chatTitle, refresh }: {
-  layout?: WidgetLayout; w: Watch; selected: "edit" | "remove" | null; setDetail(value: Detail): void; colors: Colors;
-  chatTitle?: string; close(): void; refresh(): Promise<unknown>;
+function WatchRow({ layout, w, selected, setDetail, close, colors, chatTitle, refresh, suppressSourceError }: {
+  layout?: WidgetLayout; w: Watch; selected: "edit" | "remove" | "rename" | null; setDetail(value: Detail): void; colors: Colors;
+  chatTitle?: string; suppressSourceError: boolean; close(): void; refresh(): Promise<unknown>;
 }) {
   const rpc = useRpc<typeof contract>();
   const [feedback, setFeedback] = useState("");
@@ -95,22 +99,29 @@ function WatchRow({ layout, w, selected, setDetail, close, colors, chatTitle, re
     } catch (err) { setFeedback(String(err)); }
   });
   const checkStatus = check.busy ? "Проверяем…" : feedback;
-  const title = w.title || w.url.split("/").pop();
+  const title = watchTitle(w);
+  const originalTitle = watchTitle({ ...w, alias: undefined });
+  const rename = useAsyncAction(async (alias: string) => {
+    await rpc.call("renameWatch", { id: w.id, alias });
+    close();
+  });
+  const renameItem = <Menu.Item onSelect={() => setDetail({ kind: "rename", id: w.id })}>Переименовать для себя</Menu.Item>;
   const edit = () => setDetail({ kind: "edit", id: w.id });
   const remove = () => setDetail({ kind: "remove", id: w.id });
   const sourceActions = <><PauseWatch watch={w} name={title || w.url} /><OpenSource watch={w} /></>;
   const checkDisabled = check.busy || w.paused || w.suspended;
   return <div className={layout ? "mm-compact" : "mm-item"} data-suspended={!!w.suspended && !w.paused}>{layout ? <CompactLine w={w} layout={layout} colors={colors} feedback={checkStatus}
-    title={<WatchAction watch={w} className="mm-main mm-compact-name" onEdit={edit}><span title={title}>{title}</span></WatchAction>}
+    title={<WatchAction watch={w} className="mm-main mm-compact-name" onEdit={edit}><span title={originalTitle}>{title}</span></WatchAction>}
     actions={<>{sourceActions}
       <Menu.Root modal={false}><Menu.Trigger asChild><button className="mm-more" aria-label={"Действия: " + title}>···</button></Menu.Trigger>
         <Menu.Portal><Menu.Content className="mm-open-menu mm-actions-menu" align="end" sideOffset={4}>
           <Menu.Item disabled={checkDisabled} onSelect={() => void check.run()}>Проверить сейчас</Menu.Item>
           <Menu.Item onSelect={edit}>Настроить подписку</Menu.Item>
+          {renameItem}
           <Menu.Item onSelect={remove}>Удалить подписку</Menu.Item>
         </Menu.Content></Menu.Portal></Menu.Root></>} /> : <><div className="mm-line">
     <WatchAction watch={w} className="mm-main" onEdit={edit}>
-      <span className="mm-title"><strong title={title}>{title}</strong><small>{w.kind === "channel" ? "Канал" : "Ветка"}</small>
+      <span className="mm-title"><strong title={originalTitle}>{title}</strong><small>{w.kind === "channel" ? "Канал" : "Ветка"}</small>
         {!w.suspended && <WatchMarker watch={w} colors={colors} />}</span>
       <span className="mm-meta">{w.channel && (w.kind !== "channel" || title !== w.channel) && `#${w.channel} · `}{w.interval} мин
         {chatTitle && ` · BB: ${chatTitle}`}</span>
@@ -129,8 +140,23 @@ function WatchRow({ layout, w, selected, setDetail, close, colors, chatTitle, re
     </button>
     <button type="button" className="mm-icon" title="Удалить подписку" aria-label={`Удалить подписку: ${title}`}
       onClick={remove}><Icon name="Trash2" className="mm-action-glyph" aria-hidden /></button>
+    <Menu.Root modal={false}><Menu.Trigger asChild><button className="mm-icon" aria-label={"Действия: " + title}>···</button></Menu.Trigger>
+      <Menu.Portal><Menu.Content className="mm-open-menu mm-actions-menu" align="end" sideOffset={4}>{renameItem}</Menu.Content></Menu.Portal>
+    </Menu.Root>
   </div>
-    <WatchResult key={w.chat} watch={w} feedback={checkStatus} /></>}
+    <WatchResult key={w.chat} watch={w} feedback={checkStatus} suppressSourceError={suppressSourceError} /></>}
+    {layout && <WatchResult key={w.chat} compact watch={w}
+      feedback={check.busy ? checkStatus : ""} suppressSourceError={suppressSourceError} />}
+    {selected === "rename" && <form className="mm-sheet" onSubmit={event => {
+      event.preventDefault();
+      void rename.run(String(new FormData(event.currentTarget).get("alias")));
+    }}>
+      <label>Имя в BB<input name="alias" defaultValue={w.alias} placeholder={originalTitle} maxLength={80} autoFocus /></label>
+      <small>Исходное название · {originalTitle}</small>
+      <div className="mm-actions"><button disabled={rename.busy}>Сохранить</button>
+        <button type="button" disabled={rename.busy} onClick={() => setDetail(null)}>Отмена</button></div>
+      {rename.error && <p role="alert">{rename.error}</p>}
+    </form>}
     {w.setup_pending && !w.paused && <FinishSetup watch={w} refresh={refresh} />}
     {selected === "remove" && <RemoveWatch watch={w} cancel={() => setDetail(null)}
       removed={close} />}

@@ -10,9 +10,9 @@ SOURCE_COLUMNS = {"watch", "card", "status", "headline", "body", "draft", "updat
 
 def is_initialized(db):
     tables = {row[0] for row in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('board_cards', 'board_sources')"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('board_cards', 'board_sources', 'board_handled')"
     )}
-    if tables != {"board_cards", "board_sources"}:
+    if tables != {"board_cards", "board_sources", "board_handled"}:
         return False
     columns = {row[1] for row in db.execute("PRAGMA table_info(board_sources)")}
     return SOURCE_COLUMNS.issubset(columns)
@@ -82,6 +82,7 @@ def initialize(db):
     if is_initialized(db):
         db.commit()
         return
+    db.execute("CREATE TABLE IF NOT EXISTS board_handled (card INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(card, revision))")
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_cards'").fetchone():
         _migrate_source_columns(db)
         db.commit()
@@ -319,18 +320,20 @@ def discard(db, watch, post=None):
         db.execute("""DELETE FROM board_sources WHERE watch=? AND status!='resolved' AND card IN
                       (SELECT id FROM board_cards WHERE post=?)""", (watch, post))
     db.execute("DELETE FROM board_cards WHERE NOT EXISTS (SELECT 1 FROM board_sources s WHERE s.card=board_cards.id)")
+    db.execute("DELETE FROM board_handled WHERE NOT EXISTS (SELECT 1 FROM board_cards b WHERE b.id=board_handled.card)")
     for card_id in affected:
         _sync_card_summary(db, card_id, "", 0, reset_opened=False)
 
 
-def listing(db, status, offset, now, chat=None):
+def listing(db, status, offset, now, chat=None, handled=False):
     # Aggregate status, text, draft and per-source read state strictly from active sources in the requested scope.
-    scoped = """WITH ranked AS (
+    handled_filter = "EXISTS" if handled else "NOT EXISTS"
+    scoped = f"""WITH ranked AS (
         SELECT s.card, s.watch, s.status, s.headline, s.body,
                CASE WHEN s.status='answer' AND COALESCE(json_extract(d.data,'$.draft'),0)!=0 THEN s.draft ELSE '' END AS draft,
                s.updated, s.opened, s.revision,
                json_extract(d.data,'$.channel') AS channel,
-               json_extract(d.data,'$.title') AS title,
+               json_extract(d.data,'$.title') AS title, wa.alias,
                json_extract(d.data,'$.chat') AS chat,
                ROW_NUMBER() OVER (
                    PARTITION BY s.card
@@ -338,19 +341,20 @@ def listing(db, status, offset, now, chat=None):
                             CASE WHEN s.status='answer' AND COALESCE(json_extract(d.data,'$.draft'),0)!=0 AND s.draft!='' THEN 1 ELSE 0 END DESC,
                             s.updated DESC, s.watch ASC
                ) AS rn
-        FROM board_sources s JOIN watches d ON d.id=s.watch
+        FROM board_sources s JOIN watches d ON d.id=s.watch LEFT JOIN watch_aliases wa ON wa.watch=s.watch
         WHERE COALESCE(json_extract(d.data,'$.suspended'),0)=0 AND COALESCE(json_extract(d.data,'$.paused'),0)=0
           AND (json_extract(d.data,'$.until') IS NULL OR json_extract(d.data,'$.until')>?)
           AND (? IS NULL OR json_extract(d.data,'$.chat')=?)
+          AND {handled_filter} (SELECT 1 FROM board_handled h WHERE h.card=s.card AND h.revision=s.revision)
     ), active_cards AS (
         SELECT * FROM ranked WHERE rn=1
     )"""
     sources = "FROM board_cards b JOIN active_cards a ON a.card=b.id WHERE a.status=?"
     count = db.execute(f"{scoped} SELECT COUNT(*) {sources}", (now, chat, chat, status)).fetchone()[0]
     rows = db.execute(f"""{scoped} SELECT b.id, a.revision, a.headline, a.body, a.draft,
-            b.author, a.updated, a.opened, b.url, a.channel, a.title, a.chat
+            b.author, a.updated, a.opened, b.url, a.channel, a.title, a.alias, a.chat
             {sources} ORDER BY a.updated DESC, b.id DESC LIMIT ? OFFSET ?""", (now, chat, chat, status, PAGE, offset))
     return dict(total=count, rows=[dict(id=key, revision=revision, headline=head, body=body, draft=draft, author=author,
                 updated=updated, opened=bool(opened), url=url,
-                source=("#" + channel if channel else title or "Mattermost"), chat=chat)
-                for key, revision, head, body, draft, author, updated, opened, url, channel, title, chat in rows])
+                source=(alias or ("#" + channel if channel else title or "Mattermost")), chat=chat)
+                for key, revision, head, body, draft, author, updated, opened, url, channel, title, alias, chat in rows])

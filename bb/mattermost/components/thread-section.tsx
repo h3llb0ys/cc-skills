@@ -1,3 +1,4 @@
+import { watchTitle } from "../contract";
 import { useState } from "react";
 import { OpenSource } from "./open-source";
 import { WatchAction } from "./watch-action";
@@ -17,7 +18,7 @@ function ThreadSubscriptions({ threadId, info }: { threadId: string; info?: bool
   if (!rows.length) return null;
   const links = <div className="mm-ui mm-context" aria-label="Подписки Mattermost этого треда">
     {rows.map(w => {
-      const title = w.title || w.channel || w.url.split("/").pop();
+      const title = watchTitle(w);
       const issue = w.paused ? "Наблюдение завершено" : watchProblem(w) || (!w.schedule ? "Без расписания" : "");
       return <div key={w.id} className="mm-context-item" data-suspended={!!w.suspended && !w.paused}>
         <div className="mm-context-title">

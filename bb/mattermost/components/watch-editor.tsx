@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { experimental_useRpcQuery, experimental_useSidebarThreads, useBbNavigate, useSdk, useBbContext, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_Icon as Icon, experimental_useRpcQuery, experimental_useSidebarThreads, useBbNavigate, useSdk, useBbContext, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { activeSummaryThread } from "./watch-action";
 import { contract, type Watch, type WatchSettings } from "../contract";
 
@@ -27,6 +27,7 @@ function SharedDestination({ chat, title }: { chat: string; title: string }) {
 
 export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadId?: string; close(): void }) {
   const rpc = useRpc<typeof contract>();
+  const nav = useBbNavigate();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const { status, threads } = experimental_useSidebarThreads();
@@ -40,9 +41,25 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
   const [destination, setDestination] = useState(watch?.destination ?? "chat");
   const chatTitle = targets.find(t => t.id === chat)?.displayTitle ?? chat;
   const [rule, setRule] = useState(watch?.rule ?? "Все новые сообщения");
+  const [source, setSource] = useState("");
+  const [lookupUrl, setLookupUrl] = useState("");
+  const [lookupRevision, setLookupRevision] = useState(0);
+  useRealtime("changed", () => { if (!watch && lookupUrl) setLookupRevision(revision => revision + 1); });
+  const matches = experimental_useRpcQuery({ contract, method: "findWatches",
+    input: { url: lookupUrl, revision: lookupRevision }, enabled: !watch && !!lookupUrl });
+  const existing = source.trim() === lookupUrl && !matches.error ? matches.data ?? [] : [];
+  const duplicate = existing.some(item => item.chat === chat && (item.ended || !item.setup_pending));
+  const [until, setUntil] = useState(localDate(watch?.until ?? null));
+  const [push, setPush] = useState(watch?.push ?? "");
+  useEffect(() => {
+    const url = source.trim();
+    const timer = window.setTimeout(() => setLookupUrl(/^https:\/\//i.test(url) && URL.canParse(url) ? url : ""), 350);
+    return () => window.clearTimeout(timer);
+  }, [source]);
   const presets = ["Все новые сообщения", "Ждут моего ответа", "Блокеры и решения"];
   return <form aria-label={watch ? "Настройки подписки" : "Новая подписка"} className="mm-sheet" onSubmit={async event => {
     event.preventDefault();
+    if (duplicate) return;
     const data = new FormData(event.currentTarget);
     const end = String(data.get("until"));
     setError("");
@@ -59,9 +76,18 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setSaving(false); }
   }}>
     <fieldset disabled={saving} className="mm-fields">
-      {!watch && <label className="wide">Ссылка на канал или ветку Mattermost<input name="url" type="url" required autoFocus /></label>}
+      {!watch && <label className="wide">Ссылка на канал или ветку Mattermost<input name="url" type="url" value={source} onChange={e => setSource(e.target.value)} required autoFocus /></label>}
+      {existing.length > 0 && <section className="wide mm-duplicate" aria-label="Эта ссылка уже отслеживается">
+        <small>Эта ссылка уже отслеживается</small>
+        {existing.map(item => <div className="mm-line" key={item.id}>
+          <span className="mm-main"><strong>{targets.find(t => t.id === item.chat)?.displayTitle ?? item.chat}</strong>
+            <small>{item.interval} мин{item.draft && " · с черновиком"}{item.ended ? " · завершено" : item.suspended && " · на паузе"}</small></span>
+          <button type="button" className="mm-icon" aria-label="Открыть тред BB" title="Открыть тред BB"
+            onClick={() => nav.toThread(item.chat)}><Icon name="ArrowUpRight" aria-hidden /></button>
+        </div>)}
+        {duplicate && <small>Выбери другой тред BB, чтобы добавить получателя.</small>}
+      </section>}
       <label>Интервал, минуты<input name="interval" type="number" min="1" required defaultValue={watch?.interval ?? 10} /></label>
-      <label>Следить до (местное время)<input type="datetime-local" name="until" defaultValue={localDate(watch?.until ?? null)} /></label>
       <label className="wide">Куда присылать<select name="chat" required value={chat} onChange={e => setSelectedChat(e.target.value)}>
         {!currentChat && <option value="">Выбери тред BB</option>}
         {chat && !targets.some(t => t.id === chat) && <option value={chat}>{chat}</option>}
@@ -83,11 +109,15 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
       </select></label>
       {presets.includes(rule) ? <input type="hidden" name="rule" value={rule} /> :
         <label className="wide">Полное правило<textarea required name="rule" value={rule} onChange={e => setRule(e.target.value)} /></label>}
-      <label className="wide">Когда отправлять push<input name="push" placeholder="Выключен" defaultValue={watch?.push ?? ""} /></label>
       <label className="mm-check wide"><input type="checkbox" name="draft" defaultChecked={watch?.draft} />Готовить черновик ответа</label>
+      <details className="wide mm-advanced">
+        <summary>Дополнительно <small>· {until ? "До " + until.replace("T", " ") : "Без срока"} · {push.trim() ? "Push: " + push.trim() : "Push выключен"}</small></summary>
+        <label>Следить до (местное время)<input type="datetime-local" name="until" value={until} onChange={e => setUntil(e.target.value)} /></label>
+        <label>Когда отправлять push<input name="push" placeholder="Выключен" value={push} onChange={e => setPush(e.target.value)} /></label>
+      </details>
     </fieldset>
     {saving && !watch && <p role="status">Читаем сообщения из Mattermost, затем включаем проверки в BB.</p>}
     {error && <p role="alert">{error}</p>}
-    <div className="mm-actions"><button disabled={saving || (!watch && !threadId && !targets.length)} type="submit">{saving ? (watch ? "Сохраняем…" : "Подключаем…") : watch ? "Сохранить" : "Создать подписку"}</button><button disabled={saving} type="button" onClick={close}>Отмена</button></div>
+    <div className="mm-actions"><button disabled={saving || duplicate || (!watch && !threadId && !targets.length)} type="submit">{saving ? (watch ? "Сохраняем…" : "Подключаем…") : watch ? "Сохранить" : "Создать подписку"}</button><button disabled={saving} type="button" onClick={close}>Отмена</button></div>
   </form>;
 }

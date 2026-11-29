@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import board
 import client
 import mm
 import watches
@@ -243,6 +244,161 @@ class WatchTests(unittest.TestCase):
     def invoke(self, *args):
         return watches.handle(self.parser.parse_args(args))
 
+    def test_find_thread_subscriptions_by_reply_and_rename(self):
+        self.client.link.return_value = ("team", REPLY)
+        self.client.api.return_value = {"id": REPLY, "root_id": ROOT}
+        matches = self.invoke("find-watches", URL + REPLY)
+        self.assertEqual([(m["id"], m["chat"]) for m in matches], [(self.key, "target")])
+        self.assertEqual(self.invoke("rename-watch", self.key, "--alias=  Короткое имя  ")["alias"], "Короткое имя")
+        self.assertEqual(self.invoke("watch", "list")[0]["alias"], "Короткое имя")
+        self.assertNotIn("alias", self.invoke("rename-watch", self.key, "--alias="))
+
+    def test_handled_is_bound_to_card_revision_and_can_be_undone(self):
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0])
+            board.write(db, state, ROOT, "answer", "Вопрос", "Первый текст", "", "", self.now)
+        item = self.invoke("board")["answer"]["rows"][0]
+        key, rev = str(item["id"]), str(item["revision"])
+        self.invoke("set-handled", key, rev, "--handled")
+        self.assertEqual(self.invoke("board")["answer"]["total"], 0)
+        self.assertEqual(self.invoke("board", "--handled")["answer"]["rows"], [item])
+        self.invoke("set-handled", key, rev)
+        self.assertEqual(self.invoke("board")["answer"]["rows"], [item])
+        self.invoke("set-handled", key, rev, "--handled")
+        with closing(watches.connect()) as db, db:
+            board.write(db, state, ROOT, "answer", "Вопрос", "Нужен повторный ответ", "", "", self.now + 1)
+        self.assertEqual(self.invoke("board", "--handled")["answer"]["total"], 0)
+        self.assertEqual(self.invoke("board")["answer"]["rows"][0]["body"], "Нужен повторный ответ")
+        with self.assertRaisesRegex(ValueError, "Вопрос обновился"):
+            self.invoke("set-handled", key, rev, "--handled")
+
+    def test_handled_preserves_distinct_revisions_of_an_overlapping_card(self):
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0])
+            other = {**state, "id": "other-watch", "chat": "other"}
+            watches.save(db, other["id"], other)
+            board.write(db, state, ROOT, "answer", "Вопрос", "Первое обсуждение", "", "", self.now)
+            board.write(db, other, ROOT, "answer", "Вопрос", "Второе обсуждение", "", "", self.now + 1)
+        first = self.invoke("board", "--chat", "target")["answer"]["rows"][0]
+        second = self.invoke("board", "--chat", "other")["answer"]["rows"][0]
+        self.assertEqual(first["id"], second["id"])
+        self.assertNotEqual(first["revision"], second["revision"])
+        for item in (first, second):
+            self.invoke("set-handled", str(item["id"]), str(item["revision"]), "--handled")
+        self.invoke("set-handled", str(first["id"]), str(first["revision"]))
+        self.assertEqual(self.invoke("board", "--chat", "target")["answer"]["rows"], [first])
+        self.assertEqual(self.invoke("board", "--chat", "other", "--handled")["answer"]["rows"], [second])
+
+    def test_handled_with_draft_does_not_hide_an_active_overlapping_revision(self):
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0])
+            state["draft"] = True
+            other = {**state, "id": "other-watch", "chat": "other", "draft": False}
+            watches.save(db, self.key, state)
+            watches.save(db, other["id"], other)
+            board.write(db, state, ROOT, "answer", "Вопрос", "Первое обсуждение", "Черновик", "", self.now)
+            board.write(db, other, ROOT, "answer", "Вопрос", "Второе обсуждение", "", "", self.now + 1)
+        first = self.invoke("board")["answer"]["rows"][0]
+        self.assertEqual(first["draft"], "Черновик")
+        self.invoke("set-handled", str(first["id"]), str(first["revision"]), "--handled")
+        self.assertEqual(self.invoke("board")["answer"]["rows"][0]["chat"], "other")
+        self.assertEqual(self.invoke("board", "--handled")["answer"]["rows"], [first])
+
+    def test_draft_receipt_survives_a_timeout_spawning_the_first_shared_thread(self):
+        self.invoke(*self.options, "--destination", "shared", "--draft")
+        self.rows.append(post(REPLY, 3, ROOT))
+        self.invoke("tick", self.key)
+        token = self.invoke("review", self.key)["token"]
+        draft = Path(self.folder.name) / "draft"
+        draft.write_text("Уточню.")
+        def timeout(args, stdin=None):
+            raise subprocess.TimeoutExpired(args, 60)
+
+        self.calls.side_effect = timeout
+        self.invoke("resolve", self.key, token, "--message-file", str(draft), "--draft-file", str(draft),
+                    "--status", "answer", "--post-id", REPLY)
+        self.calls.side_effect = None
+        watch = self.invoke("watch", "list")[0]
+        receipt = self.invoke("summary-link", str(watch["latest_summary"]["id"]), "--chat", "target")
+        self.assertTrue(watch["delivery_problem"])
+        self.assertIsNone(receipt["thread"])
+        self.assertTrue(receipt["marker"])
+
+    def test_draft_receipt_survives_delivery_timeout_after_submission(self):
+        self.invoke(*self.options, "--draft")
+        self.rows.append(post(REPLY, 3, ROOT))
+        self.invoke("tick", self.key)
+        token = self.invoke("review", self.key)["token"]
+        draft = Path(self.folder.name) / "draft"
+        draft.write_text("Уточню.")
+        sent = []
+
+        def native(args, stdin=None):
+            sent.append(stdin)
+            raise subprocess.TimeoutExpired(args, 60)
+
+        self.calls.side_effect = native
+        self.invoke("resolve", self.key, token, "--message-file", str(draft), "--draft-file", str(draft),
+                    "--status", "answer", "--post-id", REPLY)
+        watch = self.invoke("watch", "list")[0]
+        self.assertTrue(watch["delivery_problem"])
+        summary = str(watch["latest_summary"]["id"])
+        receipt = self.invoke("summary-link", summary, "--chat", "target")
+        self.assertEqual(receipt["thread"], "target")
+        self.assertIsNone(receipt["seq"])
+        self.assertIn(f"<!-- mattermost-summary:{receipt['marker']} -->", sent[0])
+        self.assertEqual(self.invoke("summary-link", summary, "--chat", "other"), {})
+
+    def test_find_legacy_channel_after_rename(self):
+        channel = "https://mm.example/team/channels/"
+        old_name, new_name = channel + "old", channel + "new"
+        self.client.channel.return_value = ("team", dict(id=CHANNEL, name="old", display_name="QA"))
+        self.client.posts_by_channel_id.return_value = (self.rows, False)
+        options = self.options[:1] + [old_name] + self.options[2:]
+        key = self.invoke(*options)["id"]
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (key,)).fetchone()[0])
+            state.pop("channel_id")
+            watches.save(db, key, state)
+        self.client.channel.return_value = ("team", dict(id=CHANNEL, name="new", display_name="QA"))
+        self.assertEqual([w["id"] for w in self.invoke("find-watches", new_name)], [key])
+
+    def test_rename_does_not_cancel_a_check_while_mattermost_is_reading(self):
+        self.rows.append(post(REPLY, 3, ROOT))
+
+        def fetch(url):
+            self.invoke("rename-watch", self.key, "--alias=Имя во время проверки")
+            return "team", ROOT, self.rows
+
+        self.client.thread.side_effect = fetch
+        self.assertEqual(self.invoke("check", self.key)["outcome"], "reviewing")
+        self.assertEqual(self.invoke("watch", "list")[0]["alias"], "Имя во время проверки")
+        self.assertEqual(self.invoke("review", self.key)["changed"], [REPLY])
+
+    def test_draft_history_is_scoped_to_the_subscription_and_chat(self):
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0])
+            old = watches.inbox.record(db, state, "Старый черновик", "Вопрос", "Ответ", URL + ROOT, "answer", self.now)
+            latest = watches.inbox.record(db, state, "Новое", "Сводка", "", URL + ROOT, "normal", self.now)
+            watches.inbox.record(db, {**state, "id": "another"}, "Чужой черновик", "Вопрос", "Ответ",
+                                 URL + ROOT, "answer", self.now)
+        self.assertTrue(self.invoke("watch", "list")[0]["older_drafts"])
+        draft_history = self.invoke("inbox", "--chat", "target", "--watch", self.key, "--before", str(latest))
+        self.assertEqual([row["id"] for row in draft_history["rows"]], [old])
+        self.assertEqual(self.invoke("inbox", "--chat", "other", "--watch", self.key)["rows"], [])
+
+    def test_expired_cookie_on_another_server_is_not_attributed_to_the_old_server(self):
+        with closing(watches.connect()) as db, db:
+            state = json.loads(db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0])
+            state["url"] = state["url"].replace("mm.example/team", "mm.example/company/team")
+            watches.save(db, self.key, state)
+        self.client.api.side_effect = client.AuthError("expired")
+        self.invoke("tick", self.key)
+        watch = self.invoke("watch", "list")[0]
+        self.assertIn("другому серверу", watch["source_problem"])
+        self.assertEqual(watch["connection_issue"], "server")
+        self.client.api.assert_not_called()
+
     def test_manual_check_bootstraps_unprocessed_legacy_thread_and_only_once(self):
         self.rows.append(post(REPLY, 3, ROOT))
         opts = self.options.copy()
@@ -260,6 +416,8 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(review["changed"], [ROOT, REPLY])
         self.assertEqual(self.invoke("check", key)["outcome"], "busy")
         self.invoke("resolve", key, review["token"])
+        finished = next(w for w in self.invoke("watch", "list") if w["id"] == key)
+        self.assertEqual(finished["first_review_result"], {"at": self.now, "count": 2, "question": False})
         self.assertEqual(self.invoke("check", key)["outcome"], "quiet")
         self.rows.append(post(OTHER, 4, ROOT))
         self.invoke("check", key)
@@ -1087,7 +1245,7 @@ class WatchTests(unittest.TestCase):
             self.invoke("open-summary", str(item["id"]), "--chat", "other")
         self.invoke("check", self.key)
         watch = self.invoke("watch", "list")[0]
-        self.assertEqual(watch["latest_summary"], {"id": item["id"], "created": item["created"], "opened": False})
+        self.assertEqual(watch["latest_summary"], {"id": item["id"], "created": item["created"], "opened": False, "has_draft": True})
         self.assertTrue(watch["last_review_notified"])
         self.assertTrue(watch["last_check_quiet"])
         self.invoke("unwatch", self.key)

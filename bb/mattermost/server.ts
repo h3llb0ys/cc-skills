@@ -129,11 +129,23 @@ export default function mattermost(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate(["header-mode"]);
       return null;
     },
-    board: ({ chat, ...offsets }, context) => cli(
-      ["board", ...(chat ? ["--chat=" + chat] : []), ...Object.entries(offsets).flatMap(([status, offset]) =>
+    board: ({ chat, handled, ...offsets }, context) => cli(
+      ["board", ...(handled ? ["--handled"] : []), ...(chat ? ["--chat=" + chat] : []), ...Object.entries(offsets).flatMap(([status, offset]) =>
         offset ? ["--" + status, String(offset)] : [])],
       { cancellable: true, signal: context?.experimental_signal },
     ),
+    findWatches: ({ url }, context) => cli(["find-watches", url],
+      { cancellable: true, signal: context?.experimental_signal }),
+    renameWatch: async ({ id, alias }) => {
+      await cli(["rename-watch", id, "--alias=" + alias]);
+      bb.realtime.publish("changed", {});
+      return null;
+    },
+    setHandled: async ({ id, revision, handled }) => {
+      await cli(["set-handled", String(id), String(revision), ...(handled ? ["--handled"] : [])]);
+      bb.realtime.publish("changed", {});
+      return null;
+    },
     readCard: async ({ id, revision }) => {
       await cli(["read-card", String(id), String(revision)]);
       bb.realtime.publish("changed", {});
@@ -149,10 +161,44 @@ export default function mattermost(bb: BbPluginApi) {
       bb.realtime.publish("changed", {});
       return result;
     },
-    inbox: ({ chat, before }, context) => cli(
-      ["inbox", "--chat=" + chat, ...(before ? ["--before", String(before)] : [])],
+    inbox: ({ chat, before, watch }, context) => cli(
+      ["inbox", "--chat=" + chat, ...(before ? ["--before", String(before)] : []), ...(watch ? ["--watch=" + watch] : [])],
       { cancellable: true, signal: context?.experimental_signal },
     ),
+    summaryLink: async ({ chat, id }, context) => {
+      const receipt: { thread?: string | null; seq?: number; marker?: string; created?: number } =
+        await cli(["summary-link", String(id), "--chat=" + chat], { cancellable: true, signal: context?.experimental_signal });
+      const { thread, seq, marker, created } = receipt;
+      if (!marker || created === undefined) return { link: null };
+      if (thread && seq) return { link: { thread, seq } };
+      const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5000),
+        ...(context?.experimental_signal ? [context.experimental_signal] : [])]);
+      // A timed-out spawn may have created a child before returning its ID.
+      const candidates = thread ? [thread] : (await bb.sdk.threads.list({ parentThreadId: chat, limit: 100, signal }))
+        .filter(child => child.createdAt >= created * 1000).map(child => child.id);
+      for (const threadId of candidates) {
+        let beforeSeq: string | undefined;
+        while (!signal.aborted) {
+          const events = await bb.sdk.threads.events.list({
+            threadId, types: ["client/turn/requested"], order: "desc", limit: "100", beforeSeq, signal,
+          });
+          for (const event of events) {
+            if (event.createdAt < created * 1000) break;
+            if (event.type !== "client/turn/requested") continue;
+            // BB's message permalink resolves to the first visible input of a grouped dispatch.
+            const input = (event.data.inputGroups ?? [event.data.input])
+              .map(parts => parts.filter(part => part.visibility !== "agent-only"))
+              .find(parts => parts.some(part => part.type !== "text" || part.text.trim()));
+            const text = input?.flatMap(part => part.type === "text" ? [part.text] : []).join("").trimEnd();
+            if (text?.endsWith(`<!-- mattermost-summary:${marker} -->`)) return { link: { thread: threadId, seq: event.seq } };
+          }
+          const oldest = events.at(-1);
+          if (!oldest || oldest.createdAt < created * 1000 || String(oldest.seq) === beforeSeq) break;
+          beforeSeq = String(oldest.seq);
+        }
+      }
+      return { link: null };
+    },
     openSummary: async ({ chat, id }) => {
       const detail = await cli(["open-summary", String(id), "--chat=" + chat]);
       bb.realtime.publish("changed", {});
@@ -169,6 +215,7 @@ export default function mattermost(bb: BbPluginApi) {
     saveConnection: async input => {
       const saved = await cli(["connection", "save"], { input });
       bb.rpc.experimental_invalidate(["connection"]);
+      bb.realtime.publish("changed", {});
       return saved;
     },
     testConnection: (input, context) => cli(

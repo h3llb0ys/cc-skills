@@ -22,7 +22,7 @@ export default definePluginApp(app => {
   app.slots.settingsSection({ id: "widget-layout", title: "Виджет в треде", component: WidgetLayoutSettings });
   app.slots.settingsSection({ id: "list-layout", title: "Список подписок", component: ListLayoutSettings });
   app.slots.settingsSection({ id: "sidebar-badges", title: "Бейджи в списке тредов", component: SidebarSettings });
-  app.slots.settingsSection({ id: "connection", title: "Подключение к Mattermost", component: ConnectionSettings });
+  app.slots.settingsSection({ id: "connection", title: "Подключение к Mattermost", component: () => <ConnectionSettings /> });
   app.slots.settingsSection({ id: "status-colors", title: "Цвета статусов", component: ColorSettings });
   app.slots.experimental_threadContextCardSection({
     id: "subscriptions", title: "Mattermost", group: "2_changes_mattermost", component: ThreadSection,

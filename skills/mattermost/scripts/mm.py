@@ -84,18 +84,29 @@ def parser():
     p.add_argument("--timezone", type=zone)
     p.add_argument("--until", type=instant, help="end time in ISO 8601 with offset")
     p.add_argument("--destination", choices=["chat", "shared"])
+    p = commands.add_parser("find-watches")
+    p.add_argument("url")
+    p = commands.add_parser("rename-watch")
+    p.add_argument("id")
+    p.add_argument("--alias", required=True)
     p = commands.add_parser("board")
     p.add_argument("--chat", help="show actionable posts bound to this BB thread")
     for status in ("answer", "attention", "resolved"):
         p.add_argument("--" + status, type=positive, default=0)
+    p.add_argument("--handled", action="store_true")
+    p = commands.add_parser("set-handled")
+    p.add_argument("card", type=positive)
+    p.add_argument("revision", type=positive)
+    p.add_argument("--handled", action="store_true")
     p = commands.add_parser("read-card")
     p.add_argument("card", type=positive)
     p.add_argument("revision", type=positive)
-    for name in ("inbox", "open-summary"):
+    for name in ("inbox", "open-summary", "summary-link"):
         p = commands.add_parser(name)
         p.add_argument("--chat", required=True)
         if name == "inbox":
             p.add_argument("--before", type=positive)
+            p.add_argument("--watch")
         else:
             p.add_argument("summary", type=positive)
     for name in ("unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit"):
@@ -134,7 +145,7 @@ def main():
     args = parser().parse_args()
     if args.action == "connection":
         result = connection(args.operation, json.load(sys.stdin) if args.operation in ("test", "save") else None)
-    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "board", "read-card"):
+    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "summary-link", "board", "read-card", "set-handled", "rename-watch", "find-watches"):
         result = watches.handle(args)
         if args.action == "tick":
             return result

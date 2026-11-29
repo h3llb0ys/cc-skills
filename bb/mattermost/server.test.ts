@@ -22,6 +22,7 @@ db.execute("insert into watches values (?,?)",(row["id"],json.dumps(row)))
 db.commit()`;
   type Handlers = {
     list(): Promise<unknown>;
+    summaryLink(input: { id: number; chat: string }): Promise<unknown>;
     finishSetup(input: {id:string; chat:string}): Promise<null>;
     board(input: {answer:number; attention:number; resolved:number}): Promise<unknown>;
     readCard(input: {id:number; revision:number}): Promise<null>;
@@ -34,10 +35,12 @@ db.commit()`;
   };
   let handlers!: Handlers;
   const invalidate = vi.fn();
+  const listEvents = vi.fn();
+  const listThreads = vi.fn();
   try {
     execFileSync("python3", ["-c", init, join(dir,"watches.sqlite3"), id]);
     plugin({ agents:{contributeInstructions:()=>{}}, pluginId:"mattermost", settings:{define:()=>({get:async()=>({stateDirectory:dir})})},
-      sdk:{threads:{get: async ({threadId}: {threadId:string}) => ({id:threadId, projectId:"proj1", environmentId:"new-env", visibility:"visible"})},
+      sdk:{threads:{list:listThreads,events:{list:listEvents},get: async ({threadId}: {threadId:string}) => ({id:threadId, projectId:"proj1", environmentId:"new-env", visibility:"visible"})},
         plugins:{list:async()=>({plugins:[{id:"mattermost",rootDir:process.cwd()}]})}},
       storage:{kv:{get:async()=>undefined}},realtime:{publish:()=>{}},
       rpc:{experimental_invalidate:invalidate, register: (_:unknown,h:Handlers)=>{handlers=h;}} } as unknown as BbPluginApi);
@@ -85,6 +88,35 @@ row=json.loads(db.execute("select data from watches where id=?",(sys.argv[2],)).
 row.update(schedule=None,setup_pending=True,environment="old-env")
 db.execute("update watches set data=? where id=?",(json.dumps(row),row["id"]))
 db.commit()`;
+    const deliveryFixture = `import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.execute("INSERT INTO summaries(id,chat,source,headline,body,draft,url,status,created,opened,platform) VALUES (1,'thread1','QA','H','B','D','https://mm.example/team/pl/abc','answer',1800000000,0,'bb')")
+db.execute("INSERT INTO summary_delivery VALUES (1,'thread1',NULL,'exact-marker')")
+db.commit()`;
+    execFileSync("python3", ["-c", deliveryFixture, join(dir, "watches.sqlite3")]);
+    const summary = { type: "text", text: "Draft\n\n<!-- mattermost-summary:exact-marker -->" };
+    const other = { type: "text", text: "Other question" };
+    const event = { type: "client/turn/requested", createdAt: 1800000001000, seq: 5 };
+    const agentOnly = { ...summary, visibility: "agent-only" };
+    listEvents.mockResolvedValueOnce([
+      { ...event, seq: 9, data: { input: [agentOnly] } },
+      { ...event, data: { input: [agentOnly, summary, other], inputGroups: [[agentOnly], [summary], [other]] } },
+    ]);
+    await expect(handlers.summaryLink({ id: 1, chat: "thread1" })).resolves.toEqual({ link: { thread: "thread1", seq: 5 } });
+    listEvents.mockResolvedValueOnce([{ ...event, data: { input: [other, summary], inputGroups: [[other], [summary]] } }])
+      .mockResolvedValueOnce([]);
+    await expect(handlers.summaryLink({ id: 1, chat: "thread1" })).resolves.toEqual({ link: null });
+    await expect(handlers.summaryLink({ id: 1, chat: "other" })).resolves.toEqual({ link: null });
+    execFileSync("python3", ["-c", `import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE summary_delivery SET thread=NULL WHERE summary=1")`, join(dir, "watches.sqlite3")]);
+    listThreads.mockResolvedValueOnce([{ id: "old-child", createdAt: 1799999999000 },
+      { id: "new-child", createdAt: 1800000001000 }]);
+    listEvents.mockResolvedValueOnce([{ ...event, data: { input: [summary] } }]);
+    await expect(handlers.summaryLink({ id: 1, chat: "thread1" })).resolves.toEqual({ link: { thread: "new-child", seq: 5 } });
+    expect(listThreads).toHaveBeenCalledWith(expect.objectContaining({ parentThreadId: "thread1" }));
+    expect(listEvents).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "new-child" }));
+
     const dbFile = join(dir, "watches.sqlite3");
     execFileSync("python3", ["-c", pending, dbFile, id]);
     const native = join(dir, "bb-test");
