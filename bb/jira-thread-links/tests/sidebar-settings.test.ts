@@ -74,3 +74,26 @@ test('successful immediate save ignores an older read and follows later remote u
   assert.equal(slot.getByRole('button',{name:'#ef4444'}).getAttribute('aria-pressed'),'true');
  }finally{slot.lifecycle.unmount();}
 });
+
+test('save response does not discard a newer in-flight read started during the save', async () => {
+  const { fireEvent, act } = await import('@testing-library/react');
+  let reads = 0;
+  let resolveSave!: (value: { color: string; revision: number }) => void;
+  let resolveNewerRead!: (value: { color: string; revision: number }) => void;
+  const slot = await mount({
+    sidebarAppearance: () => {
+      reads++;
+      if (reads === 1) return { color: null, revision: 0 };
+      return new Promise(resolve => { resolveNewerRead = resolve; });
+    },
+    saveSidebarAppearance: () => new Promise(resolve => { resolveSave = resolve; }),
+  });
+  try {
+    fireEvent.click(slot.getByRole('button', { name: '#ef4444' }));
+    await act(async () => { slot.behavior.emitRealtime('sidebar-appearance-changed', {}); });
+    await act(async () => { resolveSave({ color: '#ef4444', revision: 1 }); });
+    assert.equal(slot.getByRole('button', { name: '#ef4444' }).getAttribute('aria-pressed'), 'true');
+    await act(async () => { resolveNewerRead({ color: '#f97316', revision: 2 }); });
+    assert.equal(slot.getByRole('button', { name: '#f97316' }).getAttribute('aria-pressed'), 'true');
+  } finally { slot.lifecycle.unmount(); }
+});

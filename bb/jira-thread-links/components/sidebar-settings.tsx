@@ -9,37 +9,51 @@ export function useSidebarAppearance() {
   const connection = useRealtimeConnectionState();
   const [value, setValue] = useState<SidebarAppearance>();
   const [error, setError] = useState('');
-  const version = useRef(0);
-  const committedVersion = useRef(0);
+  const readSeq = useRef(0);
+  const minAcceptedReadSeq = useRef(0);
+  const committedRevision = useRef(-1);
 
   const refresh = useCallback(async () => {
-    const request = ++version.current;
+    const request = ++readSeq.current;
     try {
       const next = await rpc.call('sidebarAppearance', null);
-      if (request === version.current) {
-        committedVersion.current = request;
-        setValue(next);
-        setError('');
-      }
+      if (request < minAcceptedReadSeq.current) return;
+      if (next.revision !== undefined && next.revision < committedRevision.current) return;
+      if (request < readSeq.current && next.revision === undefined) return;
+      if (next.revision !== undefined) committedRevision.current = next.revision;
+      setValue(next);
+      setError('');
     } catch (cause) {
-      if (request === version.current) setError(`Не удалось загрузить цвет: ${String(cause)}`);
+      if (request >= minAcceptedReadSeq.current && request === readSeq.current) {
+        setError(`Не удалось загрузить цвет: ${String(cause)}`);
+      }
     }
   }, [rpc]);
 
   useEffect(() => {
     void refresh();
-    return () => { version.current++; };
+    return () => { minAcceptedReadSeq.current = ++readSeq.current; };
   }, [refresh, connection]);
 
   useRealtime('sidebar-appearance-changed', () => { void refresh(); });
 
-  const beginSave = useCallback(() => committedVersion.current, []);
-  const acceptSaved = useCallback((next: SidebarAppearance, baseVersion: number) => {
-    if (committedVersion.current !== baseVersion) return;
-    const nextVersion = ++version.current;
-    committedVersion.current = nextVersion;
-    setValue(next);
-    setError('');
+  const beginSave = useCallback(() => readSeq.current, []);
+  const acceptSaved = useCallback((next: SidebarAppearance, saveStartReadSeq: number) => {
+    // Reject only reads that started BEFORE this save began; never discard a newer read started during the save.
+    if (saveStartReadSeq + 1 > minAcceptedReadSeq.current) {
+      minAcceptedReadSeq.current = saveStartReadSeq + 1;
+    }
+    if (next.revision !== undefined) {
+      if (next.revision < committedRevision.current) return;
+      committedRevision.current = next.revision;
+      setValue(next);
+      setError('');
+      return;
+    }
+    if (readSeq.current === saveStartReadSeq) {
+      setValue(next);
+      setError('');
+    }
   }, []);
 
   return { data: value, error, refresh, beginSave, acceptSaved };

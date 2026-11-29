@@ -1,6 +1,6 @@
 import { ColorPalette } from '../../shared-ui/color-palette';
 import { useEffect, useRef, useState } from 'react';
-import { experimental_useRpcQuery, useRpc } from '@get-bb/plugin-sdk/app';
+import { useRpc } from '@get-bb/plugin-sdk/app';
 import { rpcContract } from '../server';
 import { getHeadingDefaultFontSize } from '../lib/decorate';
 import {
@@ -68,7 +68,11 @@ function Editor({ target, initial, onClose, onSaved }: {
     setPending(true);
     setError('');
     try {
-      await rpc.call('save', { target: target.key, appearance: reset ? null : parsed.data! });
+      await rpc.call('save', {
+        target: target.key,
+        appearance: reset ? null : parsed.data!,
+        ...(reset ? {} : { base: initial }),
+      });
       onSaved();
       onClose();
     } catch (cause) {

@@ -98,3 +98,29 @@ test('closing the editor cancels an in-flight candidates scan on the server', as
     slot.lifecycle.unmount();
   }
 });
+
+test('editor explains legacy or cross-instance bindings before reconfirming', async () => {
+  const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+  const { act } = await import('@testing-library/react');
+  const app = await loadPluginApp(() => import('../app'));
+  const slot = renderSlot(app.appOverlays[0], {}, {
+    rpc: {
+      list: () => ({
+        thr_legacy: {
+          keys: ['AFT-1'], revision: 1, reason: 'old', updatedAt: 1,
+          issues: [], prefix: 'AFT', currentInstance: 'https://jira-b.example',
+        },
+      }),
+      candidates: () => ({ candidates: [], truncated: false }),
+    },
+  });
+  try {
+    await act(async () => {
+      window.dispatchEvent(new dom.window.CustomEvent('jira-thread-links:edit', { detail: 'thr_legacy' }));
+    });
+    const notice = await slot.findByRole('status');
+    assert.match(notice.textContent ?? '', /без указания сервера Jira/i);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});

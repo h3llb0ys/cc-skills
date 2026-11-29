@@ -39,7 +39,11 @@ test('editor cannot save before settings load and preserves the saved choice',as
   assert.equal(icon.getAttribute('aria-pressed'),'true');
   fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
   await waitFor(()=>assert.equal(edits.length,1));
-  assert.deepEqual(edits[0],{target:'section:sec_a',appearance:{color:'#ec4899',icon:'rocket',emoji:null}});
+  assert.deepEqual(edits[0],{
+    target:'section:sec_a',
+    appearance:{color:'#ec4899',icon:'rocket',emoji:null},
+    base:{color:'#ec4899',icon:'rocket',emoji:null},
+  });
  } finally {slot.lifecycle.unmount();}
 });
 test('failed load requires retry, and no-icon preview contains no fallback icon',async()=>{
@@ -71,7 +75,11 @@ test('search finds new icons in Russian and saves font size with the selected ic
   assert.equal(edits.length,0);
   fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
   await waitFor(()=>assert.equal(edits.length,1));
-  assert.deepEqual(edits[0],{target:'section:sec_a',appearance:{color:null,icon:'server',emoji:null,fontSize:18}});
+  assert.deepEqual(edits[0],{
+    target:'section:sec_a',
+    appearance:{color:null,icon:'server',emoji:null,fontSize:18},
+    base:{color:null,icon:null,emoji:null},
+  });
  } finally {slot.lifecycle.unmount();}
 });
 test('resetting font size preserves the icon and color and empty searches are recoverable',async()=>{
@@ -88,7 +96,11 @@ test('resetting font size preserves the icon and color and empty searches are re
   fireEvent.click(slot.getByRole('button',{name:'Размер по умолчанию'}));
   fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
   await waitFor(()=>assert.equal(edits.length,1));
-  assert.deepEqual(edits[0],{target:'section:sec_a',appearance:{color:'#ec4899',icon:'rocket',emoji:null,fontSize:null}});
+  assert.deepEqual(edits[0],{
+    target:'section:sec_a',
+    appearance:{color:'#ec4899',icon:'rocket',emoji:null,fontSize:null},
+    base:{color:'#ec4899',icon:'rocket',emoji:null,fontSize:16},
+  });
  } finally {slot.lifecycle.unmount();}
 });
 test('default size and reset preview use the native heading font size',async()=>{

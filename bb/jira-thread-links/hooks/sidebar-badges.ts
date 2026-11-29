@@ -84,9 +84,17 @@ export function useSidebarBadges() {
   useEffect(() => {
     mounted.current = true;
     void refreshAll();
+    const onFocus = () => { void refreshAll(); };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void refreshAll();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       mounted.current = false;
       listGeneration.current++;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [refreshAll, connection]);
 

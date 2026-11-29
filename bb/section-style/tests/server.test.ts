@@ -95,3 +95,36 @@ test('corrupted entries in KV do not block reading or saving valid overrides', a
   assert.deepEqual(await harness.behavior.callRpc('list', null), {});
  } finally { await harness.lifecycle.dispose(); }
 });
+
+test('merges concurrent edits to different fields and rejects conflicting edits to the same field', async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: 'section-style' });
+  try {
+    plugin(bb);
+    const base = { color: '#ec4899', icon: 'folder' as const, emoji: null };
+    await harness.behavior.callRpc('save', { target: 'section:sec_a', appearance: base });
+    // Window 1 changes icon only.
+    await harness.behavior.callRpc('save', {
+      target: 'section:sec_a',
+      base,
+      appearance: { ...base, icon: 'server' },
+    });
+    // Window 2 opened on the same base and changes color only; icon from Window 1 must be preserved.
+    await harness.behavior.callRpc('save', {
+      target: 'section:sec_a',
+      base,
+      appearance: { ...base, color: '#22c55e' },
+    });
+    assert.deepEqual(await harness.behavior.callRpc('list', null), {
+      'section:sec_a': { color: '#22c55e', icon: 'server', emoji: null },
+    });
+    // Window 3 opened on old base and also changes color to a different value -> conflict.
+    await assert.rejects(
+      harness.behavior.callRpc('save', {
+        target: 'section:sec_a',
+        base,
+        appearance: { ...base, color: '#3b82f6' },
+      }),
+      /другом окне/i,
+    );
+  } finally { await harness.lifecycle.dispose(); }
+});

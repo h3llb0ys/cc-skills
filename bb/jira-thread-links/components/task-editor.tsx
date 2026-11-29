@@ -220,6 +220,13 @@ export function TaskEditor() {
           Выбранные задачи и ручной ввод сохраняются вместе. Пустое поле убирает все привязки.
           {view?.prefix ? ` Короткие номера относятся к ${view.prefix}.` : ' Указывай полный ключ задачи.'}
         </p>
+        {view && view.keys.length > 0 && view.currentInstance !== undefined && view.instance !== view.currentInstance && (
+          <p role="status" style={{ fontSize: 12, marginTop: 8, color: 'var(--muted-foreground)' }}>
+            {view.instance
+              ? `Привязка относится к другому серверу Jira (${view.instance}). Нажми «Сохранить», чтобы перепривязать задачи к текущему серверу, или очисти поле.`
+              : 'Привязка сохранена без указания сервера Jira (старая версия). Нажми «Сохранить», чтобы подтвердить задачи для текущего сервера, или очисти поле.'}
+          </p>
+        )}
         {view?.issues.filter(issue => selectedKeys.has(issue.key)).map(issue => (
           <div key={issue.key} style={{ display: 'flex', gap: 8, marginTop: 8, fontSize: 12 }}>
             <span style={{ flex: 1 }}>{issue.key} · {issue.summary}</span>

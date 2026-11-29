@@ -1,6 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { appearanceSchema, targetSchema, type Appearance } from './lib/appearance';
+import { appearanceSchema, emptyAppearance, targetSchema, type Appearance } from './lib/appearance';
 
 export const appearancesTag = 'appearances';
 
@@ -11,8 +11,47 @@ const appearancesSchema = z.record(targetSchema, appearanceSchema).refine(
 
 export const rpcContract = defineRpcContract({
   list: { input: z.null(), output: appearancesSchema, tags: () => [appearancesTag] },
-  save: { input: z.object({ target: targetSchema, appearance: appearanceSchema.nullable() }), output: z.null() },
+  save: {
+    input: z.object({
+      target: targetSchema,
+      appearance: appearanceSchema.nullable(),
+      base: appearanceSchema.nullable().optional(),
+    }),
+    output: z.null(),
+  },
 });
+
+function mergeAppearance(current: Appearance, base: Appearance, next: Appearance): Appearance {
+  const merged: Appearance = { ...current };
+  if (next.color !== base.color) {
+    if (current.color !== base.color && current.color !== next.color) {
+      throw new Error('Оформление изменилось в другом окне. Откройте редактор заново.');
+    }
+    merged.color = next.color;
+  }
+  const badgeChangedByUser = next.icon !== base.icon || next.emoji !== base.emoji;
+  if (badgeChangedByUser) {
+    const badgeChangedRemotely =
+      (current.icon !== base.icon || current.emoji !== base.emoji) &&
+      (current.icon !== next.icon || current.emoji !== next.emoji);
+    if (badgeChangedRemotely) {
+      throw new Error('Оформление изменилось в другом окне. Откройте редактор заново.');
+    }
+    merged.icon = next.icon;
+    merged.emoji = next.emoji;
+  }
+  const baseFont = base.fontSize ?? null;
+  const nextFont = next.fontSize ?? null;
+  const currentFont = current.fontSize ?? null;
+  if (nextFont !== baseFont) {
+    if (currentFont !== baseFont && currentFont !== nextFont) {
+      throw new Error('Оформление изменилось в другом окне. Откройте редактор заново.');
+    }
+    if (nextFont === null) delete merged.fontSize;
+    else merged.fontSize = nextFont;
+  }
+  return appearanceSchema.parse(merged);
+}
 
 function decodeAppearances(raw: unknown): Record<string, Appearance> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
@@ -72,8 +111,13 @@ export default function plugin(bb: BbPluginApi) {
     save: input => {
       const job = queue.then(async () => {
         const rows = await read();
-        if (input.appearance) rows[input.target] = input.appearance;
-        else delete rows[input.target];
+        if (input.appearance) {
+          rows[input.target] = input.base !== undefined
+            ? mergeAppearance(rows[input.target] ?? emptyAppearance, input.base ?? emptyAppearance, input.appearance)
+            : input.appearance;
+        } else {
+          delete rows[input.target];
+        }
         const next = appearancesSchema.parse(rows);
         // A single KV write keeps additions, resets and their index atomic.
         await bb.storage.kv.set('appearances', next);

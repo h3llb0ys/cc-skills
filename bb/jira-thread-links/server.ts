@@ -112,6 +112,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   let lastSeenInstance: string | null | undefined;
+  let disposed = false;
   async function jiraInstance(): Promise<string | null> {
     let resolved: string | null = null;
     try {
@@ -120,12 +121,21 @@ export default function plugin(bb: BbPluginApi) {
     } catch {
       resolved = null;
     }
-    if (lastSeenInstance !== undefined && lastSeenInstance !== resolved) {
+    if (!disposed && lastSeenInstance !== undefined && lastSeenInstance !== resolved) {
       bb.realtime.publish('bindings-changed', {});
     }
     lastSeenInstance = resolved;
     return resolved;
   }
+
+  const instanceWatchdog = setInterval(() => {
+    if (!disposed && lastSeenInstance !== undefined) void jiraInstance();
+  }, 15_000);
+  if (typeof instanceWatchdog === 'object' && 'unref' in instanceWatchdog) instanceWatchdog.unref();
+  bb.onDispose(() => {
+    disposed = true;
+    clearInterval(instanceWatchdog);
+  });
 
   function cacheKeyFor(key: string, instance: string | null) {
     return instance ? `issue:${instance}:${key}` : `issue:${key}`;
@@ -366,13 +376,26 @@ export default function plugin(bb: BbPluginApi) {
     });
   });
 
+  let appearanceSaveQueue: Promise<unknown> = Promise.resolve();
   bb.rpc.register(rpcContract, {
-    sidebarAppearance: async () => sidebarAppearanceSchema.parse(await bb.storage.kv.get('sidebar-appearance') ?? { color: null }),
-    saveSidebarAppearance: async appearance => {
-      await bb.storage.kv.set('sidebar-appearance', appearance);
-      bb.rpc.experimental_invalidate([sidebarAppearanceTag]);
-      bb.realtime.publish('sidebar-appearance-changed', {});
-      return appearance;
+    sidebarAppearance: async () => {
+      await appearanceSaveQueue;
+      return sidebarAppearanceSchema.parse(await bb.storage.kv.get('sidebar-appearance') ?? { color: null, revision: 0 });
+    },
+    saveSidebarAppearance: appearance => {
+      const job = appearanceSaveQueue.then(async () => {
+        const current = sidebarAppearanceSchema.safeParse(await bb.storage.kv.get('sidebar-appearance')).data;
+        const next = {
+          color: appearance.color,
+          revision: (current?.revision ?? 0) + 1,
+        };
+        await bb.storage.kv.set('sidebar-appearance', next);
+        bb.rpc.experimental_invalidate([sidebarAppearanceTag]);
+        bb.realtime.publish('sidebar-appearance-changed', {});
+        return next;
+      });
+      appearanceSaveQueue = job.catch(() => {});
+      return job;
     },
     cancelCandidates: async ({ scanId }) => {
       const controller = activeCandidateScans.get(scanId);
