@@ -28,7 +28,7 @@ export function heading(cycle: Cycle): string {
 
 export function caption(cycle: Cycle): string {
   const { done, total, current, complete } = progress(cycle);
-  if (complete || current === null) return "цикл завершён · ничего не закоммичено";
+  if (complete || current === null) return "Цикл завершён";
 
   return `${done}/${total} · этап ${current}: ${STAGES[current]}`;
 }
@@ -83,7 +83,7 @@ function Substeps({ stage, index }: { stage: Stage; index: number }) {
   return (
     <div className="col-start-3 col-end-5 flex gap-2.5 text-xs text-muted-foreground">
       {substeps.map(({ key, label }) => {
-        const done = stage.status === "done" || stage.substeps.includes(key);
+        const done = stage.substeps.includes(key);
 
         return (
           <span key={key} className={done ? "text-foreground" : ""}>
@@ -123,9 +123,12 @@ function StageRow({ stage, index }: { stage: Stage; index: number }) {
 }
 
 function Checks({ cycle }: { cycle: Cycle }) {
+  const entries = Object.entries(cycle.checks);
+  if (entries.length === 0) return null;
+
   return (
     <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border pt-3">
-      {Object.entries(cycle.checks).map(([name, status]) => (
+      {entries.map(([name, status]) => (
         <span
           key={name}
           className={`rounded px-2 py-0.5 font-mono text-[11px] ${
@@ -135,7 +138,6 @@ function Checks({ cycle }: { cycle: Cycle }) {
           {status === "ok" ? "✓" : "✗"} {name}
         </span>
       ))}
-      <span className="ml-auto text-[11px] text-muted-foreground">🔒 не закоммичено</span>
     </div>
   );
 }

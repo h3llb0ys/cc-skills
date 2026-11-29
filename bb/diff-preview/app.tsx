@@ -1,4 +1,4 @@
-import { definePluginApp, useBbContext, useSettings } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useBbContext, useSettings, useSidebarSplitLayout } from "@get-bb/plugin-sdk/app";
 
 import { FileLinkPreview } from "./components/file-link-preview";
 import { Preview } from "./components/preview";
@@ -8,12 +8,13 @@ import "./app.css";
 
 function DiffPreviewOverlay() {
   const { threadId } = useBbContext();
+  const splitLayout = useSidebarSplitLayout();
   const { values } = useSettings();
-  const gitEnabled = values?.enabled !== false;
+  const gitEnabled = values !== undefined && values.enabled !== false;
   const linksEnabled = values !== undefined && values.fileLinks !== false;
   const delay = values?.delay === delayOptions[0] ? 250 : values?.delay === delayOptions[2] ? 800 : 500;
-  const { anchor, dismiss } = useHoveredFile(gitEnabled, linksEnabled, delay, threadId);
-  if (!threadId || !anchor) return null;
+  const { anchor, dismiss } = useHoveredFile(gitEnabled, linksEnabled, delay, threadId, splitLayout?.panes ?? null);
+  if (!anchor) return null;
   if (anchor.kind === "link") return <FileLinkPreview
     key={JSON.stringify([anchor.threadId, anchor.href])}
     anchor={anchor}
@@ -21,8 +22,8 @@ function DiffPreviewOverlay() {
     dismiss={dismiss}
   />;
   return <Preview
-    key={JSON.stringify([threadId, anchor.path])}
-    threadId={threadId}
+    key={JSON.stringify([anchor.threadId, anchor.path])}
+    threadId={anchor.threadId}
     anchor={anchor}
     overlay={values?.placement !== placementOptions[1]}
     lineNumbers={values?.lineNumbers !== false}

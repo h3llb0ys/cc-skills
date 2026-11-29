@@ -1,10 +1,9 @@
-import { useSdk } from "@get-bb/plugin-sdk/app";
+import { experimental_usePluginId, useSdk } from "@get-bb/plugin-sdk/app";
 import { useEffect, useState } from "react";
 
-import { fileExcerpt } from "../file-link";
+import { filePreviewResultSchema } from "../contract";
+import type { fileExcerpt } from "../file-link";
 import { usePreviewPosition, type Anchor } from "../hooks/hover";
-
-const maxFileSize = 1024 * 1024;
 
 export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
   anchor: Extract<Anchor, { kind: "link" }>;
@@ -12,6 +11,7 @@ export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
   dismiss: () => void;
 }) {
   const sdk = useSdk();
+  const pluginId = experimental_usePluginId();
   const position = usePreviewPosition(anchor, false, dismiss);
   const visible = position !== null;
   const [result, setResult] = useState<ReturnType<typeof fileExcerpt> | string>("Loading file…");
@@ -24,22 +24,20 @@ export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
     setResult("Loading file…");
     const load = async () => {
       try {
-        const thread = await sdk.threads.get({ threadId, signal });
+        const response = await sdk.plugins.callRpc({
+          pluginId,
+          method: "readFileExcerpt",
+          input: { threadId, path, start, end },
+          outputSchema: filePreviewResultSchema,
+          signal,
+        });
         if (signal.aborted) return;
-        if (!thread.environmentId) throw new Error("Missing thread environment");
-        const environment = await sdk.environments.get({ environmentId: thread.environmentId, signal });
-        if (signal.aborted) return;
-        if (!environment.hostId) throw new Error("Missing environment host");
-        const file = await sdk.files.read({ hostId: environment.hostId, path, signal });
-        if (signal.aborted) return;
-        if (file.contentEncoding !== "utf8") {
-          setResult("Preview is available for text files.");
-        } else if (file.sizeBytes > maxFileSize) {
-          setResult("This file is too large to preview.");
-        } else {
-          const lines = fileExcerpt(file.content, { path, start, end });
-          setResult(lines.length ? lines : file.content ? "The linked line is outside the file." : "The file is empty.");
-        }
+        if (response.status === "ok") setResult(response.lines);
+        else if (response.status === "binary") setResult("Preview is available for text files.");
+        else if (response.status === "too-large") setResult("This file is too large to preview.");
+        else if (response.status === "out-of-range") setResult("The linked line is outside the file.");
+        else if (response.status === "empty") setResult("The file is empty.");
+        else setResult("File preview unavailable.");
       } catch {
         if (!signal.aborted) setResult("File preview unavailable.");
       }
@@ -56,7 +54,7 @@ export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
       controller.abort();
       unsubscribe();
     };
-  }, [sdk, threadId, path, start, end, dismiss, visible]);
+  }, [sdk, pluginId, threadId, path, start, end, dismiss, visible]);
 
   if (!position) return null;
   const title = start === null ? path : `${path}:${start}${end !== start ? `–${end}` : ""}`;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
-import { mrKey, mrUrl, type MergeRequest, type Snapshot } from '../contract';
+import { mrKey, mrUrl, rpc, type MergeRequest, type Snapshot } from '../contract';
 import { presentation } from '../presentation';
 import plugin from '../server';
 
@@ -25,11 +25,15 @@ function fixture() {
   let select!: (input: { threadId: string; key: string }, context: { experimental_signal: AbortSignal }) => Promise<boolean>;
   let watch!: (read: { key: string }, signal: AbortSignal) => Promise<void>;
   let minutes = 0;
+  let gitlabHosts = repo.hostname;
   let settingsChanged!: () => void;
   const details = new Map([first, second].map(mr => [mrKey(mr), mr]));
   const fixture = {
     candidates: [first],
     active: first.branch,
+    checkoutProject: repo.project,
+    onCheckout: undefined as (() => Promise<void> | void) | undefined,
+    onDetails: undefined as (() => Promise<void> | void) | undefined,
     details,
     current: () => value,
     snapshot: (keys: string[]) => readSnapshots({ keys }),
@@ -37,6 +41,7 @@ function fixture() {
     requests: () => [discoveryReads, detailReads],
     choose: (mr: MergeRequest) => select({ threadId, key: mrKey(mr) }, { experimental_signal: new AbortController().signal }),
     interval: (value: number) => { minutes = value; settingsChanged(); },
+    setHosts: (value: string) => { gitlabHosts = value; },
     enter: () => {
       const controller = new AbortController();
       const done = watch({ key: threadId }, controller.signal);
@@ -46,18 +51,28 @@ function fixture() {
   plugin({
     hosts: { experimental_client: () => ({
       call: async (method: string, input: { mr: MergeRequest }) => {
+        if (method === 'checkout') {
+          await fixture.onCheckout?.();
+          return { hostname: repo.hostname, project: fixture.checkoutProject, branch: fixture.active };
+        }
         if (method === 'discover') {
           discoveryReads++;
-          return { active: { ...repo, branch: fixture.active }, candidates: fixture.candidates };
+          const canonicalProject = fixture.candidates[0]?.project ?? fixture.checkoutProject;
+          return {
+            active: { hostname: repo.hostname, project: canonicalProject, branch: fixture.active },
+            checkout: { hostname: repo.hostname, project: fixture.checkoutProject, branch: fixture.active },
+            candidates: fixture.candidates,
+          };
         }
         detailReads++;
+        await fixture.onDetails?.();
         const result = details.get(mrKey(input.mr));
         if (!result) throw new Error('offline');
         return result;
       },
     }) },
     settings: { define: () => ({
-      get: async () => ({ gitlabHosts: repo.hostname, refreshMinutes: minutes }),
+      get: async () => ({ gitlabHosts, refreshMinutes: minutes }),
       onChange: (callback: () => void) => { settingsChanged = callback; },
     }) },
     sdk: {
@@ -206,4 +221,88 @@ test('reads cached sidebar statuses in one batch and fills in missing threads wi
   assert.equal(result[threadId].links[0].iid, 12);
   assert.deepEqual(result.thr_missing.links, []);
   assert.deepEqual(env.requests(), before);
+});
+
+test('choose rejects a candidate after checkout branch changes before or during details fetch', async () => {
+  const env = fixture();
+  const alternative = { ...second, branch: first.branch, target: 'release' };
+  env.candidates = [first, alternative];
+  env.details.set(mrKey(alternative), alternative);
+  const leave = env.enter();
+  try {
+    await eventually(() => assert.equal(env.current()?.candidates.length, 2));
+    env.onDetails = () => { env.active = 'main'; };
+    assert.equal(await env.choose(alternative), false);
+    assert.deepEqual(env.current()?.links, []);
+  } finally {
+    await leave();
+  }
+});
+
+test('choose accepts a candidate when GitLab canonicalized a renamed project path', async () => {
+  const env = fixture();
+  env.checkoutProject = 'group/old-repo';
+  const renamedA = { ...first, project: 'group/renamed-repo' };
+  const renamedB = { ...second, project: 'group/renamed-repo', branch: first.branch, target: 'release' };
+  env.candidates = [renamedA, renamedB];
+  env.details.set(mrKey(renamedB), renamedB);
+  const leave = env.enter();
+  try {
+    await eventually(() => assert.equal(env.current()?.candidates.length, 2));
+    assert.equal(await env.choose(renamedB), true);
+    assert.deepEqual(env.current()?.links.map(mr => mr.iid), [13]);
+  } finally {
+    await leave();
+  }
+});
+
+test('auto-link stops if the GitLab host is removed from settings while checkout verification is in flight', async () => {
+  const env = fixture();
+  let checkoutChecked = false;
+  env.onCheckout = () => {
+    checkoutChecked = true;
+    env.setHosts('');
+  };
+  const leave = env.enter();
+  try {
+    await eventually(() => assert.equal(checkoutChecked, true));
+    await delay(20);
+    assert.deepEqual(env.current()?.links ?? [], []);
+  } finally {
+    await leave();
+  }
+});
+
+test('snapshot handles more than 200 thread keys by chunking SDK metadata reads', async () => {
+  const env = fixture();
+  const many = Array.from({ length: 205 }, (_, index) => `thr_${index}`);
+  const result = await env.snapshot(many);
+  assert.equal(Object.keys(result).length, 205);
+  assert.deepEqual(env.batches.map(batch => batch.length), [200, 5]);
+});
+
+test('removing a GitLab host mid-refresh marks its links stale instead of saving fresh details', async () => {
+  const env = fixture();
+  let leave = env.enter();
+  try {
+    await eventually(() => assert.equal(env.current()?.links[0]?.iid, 12));
+    await leave();
+    env.candidates = [];
+    env.details.set(mrKey(first), { ...first, pipeline: 'passed' });
+    env.onDetails = () => { env.setHosts(''); };
+    leave = env.enter();
+    await eventually(() => assert.equal(env.current()?.links[0]?.stale, true));
+    assert.equal(env.current()?.links[0]?.pipeline, 'warning');
+  } finally {
+    await leave();
+  }
+});
+
+test('validates registered RPC contract inputs and outputs', async () => {
+  const env = fixture();
+  const validInput = rpc.snapshot.input.parse({ keys: ['thr_one'] });
+  const result = rpc.snapshot.output.parse(await env.snapshot(validInput.keys));
+  assert.deepEqual(result.thr_one.links, []);
+  assert.throws(() => rpc.snapshot.input.parse({ keys: ['bad-id'] }));
+  assert.throws(() => rpc.choose.input.parse({ threadId: 'bad-id', key: 'x' }));
 });

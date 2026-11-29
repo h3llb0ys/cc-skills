@@ -1,6 +1,6 @@
 # BB shared UI
 
-Jira Thread Links, Section Style и Workspace Labels импортируют палитру из этого
+Jira Thread Links, Mattermost, Section Style и Workspace Tools импортируют палитру из этого
 каталога. Каждый плагин включает её в свой бандл при сборке BB.
 
 Для локальных тестов и проверки типов сначала выполните `npm ci --prefix bb/shared-ui`

@@ -13,21 +13,34 @@ export default function plugin(bb: BbPluginApi) {
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flight: Promise<Snapshot> | undefined;
-  const options = async () =>
-    optionsSchema.parse((await bb.storage.kv.get("options")) ?? {});
+  const options = async () => {
+    const raw = await bb.storage.kv.get("options");
+    const parsed = optionsSchema.safeParse(raw ?? {});
+    if (parsed.success) return parsed.data;
+    bb.log.warn("Invalid stored provider-limits options; falling back to defaults.");
+    return optionsSchema.parse({});
+  };
   async function snapshot(): Promise<Snapshot> {
     if (flight) return flight;
     const config = await options();
     if (flight) return flight;
     const now = Date.now();
+    const hasExpiredWindow = cache.rows.some((row) =>
+      row.windows.some((window) => {
+        const reset = Date.parse(window.resetsAt ?? "");
+        return Number.isFinite(reset) && reset <= now;
+      }),
+    );
     const retryMs =
-      cache.error || cache.rows.some((row) => row.status === "error")
+      cache.error ||
+      cache.rows.some((row) => row.status === "error") ||
+      hasExpiredWindow
         ? Math.min(config.refreshSeconds * 1000, 60_000)
         : config.refreshSeconds * 1000;
     const resetDue = cache.rows.some((row) =>
       row.windows.some((window) => {
         const reset = Date.parse(window.resetsAt ?? "");
-        return reset <= now && reset > (lastAttempt ?? 0);
+        return Number.isFinite(reset) && reset <= now && reset > (lastAttempt ?? 0);
       }),
     );
     if (lastAttempt !== null && now - lastAttempt < retryMs && !resetDue)
@@ -66,7 +79,9 @@ export default function plugin(bb: BbPluginApi) {
           updatedAt: Date.now(),
           error: null,
         };
-      } catch {
+      } catch (error) {
+        const reason = error instanceof Error ? error.name : "Error";
+        bb.log.warn(`Failed to refresh provider usage limits (${reason}).`);
         cache = {
           ...cache,
           error:

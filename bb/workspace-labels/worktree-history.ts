@@ -1,6 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { createHash } from 'node:crypto';
-import { worktreeHistoryTag, worktreeTag, type LinkedWorktree } from './cleanup/contract';
+import { pendingBranchSchema, worktreeHistoryTag, worktreeTag, type LinkedWorktree, type PendingBranch } from './cleanup/contract';
 
 export type HistoryEntry = {
   key: string;
@@ -47,7 +47,16 @@ export function createWorktreeHistory(bb: BbPluginApi) {
           checkout_key TEXT NOT NULL,
           PRIMARY KEY (scope_id, source_id, checkout_key)
         );
-      `, 'CREATE INDEX worktree_history_checkout ON worktree_history (checkout_key)']);
+      `, 'CREATE INDEX worktree_history_checkout ON worktree_history (checkout_key)', `
+        CREATE TABLE pending_branch_cleanup (
+          checkout_key TEXT PRIMARY KEY,
+          thread_id TEXT,
+          host_id TEXT NOT NULL,
+          data TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX pending_branch_thread ON pending_branch_cleanup (thread_id);
+      `]);
       initialized = true;
     }
     return db;
@@ -67,12 +76,23 @@ export function createWorktreeHistory(bb: BbPluginApi) {
     })();
   }
 
-  function linked(sourceId: string, sourceTitle: string | null, scopes: string[], binding: LinkedWorktree, linkedAt?: number) {
+  function linked(
+    sourceId: string,
+    sourceTitle: string | null,
+    scopes: string[],
+    binding: LinkedWorktree,
+    linkedAt?: number,
+  ) {
     // Git common directories use the host's path separators, which may differ from the server's.
     const gitPath = binding.gitDir.split(/[\\/]/).filter(Boolean);
     const repository = gitPath.at(-1) === '.git' ? gitPath.at(-2) ?? null : gitPath.at(-1) ?? null;
     remember(sourceId, scopes, worktreeKey(binding), {
-      ...binding, repository, sourceTitle, binding,
+      path: binding.path,
+      hostId: binding.hostId,
+      branch: binding.branch,
+      repository,
+      sourceTitle,
+      binding,
     }, linkedAt);
   }
 
@@ -108,5 +128,58 @@ export function createWorktreeHistory(bb: BbPluginApi) {
       .get(worktreeKey(binding)));
   }
 
-  return { remember, linked, list, owners, markRemoved, restoreNative, isRemoved };
+  function hasSource(sourceId: string) {
+    return Boolean(database().prepare('SELECT 1 FROM worktree_history WHERE source_id = ? LIMIT 1')
+      .get(sourceId));
+  }
+
+  function savePendingBranch(
+    checkoutKey: string,
+    threadId: string | null,
+    hostId: string,
+    branch: PendingBranch,
+  ) {
+    database().prepare(`
+      INSERT INTO pending_branch_cleanup (checkout_key, thread_id, host_id, data, created_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (checkout_key) DO UPDATE SET
+        thread_id = COALESCE(excluded.thread_id, pending_branch_cleanup.thread_id),
+        host_id = excluded.host_id,
+        data = excluded.data,
+        created_at = excluded.created_at
+    `).run(checkoutKey, threadId, hostId, JSON.stringify(branch), Date.now());
+  }
+
+  function decodePendingRow(row: { checkoutKey: string; hostId: string; data: string } | undefined) {
+    if (!row) return null;
+    try {
+      const parsed = pendingBranchSchema.safeParse(JSON.parse(row.data));
+      if (!parsed.success) return null;
+      return { checkoutKey: row.checkoutKey, hostId: row.hostId, branch: parsed.data };
+    } catch {
+      return null;
+    }
+  }
+
+  function getPendingBranchByKey(checkoutKey: string) {
+    const row = database().prepare(
+      'SELECT checkout_key AS checkoutKey, host_id AS hostId, data FROM pending_branch_cleanup WHERE checkout_key = ?',
+    ).get(checkoutKey) as { checkoutKey: string; hostId: string; data: string } | undefined;
+    return decodePendingRow(row);
+  }
+
+  function getPendingBranchByThread(threadId: string) {
+    const row = database().prepare(
+      'SELECT checkout_key AS checkoutKey, host_id AS hostId, data FROM pending_branch_cleanup WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1',
+    ).get(threadId) as { checkoutKey: string; hostId: string; data: string } | undefined;
+    return decodePendingRow(row);
+  }
+
+  function clearPendingBranch(checkoutKey: string) {
+    database().prepare('DELETE FROM pending_branch_cleanup WHERE checkout_key = ?').run(checkoutKey);
+  }
+
+  return {
+    remember, linked, list, owners, markRemoved, restoreNative, isRemoved, hasSource,
+    savePendingBranch, getPendingBranchByKey, getPendingBranchByThread, clearPendingBranch,
+  };
 }

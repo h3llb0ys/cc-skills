@@ -1,17 +1,25 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
 import { contract } from "../contract";
 
 export function ConnectionSettings() {
   const rpc = useRpc<typeof contract>();
   const connection = experimental_useRpcQuery({ contract, method: "connection", input: null });
+  const [savedOverride, setSavedOverride] = useState<NonNullable<typeof connection.data> | null>(null);
   const [editedUrl, setUrl] = useState<string | null>(null);
   const [cookie, setCookie] = useState("");
   const [pending, setPending] = useState<"save" | "test" | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const url = editedUrl ?? connection.data?.url ?? "";
-  const reuse = !!connection.data?.hasCookie && url.trim().replace(/\/+$/, "") === connection.data.url;
+  useEffect(() => {
+    if (connection.data && savedOverride && connection.data.url === savedOverride.url &&
+        connection.data.hasCookie === savedOverride.hasCookie) {
+      setSavedOverride(null);
+    }
+  }, [connection.data, savedOverride]);
+  const activeConnection = savedOverride ?? connection.data;
+  const url = editedUrl ?? activeConnection?.url ?? "";
+  const reuse = !!activeConnection?.hasCookie && url.trim().replace(/\/+$/, "") === activeConnection.url;
   async function submit(action: "save" | "test") {
     setPending(action);
     setError("");
@@ -21,20 +29,30 @@ export function ConnectionSettings() {
         const result = await rpc.call("testConnection", { url, cookie });
         setMessage("Соединение установлено · @" + result.username);
       } else {
-        const result = await rpc.call("saveConnection", { url, cookie });
-        setUrl(result.url);
+        const saved = await rpc.call("saveConnection", { url, cookie });
+        setSavedOverride(saved);
         setCookie("");
-        await connection.refetch();
+        setUrl(null);
         setMessage("Подключение сохранено");
+        void connection.refetch();
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Не удалось выполнить запрос");
     } finally { setPending(null); }
   }
-  if (connection.error && !connection.data) return <div role="alert">Не удалось загрузить настройки подключения. <button onClick={() => void connection.refetch()}>Повторить</button></div>;
-  if (!connection.data) return <p>Загрузка настроек…</p>;
+  if (connection.error && !activeConnection) return <div role="alert">Не удалось загрузить настройки подключения. <button onClick={() => void connection.refetch()}>Повторить</button></div>;
+  if (!activeConnection) return <p>Загрузка настроек…</p>;
   return <form className="mm-ui mm-sheet" onSubmit={e => { e.preventDefault(); void submit("save"); }}>
-    {connection.data.needsRepair && <p role="alert">Проверьте настройки подключения. Введите адрес сервера и cookie заново.</p>}
+    {activeConnection.envUrl && (
+      <p role="status">
+        Активный адрес задан через переменную MM_URL: <code>{activeConnection.envUrl}</code>.
+        {activeConnection.envUrl !== activeConnection.url && " Ниже — сохранённый адрес в файле настроек."}
+      </p>
+    )}
+    {activeConnection.envUrlInvalid && (
+      <p role="alert">Переменная окружения MM_URL содержит некорректный адрес и блокирует подключение. Исправьте или уберите MM_URL в окружении.</p>
+    )}
+    {activeConnection.needsRepair && <p role="alert">Проверьте настройки подключения. Введите адрес сервера и cookie заново.</p>}
     <fieldset disabled={pending !== null} className="mm-fields">
       <label className="wide">Адрес сервера Mattermost<input type="url" required value={url} placeholder="https://mattermost.example.org"
         onChange={e => { setUrl(e.target.value); setMessage(""); setError(""); }} /></label>

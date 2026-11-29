@@ -9,11 +9,22 @@ from urllib.error import URLError
 from client import ApiError, AuthError, Client, config_path, read_config, site_url
 
 
+def _env_url_status():
+    raw = os.environ.get("MM_URL")
+    if not raw:
+        return {}
+    try:
+        return {"envUrl": site_url(raw)}
+    except ValueError:
+        return {"envUrlInvalid": True}
+
+
 def connection(action, data=None):
     if action == "source-url" and os.environ.get("MM_URL"):
         return site_url(os.environ["MM_URL"])
     path = config_path()
     lines = path.read_text().splitlines(keepends=True) if path.exists() else []
+    extra = _env_url_status()
     try:
         config = read_config(lines)
         saved_url = site_url(config["MM_URL"]) if config.get("MM_URL") else ""
@@ -21,12 +32,12 @@ def connection(action, data=None):
     except ValueError:
         # A hand-edited configuration can be replaced through the settings form.
         if action == "status":
-            return {"url": "", "hasCookie": False, "needsRepair": True}
+            return {"url": "", "hasCookie": False, "needsRepair": True, **extra}
         saved_url, saved_cookie = "", ""
     if action == "source-url":
         return saved_url
     if action == "status":
-        return {"url": saved_url, "hasCookie": bool(saved_cookie)}
+        return {"url": saved_url, "hasCookie": bool(saved_cookie), **extra}
 
     url = site_url(data["url"])
     cookie = data["cookie"].strip()
@@ -73,4 +84,4 @@ def connection(action, data=None):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-    return {"url": url, "hasCookie": True}
+    return {"url": url, "hasCookie": True, **extra}

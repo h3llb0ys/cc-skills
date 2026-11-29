@@ -1,4 +1,10 @@
-import { compactThreadRow } from '../../shared-ui/thread-row';
+import {
+  compactThreadRow,
+  sidebarBodySelector,
+  sidebarRowSelector,
+  sidebarThreadAnchorSelector,
+  sidebarThreadTitleSelector,
+} from '../../shared-ui/thread-row';
 import { inlineStyle } from './inline-style';
 
 type Row = { content: HTMLElement; title: HTMLElement; line: HTMLElement };
@@ -63,10 +69,10 @@ export function adaptiveRows(doc: Document) {
     const watch = new Set<Element>();
     for (const label of doc.querySelectorAll<HTMLElement>('.workspace-labels[data-workspace-auto-inline="true"]')) {
       if (measure.contains(label)) continue;
-      const native = label.closest<HTMLElement>('[data-sidebar-rename-row]');
-      const anchor = native?.querySelector<HTMLElement>('[data-sidebar-thread-id]');
+      const native = label.closest<HTMLElement>(sidebarRowSelector);
+      const anchor = native?.querySelector<HTMLElement>(sidebarThreadAnchorSelector);
       const content = anchor?.parentElement;
-      const heading = content?.querySelector<HTMLElement>('.bb-thread-title');
+      const heading = content?.querySelector<HTMLElement>(sidebarThreadTitleSelector);
       const metadata = label.closest<HTMLElement>('[data-thread-row-metadata]');
       const line = metadata?.parentElement;
       let title = heading;
@@ -97,13 +103,24 @@ export function adaptiveRows(doc: Document) {
     if (!frame && !disposed) frame = win.requestAnimationFrame(refresh);
   }
   const resize = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(schedule) : null;
+  const isRelevantNode = (node: Node) => node instanceof win.Element &&
+    !measure.contains(node) &&
+    (node.matches(`.workspace-labels, ${sidebarBodySelector}`) ||
+      Boolean(node.querySelector(`.workspace-labels, ${sidebarBodySelector}`)));
   const mutations = new win.MutationObserver(records => {
+    const sidebar = doc.querySelector(sidebarBodySelector);
     if (records.some(record => {
       const target = record.target instanceof win.Element ? record.target : record.target.parentElement;
       if (!target || measure.contains(target)) return false;
-      return target === doc.documentElement || target === doc.body || !!target.closest('[data-sidebar-rename-row]') ||
-        [...record.addedNodes, ...record.removedNodes].some(node => node instanceof win.Element &&
-          !measure.contains(node) && (node.matches('.workspace-labels') || node.querySelector('.workspace-labels')));
+      if (sidebar) {
+        if (sidebar.contains(target)) {
+          return target === sidebar || Boolean(target.closest(sidebarRowSelector)) ||
+            [...record.addedNodes, ...record.removedNodes].some(isRelevantNode);
+        }
+        return [...record.addedNodes, ...record.removedNodes].some(isRelevantNode);
+      }
+      return target === doc.documentElement || target === doc.body || Boolean(target.closest(sidebarRowSelector)) ||
+        [...record.addedNodes, ...record.removedNodes].some(isRelevantNode);
     })) schedule();
   });
   mutations.observe(doc.documentElement, { subtree: true, childList: true, characterData: true, attributes: true,

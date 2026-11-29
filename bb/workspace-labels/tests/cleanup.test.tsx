@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { test } from 'node:test';
-import { identifyWorktree, inspectWorktree, removeCheckout, removeLocalBranch } from '../cleanup/git';
+import { identifyWorktree, inspectPendingBranch, inspectWorktree, removeCheckout, removeLocalBranch } from '../cleanup/git';
 
 function fixture(t: { after: (fn: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), 'workspace-tools-'));
@@ -343,4 +343,132 @@ test('protects master when the remote default is unknown and a local main also e
   const { root, path } = fixture(t);
   execFileSync('git', ['-C', path, 'branch', '-m', 'master']);
   await assert.rejects(identifyWorktree({ repo: root, path, baseBranch: 'main' }), /ветка master защищена/i);
+});
+
+test('stages checkout atomically and rolls back cleanly when an ignored file appears before removal', async t => {
+  const { root, path, target } = fixture(t);
+  writeFileSync(join(path, '.gitignore'), 'local.env\n');
+  execFileSync('git', ['-C', path, 'add', '.gitignore']);
+  execFileSync('git', ['-C', path, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'Ignore env']);
+  const inspection = await inspectWorktree(target);
+  assert.equal(inspection.fileCount, 0);
+  writeFileSync(join(path, 'local.env'), 'SECRET=1\n');
+  await assert.rejects(removeCheckout(target, inspection, false), /состояние изменилось/i);
+  assert.equal(existsSync(join(path, 'local.env')), true);
+  assert.equal(execFileSync('git', ['-C', root, 'worktree', 'list', '--porcelain']).toString().includes(await realpath(path)), true);
+});
+
+test('inspects a pending branch after checkout removal and returns null once deleted', async t => {
+  const { path, target } = fixture(t);
+  const inspection = await inspectWorktree(target);
+  await removeCheckout(target, inspection, false);
+  assert.equal(existsSync(path), false);
+  const pending = {
+    gitDir: inspection.gitDir,
+    worktreeId: inspection.worktreeId,
+    path: inspection.path,
+    branch: inspection.branch!,
+    baseBranch: target.baseBranch,
+    defaultBranch: target.defaultBranch,
+    expectedHead: inspection.head,
+  };
+  const resumed = await inspectPendingBranch(pending);
+  assert.ok(resumed);
+  assert.equal(resumed.branch, 'feature/task');
+  assert.equal(resumed.fileCount, 0);
+  await removeLocalBranch(resumed, false);
+  assert.equal(await inspectPendingBranch(pending), null);
+});
+
+test('preserves a late ignored file written via an open cwd inside quarantine and protects admin dir from prune/reuse', async t => {
+  const { root, path, git, target } = fixture(t);
+  writeFileSync(join(path, '.gitignore'), 'late.env\n');
+  execFileSync('git', ['-C', path, 'add', '.gitignore']);
+  execFileSync('git', ['-C', path, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'Ignore late']);
+  const inspection = await inspectWorktree(target);
+  assert.equal(inspection.fileCount, 0);
+
+  const { spawn } = await import('node:child_process');
+  const { readdirSync } = await import('node:fs');
+  // Child keeps cwd open on the worktree; as soon as rename moves it, child writes late.env into its cwd.
+  const writer = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const target = process.argv[1];
+    const deadline = Date.now() + 5000;
+    const tick = () => {
+      if (!fs.existsSync(target)) {
+        fs.writeFileSync('late.env', 'KEEP_ME=1\\n');
+        process.exit(0);
+      }
+      if (Date.now() < deadline) setTimeout(tick, 1);
+      else process.exit(2);
+    };
+    tick();
+  `, path], { cwd: path });
+  t.after(() => { try { writer.kill(); } catch {} });
+
+  let failed = false;
+  try {
+    await removeCheckout(target, inspection, false);
+  } catch {
+    failed = true;
+  }
+  await new Promise<void>(resolve => {
+    if (writer.exitCode !== null) return resolve();
+    writer.once('exit', () => resolve());
+  });
+  const parent = join(path, '..');
+  const quarantined = readdirSync(parent).filter(name => name.startsWith('.bb-cleanup-'));
+  const keptAtOriginal = existsSync(join(path, 'late.env'));
+  const keptInQuarantine = quarantined.some(dir => existsSync(join(parent, dir, 'late.env')));
+  if (writer.exitCode === 0) {
+    assert.equal(failed, true, 'removeCheckout must fail when a late ignored file appears in quarantine');
+    assert.equal(keptAtOriginal || keptInQuarantine, true, 'late.env must be preserved');
+  }
+
+  // Verify prune + reuse protection while cleanup lock is held.
+  const second = fixture(t);
+  const secondInspection = await inspectWorktree(second.target);
+  const adminDir = execFileSync('git', ['-C', second.path, 'rev-parse', '--path-format=absolute', '--git-dir']).toString().trim();
+  writeFileSync(join(adminDir, 'locked'), 'bb-test-lock\n');
+  const moved = join(second.root, '.moved-away');
+  const { renameSync } = await import('node:fs');
+  renameSync(second.path, moved);
+  second.git('worktree', 'prune', '--expire=now');
+  assert.equal(existsSync(adminDir), true, 'locked admin directory must survive git worktree prune');
+  const replacement = join(second.root, 'reused-parent', 'task');
+  second.git('worktree', 'add', '-b', 'feature/reused', replacement);
+  assert.equal(execFileSync('git', ['-C', replacement, 'status', '--porcelain']).toString().trim(), '');
+  renameSync(moved, second.path);
+  const { unlinkSync } = await import('node:fs');
+  unlinkSync(join(adminDir, 'locked'));
+  await removeCheckout(second.target, secondInspection, false);
+  assert.equal(execFileSync('git', ['-C', replacement, 'status', '--porcelain']).toString().trim(), '');
+});
+
+test('refuses irreversible removal and restores all files when another process holds an open file descriptor', async t => {
+  const { path, target } = fixture(t);
+  const trackedFile = join(path, 'open.txt');
+  writeFileSync(trackedFile, 'initial\n');
+  execFileSync('git', ['-C', path, 'add', 'open.txt']);
+  execFileSync('git', ['-C', path, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'Add open.txt']);
+  const inspection = await inspectWorktree(target);
+  assert.equal(inspection.fileCount, 0);
+
+  const { spawn } = await import('node:child_process');
+  const holder = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const fd = fs.openSync(process.argv[1], 'r+');
+    process.stdout.write('READY\\n');
+    setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 10000);
+  `, trackedFile], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill(); } catch {} });
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout!.once('data', () => resolve());
+    holder.once('exit', () => reject(new Error('holder exited early')));
+  });
+
+  await assert.rejects(removeCheckout(target, inspection, false), /открыты другим процессом/i);
+  assert.equal(existsSync(trackedFile), true, 'tracked file must be restored on rollback');
+  assert.equal(execFileSync('git', ['-C', path, 'status', '--porcelain']).toString().trim(), '');
 });

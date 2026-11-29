@@ -20,12 +20,22 @@ export const mergeRequest = identity.extend({
   state: z.enum(['opened', 'closed', 'merged', 'locked']),
   pipeline: z.enum(['passed', 'warning', 'failed', 'pending', 'manual', 'canceled', 'skipped', 'none', 'unknown']),
 });
+export const checkoutIdentity = z.object({
+  environmentId: z.string(),
+  hostId: z.string(),
+  path: z.string(),
+  hostname,
+  project: projectPath,
+  branch: z.string(),
+});
 export const snapshot = z.object({
   links: z.array(mergeRequest.extend({ hostId: z.string(), stale: z.boolean() })),
   candidates: z.array(mergeRequest.extend({ hostId: z.string() })),
+  candidatesCheckout: checkoutIdentity.optional(),
   active: z.object({ hostname, project: projectPath, branch: z.string() }).nullable(),
   notice: z.string().nullable(),
 });
+export type CheckoutIdentity = z.infer<typeof checkoutIdentity>;
 export type MergeRequest = z.infer<typeof mergeRequest>;
 export type Identity = z.infer<typeof identity>;
 export type Snapshot = z.infer<typeof snapshot>;
@@ -35,7 +45,7 @@ export const mrUrl = ({ hostname, project, iid }: Identity) => `https://${hostna
 export const snapshotTag = (id: string) => `snapshot:${id}`;
 export const rpc = defineRpcContract({
   snapshot: {
-    input: z.object({ keys: z.array(threadId).max(200) }), output: z.record(threadId, snapshot),
+    input: z.object({ keys: z.array(threadId) }), output: z.record(threadId, snapshot),
     keyTags: id => [snapshotTag(id)],
   },
   watch: {
@@ -48,9 +58,17 @@ export const rpc = defineRpcContract({
 });
 
 export const worker = defineRpcContract({
+  checkout: {
+    input: z.object({ path: z.string(), hosts: z.array(hostname) }),
+    output: snapshot.shape.active,
+  },
   discover: {
     input: z.object({ path: z.string(), hosts: z.array(hostname) }),
-    output: z.object({ active: snapshot.shape.active, candidates: z.array(mergeRequest) }),
+    output: z.object({
+      active: snapshot.shape.active,
+      checkout: snapshot.shape.active.optional(),
+      candidates: z.array(mergeRequest),
+    }),
   },
   details: {
     input: z.object({ mr: identity }),

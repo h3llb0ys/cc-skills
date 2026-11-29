@@ -7,7 +7,9 @@ export function Settings() {
   const { options, snapshot, error, save, loaded } = useLimits();
   const { providers } = experimental_useProviders();
   const [edits, setEdits] = useState<Options>();
+  const [refreshDraft, setRefreshDraft] = useState<string>();
   const draft = edits ?? options;
+  const refreshInput = refreshDraft ?? String(draft.refreshSeconds / 60);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   function edit(patch: Partial<Options>) {
@@ -29,8 +31,14 @@ export function Settings() {
         if (!loaded || busy) return;
         setBusy(true);
         try {
-          await save(optionsSchema.parse(draft));
+          const minutes = Number(refreshInput);
+          const next =
+            refreshInput.trim() === "" || !Number.isFinite(minutes)
+              ? { ...draft, refreshSeconds: Number.NaN }
+              : { ...draft, refreshSeconds: Math.round(minutes * 60) };
+          await save(optionsSchema.parse(next));
           setEdits(undefined);
+          setRefreshDraft(undefined);
           setMessage("Сохранено");
         } catch {
           setMessage(
@@ -54,10 +62,11 @@ export function Settings() {
             step="any"
             max="1440"
             required
-            value={draft.refreshSeconds / 60}
-            onChange={(e) =>
-              edit({ refreshSeconds: Math.round(Number(e.target.value) * 60) })
-            }
+            value={refreshInput}
+            onChange={(e) => {
+              setRefreshDraft(e.target.value);
+              setMessage("");
+            }}
           />
         </label>
         <label>

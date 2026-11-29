@@ -1214,22 +1214,33 @@ class WatchTests(unittest.TestCase):
             else:
                 self.assertTrue(row["opened"])
 
-        # A shared post stays actionable while the other source is active, but
-        # a paused source cannot authorize showing its draft in that thread.
+        # While both watches are active, the observer's scoped board sees its own
+        # attention status without leaking the other watch's answer status or draft.
+        observer_scoped = self.invoke("board", "--chat", "other-chat")
+        self.assertEqual(observer_scoped["answer"], {"total": 0, "rows": []})
+        obs_row = observer_scoped["attention"]["rows"][0]
+        self.assertEqual((obs_row["chat"], obs_row["draft"], obs_row["opened"]), ("other-chat", "", True))
+
+        # A shared post stays actionable while the other source is active, reverting
+        # to that active source's own status and without the paused watch's draft.
         self.calls.return_value.stdout = json.dumps([dict(name="mm-watch-" + self.key, id="job")])
         self.invoke("enable", self.key)
         self.invoke("pause", self.key)
-        shared = self.invoke("board")["answer"]["rows"][0]
+        paused_board = self.invoke("board")
+        self.assertEqual(paused_board["answer"], {"total": 0, "rows": []})
+        shared = paused_board["attention"]["rows"][0]
         self.assertEqual((shared["chat"], shared["draft"], shared["opened"]), ("other-chat", "", True))
 
         self.invoke("resume", self.key)
         self.invoke("edit", self.key, "--interval", "5", "--rule", "QA", "--draft",
                     "--until", client.timestamp((self.now + 10) * 1000))
         self.now += 10  # Deadline passed; the scheduler has not marked this source ended yet.
-        shared = self.invoke("board")["answer"]["rows"][0]
+        expired_board = self.invoke("board")
+        self.assertEqual(expired_board["answer"], {"total": 0, "rows": []})
+        shared = expired_board["attention"]["rows"][0]
         self.assertEqual((shared["chat"], shared["draft"]), ("other-chat", ""))
         self.invoke("unwatch", observer)
-        self.assertEqual(self.invoke("board")["answer"], {"total": 0, "rows": []})
+        self.assertEqual(self.invoke("board")["attention"], {"total": 0, "rows": []})
 
     def test_legacy_thread_closes_without_chat_notification(self):
         with closing(watches.connect()) as db, db:
@@ -1343,6 +1354,196 @@ class WatchTests(unittest.TestCase):
         self.invoke(*self.options, "--rule", "new rule")
         with self.assertRaises(ValueError):
             self.invoke("resolve", self.key, batch["token"])
+
+    def test_legacy_board_sources_migration_isolates_draft_and_keeps_read_state(self):
+        options = self.options.copy()
+        options[options.index("target")] = "other-chat"
+        observer = self.invoke(*options)["id"]
+        self.invoke("edit", self.key, "--interval", "5", "--rule", "QA", "--draft")
+        url = f"https://mm.example/team/pl/{ROOT}"
+        with closing(watches.connect()) as db, db:
+            db.execute("DROP TABLE board_sources")
+            db.execute("DROP TABLE board_cards")
+            db.execute("""CREATE TABLE board_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE, post TEXT NOT NULL,
+                status TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL,
+                draft TEXT NOT NULL, author TEXT NOT NULL, updated INTEGER NOT NULL,
+                opened INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)""")
+            db.execute("CREATE TABLE board_sources (watch TEXT NOT NULL, card INTEGER NOT NULL, PRIMARY KEY(watch,card))")
+            db.execute("""INSERT INTO board_cards(id,url,post,status,headline,body,draft,author,updated,opened)
+                VALUES(42,?,?,'answer','Нужен ответ','Детали','Личный черновик','alice',100,1)""",
+                (url, ROOT))
+            db.execute("INSERT INTO board_sources(watch,card) VALUES(?,42),(?,42)", (self.key, observer))
+            # Confirm self.key as the owner via summaries; observer has no confirmed summary.
+            cur = db.execute("""INSERT INTO summaries(chat,source,headline,body,draft,url,status,created,platform)
+                VALUES('target','src','Нужен ответ','Детали','Личный черновик',?,'answer',100,'bb')""", (url,))
+            db.execute("INSERT INTO summary_sources(summary,watch) VALUES(?,?)", (cur.lastrowid, self.key))
+        target_row = self.invoke("board", "--chat", "target")["answer"]["rows"][0]
+        observer_row = self.invoke("board", "--chat", "other-chat")["answer"]["rows"][0]
+        self.assertEqual((target_row["id"], target_row["draft"], target_row["opened"]), (42, "Личный черновик", True))
+        self.assertEqual((observer_row["id"], observer_row["headline"], observer_row["draft"], observer_row["opened"]), (42, "", "", True))
+
+    def test_scheduler_cli_calls_do_not_hold_sqlite_write_lock(self):
+        import sqlite3
+        db_path = Path(os.environ["MM_STATE_DIR"]) / "watches.sqlite3"
+        writes_during_cli = []
+
+        def fake_cli(args, stdin=None, **_kwargs):
+            # Another connection must be able to acquire BEGIN IMMEDIATE while CLI runs.
+            probe = sqlite3.connect(db_path, timeout=0.1)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("SELECT 1")
+                probe.commit()
+                writes_during_cli.append(args[1:3])
+            finally:
+                probe.close()
+            if "list" in args:
+                return subprocess.CompletedProcess(args, 0, json.dumps([dict(name="mm-watch-" + self.key, id="job")]))
+            return subprocess.CompletedProcess(args, 0, "[]")
+
+        self.calls.side_effect = fake_cli
+        self.invoke("enable", self.key)
+        self.invoke("pause", self.key)
+        self.invoke("resume", self.key)
+        self.invoke("unwatch", self.key)
+        self.assertGreaterEqual(len(writes_during_cli), 4)
+
+    def test_legacy_board_migration_does_not_leak_shared_draft_when_two_watches_enable_draft(self):
+        options = self.options.copy()
+        options[options.index("target")] = "other-chat"
+        observer = self.invoke(*options)["id"]
+        self.invoke("edit", self.key, "--interval", "5", "--rule", "QA", "--draft")
+        self.invoke("edit", observer, "--interval", "5", "--rule", "QA", "--draft")
+        with closing(watches.connect()) as db, db:
+            db.execute("DROP TABLE board_sources")
+            db.execute("DROP TABLE board_cards")
+            db.execute("""CREATE TABLE board_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE, post TEXT NOT NULL,
+                status TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL,
+                draft TEXT NOT NULL, author TEXT NOT NULL, updated INTEGER NOT NULL,
+                opened INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)""")
+            db.execute("CREATE TABLE board_sources (watch TEXT NOT NULL, card INTEGER NOT NULL, PRIMARY KEY(watch,card))")
+            db.execute("""INSERT INTO board_cards(id,url,post,status,headline,body,draft,author,updated,opened)
+                VALUES(43,?,?,'answer','Секрет A','Текст A','Черновик A','alice',100,1)""",
+                (f"https://mm.example/team/pl/{ROOT}", ROOT))
+            db.execute("INSERT INTO board_sources(watch,card) VALUES(?,43),(?,43)", (self.key, observer))
+        for chat in ("target", "other-chat"):
+            row = self.invoke("board", "--chat", chat)["answer"]["rows"][0]
+            self.assertEqual((row["id"], row["headline"], row["body"], row["draft"], row["opened"]), (43, "", "", "", True))
+
+    def test_paused_answer_source_does_not_block_unread_reset_for_active_attention(self):
+        options = self.options.copy()
+        options[options.index("target")] = "other-chat"
+        observer = self.invoke(*options)["id"]
+        self.rows.append(post(REPLY, 2, ROOT))
+        self.invoke("check", self.key)
+        token_a = self.invoke("review", self.key)["token"]
+        msg_a = Path(self.folder.name) / "a.txt"
+        msg_a.write_text("Вопрос A")
+        self.invoke("resolve", self.key, token_a, "--status", "answer", "--message-file", str(msg_a))
+        self.invoke("check", observer)
+        token_b = self.invoke("review", observer)["token"]
+        msg_b = Path(self.folder.name) / "b.txt"
+        msg_b.write_text("Обновление B1")
+        self.invoke("resolve", observer, token_b, "--status", "attention", "--message-file", str(msg_b))
+        self.calls.return_value.stdout = json.dumps([dict(name="mm-watch-" + self.key, id="job")])
+        self.invoke("enable", self.key)
+        self.invoke("pause", self.key)
+        before = self.invoke("board")["attention"]["rows"][0]
+        self.invoke("read-card", str(before["id"]), str(before["revision"]))
+        self.assertTrue(self.invoke("board")["attention"]["rows"][0]["opened"])
+
+        self.rows.append(post("p3", 3, ROOT))
+        self.invoke("check", observer)
+        token_b2 = self.invoke("review", observer)["token"]
+        msg_b.write_text("Обновление B2")
+        self.invoke("resolve", observer, token_b2, "--status", "attention", "--message-file", str(msg_b))
+        after = self.invoke("board")["attention"]["rows"][0]
+        self.assertFalse(after["opened"])
+        self.assertGreater(after["revision"], before["revision"])
+
+    def test_resolve_releases_sqlite_write_lock_during_delivery_and_deduplicates_pending_push(self):
+        import sqlite3
+        db_path = Path(os.environ["MM_STATE_DIR"]) / "watches.sqlite3"
+        self.rows.append(post(REPLY, 2, ROOT))
+        self.invoke("tick", self.key)
+        token = self.invoke("review", self.key)["token"]
+        msg = Path(self.folder.name) / "resolve_msg.txt"
+        msg.write_text("Важная сводка")
+        probed = []
+
+        def fake_cli(args, stdin=None, **_kwargs):
+            probe = sqlite3.connect(db_path, timeout=0.1)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("SELECT 1")
+                probe.commit()
+                probed.append(args[1:3])
+            finally:
+                probe.close()
+            return subprocess.CompletedProcess(args, 0, "[]")
+
+        self.calls.side_effect = fake_cli
+        self.invoke("resolve", self.key, token, "--status", "attention", "--message-file", str(msg), "--push")
+        self.assertIn(["thread", "tell"], probed)
+        self.assertIn(["push-notifications", "send"], probed)
+        self.assertEqual(sum(1 for item in probed if item == ["push-notifications", "send"]), 1)
+        # Subsequent tick must not re-send already delivered push.
+        self.invoke("tick", self.key)
+        self.assertEqual(sum(1 for item in probed if item == ["push-notifications", "send"]), 1)
+
+    def test_updating_attention_in_chat_b_does_not_mark_unchanged_answer_in_chat_a_unread(self):
+        options = self.options.copy()
+        options[options.index("target")] = "other-chat"
+        observer = self.invoke(*options)["id"]
+        self.rows.append(post(REPLY, 2, ROOT))
+        self.invoke("check", self.key)
+        token_a = self.invoke("review", self.key)["token"]
+        msg_a = Path(self.folder.name) / "a2.txt"
+        msg_a.write_text("Вопрос A")
+        self.invoke("resolve", self.key, token_a, "--status", "answer", "--message-file", str(msg_a))
+        self.invoke("check", observer)
+        token_b = self.invoke("review", observer)["token"]
+        msg_b = Path(self.folder.name) / "b2.txt"
+        msg_b.write_text("Внимание B1")
+        self.invoke("resolve", observer, token_b, "--status", "attention", "--message-file", str(msg_b))
+        row_a = self.invoke("board", "--chat", "target")["answer"]["rows"][0]
+        row_b = self.invoke("board", "--chat", "other-chat")["attention"]["rows"][0]
+        self.invoke("read-card", str(row_a["id"]), str(row_a["revision"]))
+        self.invoke("read-card", str(row_b["id"]), str(row_b["revision"]))
+        self.assertTrue(self.invoke("board", "--chat", "target")["answer"]["rows"][0]["opened"])
+        self.assertTrue(self.invoke("board", "--chat", "other-chat")["attention"]["rows"][0]["opened"])
+
+        self.rows.append(post("p4", 3, ROOT))
+        self.invoke("check", observer)
+        token_b2 = self.invoke("review", observer)["token"]
+        msg_b.write_text("Внимание B2")
+        self.invoke("resolve", observer, token_b2, "--status", "attention", "--message-file", str(msg_b))
+        after_a = self.invoke("board", "--chat", "target")["answer"]["rows"][0]
+        after_b = self.invoke("board", "--chat", "other-chat")["attention"]["rows"][0]
+        self.assertTrue(after_a["opened"])
+        self.assertFalse(after_b["opened"])
+        self.assertGreater(after_b["revision"], row_b["revision"])
+
+    def test_single_remaining_source_without_summary_does_not_inherit_legacy_draft(self):
+        self.invoke("edit", self.key, "--interval", "5", "--rule", "QA", "--draft")
+        url = f"https://mm.example/team/pl/{ROOT}"
+        with closing(watches.connect()) as db, db:
+            db.execute("DROP TABLE board_sources")
+            db.execute("DROP TABLE board_cards")
+            db.execute("""CREATE TABLE board_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE, post TEXT NOT NULL,
+                status TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL,
+                draft TEXT NOT NULL, author TEXT NOT NULL, updated INTEGER NOT NULL,
+                opened INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)""")
+            db.execute("CREATE TABLE board_sources (watch TEXT NOT NULL, card INTEGER NOT NULL, PRIMARY KEY(watch,card))")
+            db.execute("""INSERT INTO board_cards(id,url,post,status,headline,body,draft,author,updated,opened)
+                VALUES(44,?,?,'answer','Чужой заголовок','Чужой текст','Чужой черновик','alice',100,1)""",
+                (url, ROOT))
+            db.execute("INSERT INTO board_sources(watch,card) VALUES(?,44)", (self.key,))
+        row = self.invoke("board", "--chat", "target")["answer"]["rows"][0]
+        self.assertEqual((row["id"], row["headline"], row["body"], row["draft"], row["opened"]), (44, "", "", "", True))
 
 
 if __name__ == "__main__":

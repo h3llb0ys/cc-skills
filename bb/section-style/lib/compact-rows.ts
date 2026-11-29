@@ -1,10 +1,23 @@
-import { compactThreadRow, readThreadRowLinks, readWorkspaceRowDetails, stopThreadRowEvents, threadRowLinks, threadRowColor, threadRowWorkspace, type ThreadLinkKind, type ThreadRowLink, type WorkspaceRowDetail } from '../../shared-ui/thread-row';
+import {
+  compactThreadRow,
+  findSidebarThreadRow,
+  parseWorkspaceRowDetails,
+  readThreadRowLinks,
+  sidebarBodySelector,
+  sidebarThreadTitleSelector,
+  stopThreadRowEvents,
+  threadRowColor,
+  threadRowColorVar,
+  threadRowLinks,
+  threadRowWorkspace,
+  type ThreadLinkKind,
+  type ThreadRowLink,
+  type WorkspaceRowDetail,
+} from '../../shared-ui/thread-row';
 
-const sidebarSelector = '[data-testid="app-sidebar-body"]';
-const rowSelector = '[data-sidebar-rename-row]';
-const titleSelector = '.bb-thread-title';
 const contentAttr = 'data-section-style-compact-content';
 const titleAttr = 'data-section-style-compact-title';
+const transferredAttr = 'data-section-style-compact-transferred';
 const actionOffset = '--section-style-compact-action-offset';
 const actionWidth = '--section-style-compact-action-width';
 const metadataSelector = '[data-thread-row-metadata]';
@@ -72,6 +85,7 @@ type Entry = {
  popupId: string; menu?: Menu;
  content: HTMLElement; title: HTMLElement; cluster: HTMLElement; signature: string;
  layout?: { linkSignature: string; measurements: Measurements };
+ transferred: Set<Element>;
  anchor: HTMLElement; originalTitle: string | null; hoverTitle: string | null;
 };
 
@@ -80,7 +94,7 @@ function badge({ anchor, kind, color }: ThreadRowLink) {
  link.removeAttribute('id');
  link.classList.add('section-style-compact-badge');
  link.dataset.kind = kind;
- if (color) link.style.setProperty('--jira-task-color', color);
+ if (color) link.style.setProperty(threadRowColorVar, color);
  return link;
 }
 
@@ -197,6 +211,8 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
   entry.content.style.removeProperty(indentVar);
   entry.content.removeAttribute(contentAttr);
   entry.title.removeAttribute(titleAttr);
+  for (const source of entry.transferred) source.removeAttribute(transferredAttr);
+  entry.transferred.clear();
   entry.cluster.remove();
   if (entry.hoverTitle !== null && entry.anchor.title === entry.hoverTitle) {
    if (entry.originalTitle === null) entry.anchor.removeAttribute('title');
@@ -205,19 +221,30 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
   rows.delete(row);
  }
 
+ function syncTransferred(entry: Entry, next: Set<Element>) {
+  for (const source of entry.transferred) {
+   if (!next.has(source)) source.removeAttribute(transferredAttr);
+  }
+  for (const source of next) {
+   if (!source.hasAttribute(transferredAttr)) source.setAttribute(transferredAttr, '');
+  }
+  entry.transferred = next;
+ }
+
  function refresh() {
   frame = 0;
-  const current = preview ?? doc.querySelector<HTMLElement>(sidebarSelector);
+  const current = preview ?? doc.querySelector<HTMLElement>(sidebarBodySelector);
   if (sidebar !== current) sidebar?.removeAttribute('data-section-style-compact');
   sidebar = current;
   if (sidebar && !sidebar.hasAttribute('data-section-style-compact')) sidebar.setAttribute('data-section-style-compact', '');
   const visited = new Set<HTMLElement>();
   const anchorSelector = preview ? '[data-compact-preview-anchor]' : 'a[data-sidebar-thread-id]';
   for (const anchor of sidebar?.querySelectorAll<HTMLElement>(anchorSelector) ?? []) {
-   const row = anchor.closest<HTMLElement>(preview ? '[data-compact-preview-row]' : rowSelector);
-   const content = anchor.parentElement;
-   const heading = content?.querySelector<HTMLElement>(titleSelector);
-   const title = heading?.parentElement;
+   const found = preview ? null : findSidebarThreadRow(anchor);
+   const row = preview ? anchor.closest<HTMLElement>('[data-compact-preview-row]') : found?.row ?? null;
+   const content = preview ? anchor.parentElement : found?.content ?? null;
+   const heading = preview ? content?.querySelector<HTMLElement>(sidebarThreadTitleSelector) : found?.heading ?? null;
+   const title = preview ? heading?.parentElement : found?.title ?? null;
    if (!row || !content || !heading || !title || !title.parentElement) continue;
 
    let entry = rows.get(row);
@@ -233,7 +260,15 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
     });
     stopThreadRowEvents(cluster);
     rows.set(row, entry = {
-     content, title, cluster, signature: '', popupId: `section-style-metadata-${++nextPopupId}`, anchor, originalTitle: anchor.getAttribute('title'), hoverTitle: null,
+     content,
+     title,
+     cluster,
+     signature: '',
+     transferred: new Set(),
+     popupId: `section-style-metadata-${++nextPopupId}`,
+     anchor,
+     originalTitle: anchor.getAttribute('title'),
+     hoverTitle: null,
     });
     resize?.observe(content);
     resize?.observe(cluster);
@@ -252,7 +287,12 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
    }
 
    const links = readThreadRowLinks(content).sort((a, b) => Number(b.kind === firstKind) - Number(a.kind === firstKind));
-   const workspace = readWorkspaceRowDetails(content);
+   const { details: workspace, complete: workspaceComplete } = parseWorkspaceRowDetails(content);
+   const transferred = new Set<Element>(links.map(link => link.group));
+   if (workspaceComplete && workspace.length > 0) {
+    const workspaceSource = content.querySelector(`[${threadRowWorkspace}]`);
+    if (workspaceSource) transferred.add(workspaceSource);
+   }
    const stacked = links.length > 1;
    const metadata = content.querySelector<HTMLElement>(`:scope > * > ${metadataSelector}`);
    const metadataLine = metadata?.parentElement;
@@ -288,6 +328,7 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
     entry.signature = signature;
     fill(entry, links, workspace, count, fullTitle);
    }
+   syncTransferred(entry, transferred);
    if (focused && focused !== doc.activeElement) {
     const popup = entry.menu?.popup;
     const selector = popup?.showPopover && popup.matches(':popover-open') ? 'a[href]' : `${inlineBadgeSelector} > a[href]`;

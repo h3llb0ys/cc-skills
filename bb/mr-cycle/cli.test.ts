@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { runCli, USAGE } from "./cli";
-import { newCycle, type Cycle } from "./model";
-import type { CycleStore } from "./store";
+import { caption } from "./components/cycle-view";
+import { newCycle, setStage, type Cycle } from "./model";
+import { metadataStore, type CycleStore } from "./store";
 
 const NOW = "2026-11-16T00:00:00.000Z";
 const THREAD = "thr_a";
@@ -17,6 +19,19 @@ function memoryStore(initial: Record<string, Cycle> = {}) {
       cycles.set(threadId, cycle);
     },
     clear: async (threadId) => void cycles.delete(threadId),
+    update: async (threadId, fn) => {
+      const current = cycles.get(threadId) ?? null;
+      const { next, write, result } = fn(current);
+      if (write) {
+        if (next === null) cycles.delete(threadId);
+        else {
+          expect(JSON.parse(JSON.stringify(next))).toStrictEqual(next);
+          cycles.set(threadId, next);
+        }
+      }
+
+      return result;
+    },
   };
 
   return { store, cycles };
@@ -136,6 +151,8 @@ describe("runCli", () => {
   });
 
   it.each([
+    [["stage", "", "running"], "stage must be 0–9"],
+    [["stage", " ", "running"], "stage must be 0–9"],
     [["stage", "10", "done"], "stage must be 0–9"],
     [["stage", "1.5", "done"], "stage must be 0–9"],
     [["stage", "1", "pending"], "running, done or skipped"],
@@ -148,6 +165,12 @@ describe("runCli", () => {
     [["check", "build", "green"], "ok or fail"],
     [["deploy"], "unknown command deploy"],
     [["start", "--title", "x".repeat(81)], "longer than 80"],
+    [["start", "--unknown"], "unknown option --unknown"],
+    [["stage", "1", "done", "--constructor", "x"], "unknown option --constructor"],
+    [["show", "--note", "x"], "--note is not valid for show"],
+    [["start", "extra"], "expected 0 argument(s) for start, got 1"],
+    [["stage", "1", "done", "extra"], "expected 2 argument(s) for stage, got 3"],
+    [["clear", "extra"], "expected 0 argument(s) for clear, got 1"],
   ])("rejects %j", async (argv, message) => {
     const { store, cycles } = memoryStore();
     const got = await run(store, ...argv);
@@ -157,12 +180,64 @@ describe("runCli", () => {
     expect(cycles.size).toBe(0);
   });
 
-  it("caps the number of checks but lets existing ones update", async () => {
+  it("caps the number of checks even when a check is named like an Object.prototype property", async () => {
     const { store, cycles } = memoryStore();
     for (let i = 0; i < 12; i++) await run(store, "check", `c${i}`, "ok");
 
     expect((await run(store, "check", "c12", "ok")).stderr).toContain("at most 12 checks");
+    expect((await run(store, "check", "constructor", "ok")).stderr).toContain("at most 12 checks");
     expect((await run(store, "check", "c0", "fail")).exitCode).toBe(0);
     expect(cycles.get(THREAD)?.checks.c0).toBe("fail");
+  });
+
+  it("serializes concurrent CLI updates and dismiss vs clear per thread", async () => {
+    let saved: Record<string, unknown> = {};
+    const invalidated: string[][] = [];
+    const delay = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const bb = {
+      sdk: {
+        threads: {
+          getPluginMetadata: async () => {
+            await delay();
+
+            return structuredClone(saved);
+          },
+          updatePluginMetadata: async ({ set, remove }: { set?: Record<string, unknown>; remove?: string[] }) => {
+            await delay();
+            if (set) saved = { ...saved, ...structuredClone(set) };
+            for (const key of remove ?? []) delete saved[key];
+          },
+          experimental_listPluginMetadata: async () => ({ threads: [] }),
+        },
+      },
+      rpc: {
+        experimental_invalidate: (tags: string[]) => invalidated.push(tags),
+      },
+    } as unknown as BbPluginApi;
+
+    const store = metadataStore(bb);
+    await Promise.all([
+      run(store, "check", "build", "ok"),
+      run(store, "check", "lint", "ok"),
+    ]);
+    expect((await store.read(THREAD))?.checks).toEqual({ build: "ok", lint: "ok" });
+
+    await Promise.all([
+      run(store, "clear"),
+      store.update(THREAD, (cycle) =>
+        cycle === null
+          ? { next: null, write: false, result: { ok: true } }
+          : { next: { ...cycle, dismissed: true }, write: true, result: { ok: true } },
+      ),
+    ]);
+    expect(await store.read(THREAD)).toBeNull();
+    expect(invalidated.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("uses neutral completion caption without hardcoded git commit claims", () => {
+    let cycle = newCycle(null, NOW);
+    for (let i = 0; i < 10; i++) cycle = setStage(cycle, i, "done", undefined, NOW);
+
+    expect(caption(cycle)).toBe("Цикл завершён");
   });
 });

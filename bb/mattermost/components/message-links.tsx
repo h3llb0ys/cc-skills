@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect } from "react";
 import { experimental_useRpcQuery, useBbNavigate, useSettings } from "@get-bb/plugin-sdk/app";
 import { contract } from "../contract";
 import { preferredSourceTarget, sourceBase, sourceLink } from "./open-source";
@@ -9,28 +9,17 @@ export function MessageLinks() {
   const { data: server, isLoading } = experimental_useRpcQuery({ contract, method: "sourceServer", input: null });
   const nav = useBbNavigate();
   const waiting = settings.isLoading || isLoading;
-  const pending = useRef(new Map<HTMLAnchorElement, string>());
   useLayoutEffect(() => {
-    const base = server && URL.canParse(server) ? new URL(server) : null;
-    const trustedBase = base?.href.replace(/\/$/, "");
+    const base = !waiting && server && URL.canParse(server) ? new URL(server) : null;
+    if (!base) return;
+    const trustedBase = base.href.replace(/\/$/, "");
     function follow(event: MouseEvent) {
       if (event.defaultPrevented || event.button !== (event.type === "auxclick" ? 1 : 0)) return;
       const anchor = event.target instanceof Element
         ? event.target.closest<HTMLAnchorElement>("[data-message-column] [data-markdown-preview] a[href]") : null;
       if (!anchor || anchor.protocol !== "https:" || anchor.username || anchor.password) return;
       const origin = sourceBase(anchor.href);
-      if (!origin || (base && origin !== trustedBase)) return;
-      if (waiting) {
-        // A visible old message can be clicked before BB loads the setting.
-        // Replay the ordinary click once its destination is known.
-        if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-          event.preventDefault();
-          event.stopPropagation();
-          pending.current.set(anchor, anchor.href);
-        }
-        return;
-      }
-      if (!base) return;
+      if (!origin || origin !== trustedBase) return;
 
       const link = sourceLink(nav, anchor.href, target);
       // BB's Markdown click handler closes over the original HTTPS permalink.
@@ -52,12 +41,6 @@ export function MessageLinks() {
     }
     document.addEventListener("click", follow, true);
     document.addEventListener("auxclick", follow, true);
-    if (!waiting) {
-      for (const [anchor, href] of pending.current) {
-        pending.current.delete(anchor);
-        if (anchor.isConnected && anchor.href === href) anchor.click();
-      }
-    }
     return () => {
       document.removeEventListener("click", follow, true);
       document.removeEventListener("auxclick", follow, true);

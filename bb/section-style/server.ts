@@ -2,51 +2,87 @@ import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { appearanceSchema, targetSchema, type Appearance } from './lib/appearance';
 
-const appearancesSchema = z.record(targetSchema, appearanceSchema).refine(rows => Object.keys(rows).length <= 1000, 'Слишком много оформленных заголовков');
+export const appearancesTag = 'appearances';
+
+const appearancesSchema = z.record(targetSchema, appearanceSchema).refine(
+  rows => Object.keys(rows).length <= 1000,
+  'Слишком много оформленных заголовков',
+);
+
 export const rpcContract = defineRpcContract({
- list: {input:z.null(), output:appearancesSchema},
- save: {input:z.object({target:targetSchema, appearance:appearanceSchema.nullable()}), output:z.null()},
+  list: { input: z.null(), output: appearancesSchema, tags: () => [appearancesTag] },
+  save: { input: z.object({ target: targetSchema, appearance: appearanceSchema.nullable() }), output: z.null() },
 });
-export default function plugin(bb: BbPluginApi) {
- bb.settings.define({
-  compactRows: {
-   type: 'boolean', label: 'Компактные строки', default: false,
-   description: 'Один бейдж рядом с названием, несколько — группами под ним. Worktree и ветка в меню строки.',
-  },
-  badgeOrder: {
-   type: 'select', label: 'Порядок бейджей', options: ['jira', 'mr'], default: 'jira',
-   experimental_optionLabels: { jira: 'Сначала Jira, затем GitLab MR', mr: 'Сначала GitLab MR, затем Jira' },
-   description: 'Группа с более высоким приоритетом показывается первой в компактных строках.',
-  },
- });
- let queue: Promise<unknown> = Promise.resolve();
- async function read(): Promise<Record<string,Appearance>> {
-  const stored = await bb.storage.kv.get('appearances');
-  if (stored !== undefined && stored !== null) return appearancesSchema.parse(stored);
-  // Read the original storage format until the first successful atomic save.
-  const keys = z.array(targetSchema).max(1000).parse((await bb.storage.kv.get('appearance-index')) ?? []);
-  const rows: Record<string,Appearance> = {};
-  for (const key of keys) {
-   const stored = await bb.storage.kv.get(`appearance:${key}`);
-   if (stored !== undefined && stored !== null) rows[key] = appearanceSchema.parse(stored);
+
+function decodeAppearances(raw: unknown): Record<string, Appearance> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const rows: Record<string, Appearance> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Object.keys(rows).length >= 1000) break;
+    const parsedKey = targetSchema.safeParse(key);
+    const parsedValue = appearanceSchema.safeParse(value);
+    if (parsedKey.success && parsedValue.success) rows[parsedKey.data] = parsedValue.data;
   }
   return rows;
- }
- bb.rpc.register(rpcContract, {
-  list: async () => {await queue;return read();},
-  save: input => {
-   const job = queue.then(async () => {
-    const rows = await read();
-    if (input.appearance) rows[input.target] = input.appearance;
-    else delete rows[input.target];
-    const next = appearancesSchema.parse(rows);
-    // A single KV write keeps additions, resets and their index atomic.
-    await bb.storage.kv.set('appearances',next);
-    bb.realtime.publish('appearance-changed', {});
-    return null;
-   });
-   queue = job.catch(() => {});
-   return job;
-  },
- });
+}
+
+export default function plugin(bb: BbPluginApi) {
+  bb.settings.define({
+    compactRows: {
+      type: 'boolean',
+      label: 'Компактные строки',
+      default: false,
+      description: 'Один бейдж рядом с названием, несколько — группами под ним. Worktree и ветка в меню строки.',
+    },
+    badgeOrder: {
+      type: 'select',
+      label: 'Порядок бейджей',
+      options: ['jira', 'mr'],
+      default: 'jira',
+      experimental_optionLabels: { jira: 'Сначала Jira, затем GitLab MR', mr: 'Сначала GitLab MR, затем Jira' },
+      description: 'Группа с более высоким приоритетом показывается первой в компактных строках.',
+    },
+  });
+
+  let queue: Promise<unknown> = Promise.resolve();
+
+  async function read(): Promise<Record<string, Appearance>> {
+    const stored = await bb.storage.kv.get('appearances');
+    if (stored !== undefined && stored !== null) return decodeAppearances(stored);
+    // Read the original storage format until the first successful atomic save.
+    const rawKeys = await bb.storage.kv.get('appearance-index');
+    const keys = Array.isArray(rawKeys) ? rawKeys : [];
+    const rows: Record<string, Appearance> = {};
+    for (const rawKey of keys) {
+      if (Object.keys(rows).length >= 1000) break;
+      const parsedKey = targetSchema.safeParse(rawKey);
+      if (!parsedKey.success) continue;
+      const value = await bb.storage.kv.get(`appearance:${parsedKey.data}`);
+      const parsedValue = appearanceSchema.safeParse(value);
+      if (parsedValue.success) rows[parsedKey.data] = parsedValue.data;
+    }
+    return rows;
+  }
+
+  bb.rpc.register(rpcContract, {
+    list: async () => {
+      await queue;
+      return read();
+    },
+    save: input => {
+      const job = queue.then(async () => {
+        const rows = await read();
+        if (input.appearance) rows[input.target] = input.appearance;
+        else delete rows[input.target];
+        const next = appearancesSchema.parse(rows);
+        // A single KV write keeps additions, resets and their index atomic.
+        await bb.storage.kv.set('appearances', next);
+        bb.rpc.experimental_invalidate([appearancesTag]);
+        bb.realtime.publish('appearance-changed', {});
+        return null;
+      });
+      queue = job.catch(() => {});
+      return job;
+    },
+  });
 }

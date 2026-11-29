@@ -54,6 +54,17 @@ export type Target = z.infer<typeof targetSchema>;
 export type Inspection = z.infer<typeof inspectionSchema>;
 export type CleanupAction = z.infer<typeof actionSchema>;
 
+export const pendingBranchSchema = z.object({
+  gitDir: z.string().min(1),
+  worktreeId: z.string().min(1),
+  path: z.string().min(1),
+  branch: z.string().min(1),
+  baseBranch: z.string().min(1),
+  defaultBranch: z.string().min(1),
+  expectedHead: z.string().min(1),
+});
+export type PendingBranch = z.infer<typeof pendingBranchSchema>;
+
 export const hostCleanup = defineRpcContract({
   identify: {
     input: z.object({
@@ -81,6 +92,11 @@ export const hostCleanup = defineRpcContract({
     experimental_retryable: true,
   },
   inspect: { input: targetSchema, output: inspectionSchema, experimental_retryable: true },
+  inspectBranch: {
+    input: pendingBranchSchema,
+    output: inspectionSchema.nullable(),
+    experimental_retryable: true,
+  },
   removeCheckout: {
     input: z.object({ target: targetSchema, inspection: inspectionSchema, force: z.boolean() }),
     output: z.boolean(),
@@ -119,8 +135,8 @@ export const cleanupRpc = defineRpcContract({
     tags: () => [worktreeHistoryTag],
   },
   linkedWorktrees: {
-    input: z.object({ keys: z.array(z.string().min(1)).min(1).max(200) }),
-    output: z.record(z.string(), linkedWorktreeSchema),
+    input: z.object({ keys: z.array(z.string().min(1)).min(1) }),
+    output: z.record(z.string(), linkedWorktreeSchema.nullable()),
     keyTags: key => [worktreeTag(key)],
   },
   prepare: { input: request, output: preview },

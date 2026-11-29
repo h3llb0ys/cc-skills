@@ -90,13 +90,12 @@
 [data-bb-compact-thread-row]:not(:has(button[data-sidebar-rename-anchor][aria-expanded][aria-label$=" threads"]))
  [data-section-style-compact-title] { padding-inline-start:26px; }
 
-[data-bb-compact-thread-row] [data-bb-thread-row-links],
-[data-bb-compact-thread-row] [data-bb-thread-row-workspace] { display:none !important; }
+[data-bb-compact-thread-row] [data-section-style-compact-transferred] { display:none !important; }
 [data-section-style-compact-content] >
- :has(> [data-thread-row-metadata] [data-bb-thread-row-workspace]):not(:has(> .section-style-compact-links, > [data-thread-row-metadata] > :not(:empty, [data-bb-thread-row-workspace], [data-bb-plugin="workspace-labels"]))) {
+ :has(> [data-thread-row-metadata] [data-section-style-compact-transferred]):not(:has(> .section-style-compact-links, > [data-thread-row-metadata] > :not(:empty, [data-section-style-compact-transferred], [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred])))) {
  display:none !important;
 }
-[data-section-style-compact-content]:not([data-section-style-compact-stacked]):has(> [data-bb-thread-row-links]) { padding-block:0 !important; }
+[data-section-style-compact-content]:not([data-section-style-compact-stacked]):has(> [data-section-style-compact-transferred]) { padding-block:0 !important; }
 [data-bb-compact-thread-row]:has(> [data-section-style-compact-stacked]) { height:auto; }
 [data-section-style-compact-stacked] {
  flex-wrap:wrap;
@@ -128,10 +127,10 @@
  width:max-content;
  max-width:45%;
 }
-[data-section-style-compact-stacked] [data-thread-row-metadata]:has(> :not(:empty, [data-bb-plugin="workspace-labels"], [data-bb-thread-row-workspace])) + .section-style-compact-links {
+[data-section-style-compact-stacked] [data-thread-row-metadata]:has(> :not(:empty, [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred]), [data-section-style-compact-transferred])) + .section-style-compact-links {
  margin-inline-start:7px;
 }
-[data-section-style-compact-stacked] [data-thread-row-metadata]:has(+ .section-style-compact-links) > [data-bb-plugin="workspace-labels"] {
+[data-section-style-compact-stacked] [data-thread-row-metadata]:has(+ .section-style-compact-links) > [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred]) {
  display:none;
 }
 

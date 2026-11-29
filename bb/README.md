@@ -1,20 +1,20 @@
 # Плагины для BB
 
-Нужен [BB](https://getbb.app) 0.49 или новее. Команды ниже запускаются в терминале
-с доступным `bb`.
+Нужен [BB](https://getbb.app) — минимальная версия указана в таблице ниже. Команды запускаются
+в терминале с доступным `bb`.
 
-| Плагин и настройки | Каталог для `--subdirectory` | ID для обновления и перезагрузки |
-| --- | --- | --- |
-| [Companion](companion/README.md) | `bb/companion` | `companion` |
-| [Diff Preview](diff-preview/README.md) | `bb/diff-preview` | `diff-preview` |
-| [GitLab MR](gitlab-mr/README.md) | `bb/gitlab-mr` | `gitlab-mr` |
-| [Jira Thread Links](jira-thread-links/README.md) | `bb/jira-thread-links` | `jira-thread-links` |
-| [Mattermost](mattermost/README.md) | `bb/mattermost` | `mattermost` |
-| [Message Forward](message-forward/README.md) | `bb/message-forward` | `message-forward` |
-| [MR cycle](mr-cycle/README.md) | `bb/mr-cycle` | `mr-cycle` |
-| [Provider Limits](provider-limits/README.md) | `bb/provider-limits` | `provider-limits` |
-| [Section Style](section-style/README.md) | `bb/section-style` | `section-style` |
-| [Workspace Tools](workspace-labels/README.md) | `bb/workspace-labels` | `workspace-labels` |
+| Плагин и настройки | Минимум BB | Каталог для `--subdirectory` | ID для обновления и перезагрузки |
+| --- | --- | --- | --- |
+| [Companion](companion/README.md) | `0.50.1` | `bb/companion` | `companion` |
+| [Diff Preview](diff-preview/README.md) | `0.49` | `bb/diff-preview` | `diff-preview` |
+| [GitLab MR](gitlab-mr/README.md) | `0.50.1` | `bb/gitlab-mr` | `gitlab-mr` |
+| [Jira Thread Links](jira-thread-links/README.md) | `0.49` | `bb/jira-thread-links` | `jira-thread-links` |
+| [Mattermost](mattermost/README.md) | `0.50.1` | `bb/mattermost` | `mattermost` |
+| [Message Forward](message-forward/README.md) | `0.50.1` | `bb/message-forward` | `message-forward` |
+| [MR cycle](mr-cycle/README.md) | `0.49` | `bb/mr-cycle` | `mr-cycle` |
+| [Provider Limits](provider-limits/README.md) | `0.49` | `bb/provider-limits` | `provider-limits` |
+| [Section Style](section-style/README.md) | `0.49` | `bb/section-style` | `section-style` |
+| [Workspace Tools](workspace-labels/README.md) | `0.49` | `bb/workspace-labels` | `workspace-labels` |
 
 ## Установка из GitHub
 
@@ -54,7 +54,8 @@ BB использует этот каталог на месте. После об
 подставив ID своего плагина. Если переместили клон, повторите `bb plugin install .`
 из нового каталога плагина.
 
-Для локальных тестов и проверки типов Jira Thread Links, Section Style и
+Для локальных тестов и проверки типов Jira Thread Links, Mattermost, Section Style и
 Workspace Tools дополнительно выполните `npm ci --prefix ../shared-ui`
 из каталога плагина. [`shared-ui`](shared-ui/README.md) содержит общую палитру
-и включается в сборки этих плагинов.
+и включается в сборки этих плагинов. Для локального запуска тестов с `jsdom`
+требуется Node.js `>=22.22.2` (или `>=24.15.0` / `>=26.0.0`).

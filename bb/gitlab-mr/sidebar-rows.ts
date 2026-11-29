@@ -1,4 +1,10 @@
-import { createThreadRowLink, threadRowLinks } from '../shared-ui/thread-row';
+import {
+  createThreadRowLink,
+  findSidebarThreadRow,
+  sidebarBodySelector,
+  sidebarThreadAnchorSelector,
+  threadRowLinks,
+} from '../shared-ui/thread-row';
 import { mrUrl, type Snapshot } from './contract';
 import { orderedLinks, presentation } from './presentation';
 
@@ -8,15 +14,17 @@ export function decorateSidebar(doc: Document, onKeys: (keys: string[]) => void)
   let data: Record<string, Snapshot> = {};
   let previousKeys = '';
   let frame: number | undefined;
+  let sidebar: HTMLElement | null = null;
 
   function sync() {
+    sidebar = doc.querySelector<HTMLElement>(sidebarBodySelector);
+    const root: ParentNode = sidebar ?? doc;
     const keys = new Set<string>();
     const present = new Set<Element>();
-    for (const anchor of doc.querySelectorAll<HTMLElement>('[data-sidebar-thread-id]')) {
-      const threadId = anchor.dataset.sidebarThreadId;
-      const content = anchor.parentElement;
-      const title = content?.querySelector('.bb-thread-title')?.parentElement;
-      if (!threadId || !content || !title || !anchor.closest('[data-sidebar-rename-row]')) continue;
+    for (const anchor of root.querySelectorAll<HTMLElement>(sidebarThreadAnchorSelector)) {
+      const found = findSidebarThreadRow(anchor);
+      if (!found?.row) continue;
+      const { threadId, content, title } = found;
       keys.add(threadId);
       const snapshot = data[threadId];
       if (!snapshot?.links.length) continue;
@@ -48,7 +56,7 @@ export function decorateSidebar(doc: Document, onKeys: (keys: string[]) => void)
       }
 
       const { badges } = entry;
-      const jira = parent.querySelector(':scope > [data-jira-task-links]');
+      const jira = parent.querySelector(`:scope > [${threadRowLinks}="jira"], :scope > [data-jira-task-links]`);
       if (badges.parentElement !== parent) {
         if (jira) jira.after(badges);
         else parent.append(badges);
@@ -71,7 +79,14 @@ export function decorateSidebar(doc: Document, onKeys: (keys: string[]) => void)
     }
   }
 
-  const observer = new view.MutationObserver(() => {
+  const observer = new view.MutationObserver(records => {
+    const current = sidebar?.isConnected ? sidebar : doc.querySelector<HTMLElement>(sidebarBodySelector);
+    if (current) {
+      const relevant = records.some(record => current.contains(record.target) ||
+        [...record.addedNodes, ...record.removedNodes].some(node =>
+          node instanceof view.Element && (node === current || node.contains(current))));
+      if (!relevant) return;
+    }
     frame ??= view.requestAnimationFrame(() => {
       frame = undefined;
       sync();

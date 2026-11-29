@@ -9,35 +9,100 @@ let latest: Record<string, TaskLink[]> = {};
 let sidebarColor: string | null = null;
 
 export function mountSidebarBadges() {
-   decorator=decorateRows(document); decorator.setColor(sidebarColor); decorator.update(latest);
-   return () => { decorator?.dispose(); decorator=undefined; };
+  decorator = decorateRows(document);
+  decorator.setColor(sidebarColor);
+  decorator.update(latest);
+  return () => {
+    decorator?.dispose();
+    decorator = undefined;
+  };
 }
 
 export function useSidebarBadges() {
- const {value: appearance} = useSidebarAppearance();
- useEffect(() => {
-   if (appearance) { sidebarColor=appearance.color; decorator?.setColor(sidebarColor); }
- }, [appearance]);
- const rpc = useRpc<typeof rpcContract>();
- const { threads } = experimental_useSidebarThreads();
- const connection = useRealtimeConnectionState();
- const ids = JSON.stringify(threads.map(t => t.id).sort());
- const generation = useRef(0);
- const refresh = useCallback(async () => {
-   const run = ++generation.current;
-   const all = JSON.parse(ids) as string[];
-   const result: Record<string, TaskLink[]> = Object.fromEntries(all.map(id => [id, latest[id] ?? []]));
-   for (let i=0; i<all.length; i+=200) {
-     if (run !== generation.current) return;
-     try {
-       const rows = await rpc.call('list', { threadIds: all.slice(i,i+200) });
-       for (const [id, state] of Object.entries(rows)) result[id] = state.issues;
-     } catch (cause) { console.warn('Jira task badges could not refresh', cause); }
-   }
-   if (run !== generation.current) return;
-   latest = result; decorator?.update(result);
- }, [rpc, ids]);
- useEffect(() => { void refresh(); return () => { generation.current++; }; }, [refresh, connection]);
- useRealtime('bindings-changed', () => { void refresh(); });
- return refresh;
+  const { data: appearance } = useSidebarAppearance();
+  useEffect(() => {
+    if (appearance) {
+      sidebarColor = appearance.color;
+      decorator?.setColor(sidebarColor);
+    }
+  }, [appearance]);
+
+  const rpc = useRpc<typeof rpcContract>();
+  const { threads } = experimental_useSidebarThreads();
+  const connection = useRealtimeConnectionState();
+  const ids = JSON.stringify(threads.map(t => t.id).sort());
+  const seq = useRef(0);
+  const listGeneration = useRef(0);
+  const versions = useRef(new Map<string, number>());
+  const mounted = useRef(true);
+
+  const refreshAll = useCallback(async () => {
+    const myListGen = ++listGeneration.current;
+    const requestSeq = ++seq.current;
+    const all = JSON.parse(ids) as string[];
+    const fetched: Record<string, TaskLink[]> = {};
+    for (let i = 0; i < all.length; i += 200) {
+      if (!mounted.current || myListGen !== listGeneration.current) return;
+      try {
+        const rows = await rpc.call('sidebarLinks', { threadIds: all.slice(i, i + 200) });
+        for (const [id, issues] of Object.entries(rows)) fetched[id] = issues;
+      } catch (cause) {
+        console.warn('Jira task badges could not refresh', cause);
+      }
+    }
+    if (!mounted.current || myListGen !== listGeneration.current) return;
+    const next: Record<string, TaskLink[]> = {};
+    for (const id of all) {
+      if (Object.hasOwn(fetched, id) && (versions.current.get(id) ?? 0) < requestSeq) {
+        versions.current.set(id, requestSeq);
+        next[id] = fetched[id];
+      } else {
+        next[id] = latest[id] ?? [];
+      }
+    }
+    latest = next;
+    decorator?.update(next);
+  }, [rpc, ids]);
+
+  const refreshOne = useCallback(async (threadId: string) => {
+    const all = JSON.parse(ids) as string[];
+    if (!all.includes(threadId)) return;
+    const myListGen = listGeneration.current;
+    const requestSeq = ++seq.current;
+    try {
+      const rows = await rpc.call('sidebarLinks', { threadIds: [threadId] });
+      if (!mounted.current || myListGen !== listGeneration.current) return;
+      if ((versions.current.get(threadId) ?? 0) >= requestSeq) return;
+      versions.current.set(threadId, requestSeq);
+      latest = { ...latest, [threadId]: rows[threadId] ?? [] };
+      decorator?.update(latest);
+    } catch (cause) {
+      console.warn('Jira task badge could not refresh', cause);
+    }
+  }, [rpc, ids]);
+
+  useEffect(() => {
+    mounted.current = true;
+    void refreshAll();
+    return () => {
+      mounted.current = false;
+      listGeneration.current++;
+    };
+  }, [refreshAll, connection]);
+
+  useRealtime('bindings-changed', payload => {
+    const threadId = typeof payload === 'object' && payload !== null && 'threadId' in payload &&
+      typeof (payload as { threadId?: unknown }).threadId === 'string'
+      ? (payload as { threadId: string }).threadId
+      : null;
+    if (threadId) void refreshOne(threadId);
+    else void refreshAll();
+  });
+
+  return refreshAll;
+}
+
+export function SidebarBadgesOverlay() {
+  useSidebarBadges();
+  return null;
 }

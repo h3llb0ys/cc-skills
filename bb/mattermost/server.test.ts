@@ -29,6 +29,7 @@ db.commit()`;
     sourceServer(): Promise<string>;
     connection(): Promise<unknown>;
     testConnection(input: { url: string; cookie: string }): Promise<unknown>;
+    check(input: { id: string }): Promise<unknown>;
     edit(input: {id:string; chat?:string; interval:number; rule:string; push:null; draft:boolean; until:null}): Promise<null>;
   };
   let handlers!: Handlers;
@@ -51,7 +52,7 @@ db.commit()`;
     expect(await handlers.sourceServer()).toBe(credentials.url);
     vi.stubEnv("MM_URL", "https://override.example/company/");
     expect(await handlers.sourceServer()).toBe("https://override.example/company");
-    expect(await handlers.connection()).toEqual(publicConfig);
+    expect(await handlers.connection()).toEqual({ ...publicConfig, envUrl: "https://override.example/company" });
     vi.stubEnv("MM_URL", "");
     await expect(handlers.testConnection({ url: "https://other.example", cookie: "" })).rejects.toThrow("Введите cookie");
     const read = async () => contract.list.output.parse(await handlers.list()).watches;
@@ -65,7 +66,15 @@ db.commit()`;
     const input = {id,interval:12,rule:"Только апрув",push:null,draft:true,until:null};
     await handlers.edit(input);
     expect(await read()).toMatchObject([{...input,status:"answer",schedule:"job"}]);
-    await expect(handlers.edit({...input,id:"b".repeat(20)})).rejects.toThrow("Only active BB");
+    const orcaId = "b".repeat(20);
+    const readRaw = (watchId: string) => JSON.parse(execFileSync(
+      "python3",
+      ["-c", 'import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute("select data from watches where id=?",(sys.argv[2],)).fetchone()[0])', join(dir, "watches.sqlite3"), watchId],
+    ).toString());
+    const orcaBefore = readRaw(orcaId);
+    await expect(handlers.edit({ ...input, id: orcaId })).rejects.toThrow("другой платформе");
+    await expect(handlers.check({ id: orcaId })).rejects.toThrow("другой платформе");
+    expect(readRaw(orcaId)).toEqual(orcaBefore);
     const cursor = execFileSync("python3", ["-c", 'import sqlite3,sys,json;print(json.loads(sqlite3.connect(sys.argv[1]).execute("select data from watches where id=?",(sys.argv[2],)).fetchone()[0])["seen"]["p"])',join(dir,"watches.sqlite3"),id]);
     expect(cursor.toString().trim()).toBe("123");
 

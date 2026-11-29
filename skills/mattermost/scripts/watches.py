@@ -1,5 +1,6 @@
 """Per-thread subscriptions. Native schedulers call tick, agents review and resolve."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -9,28 +10,69 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import board
 import inbox
-from client import ApiError, AuthError, Client, IncompletePage, SiteMismatch, ordered, timestamp
+from client import ApiError, AuthError, Client, ConfigError, IncompletePage, SiteMismatch, ordered, timestamp
 
 
 class ChannelUnavailable(ValueError):
     pass
 
 
+CORE_TABLES = {"watches", "channel_scan_posts", "board_cards", "board_sources"}
+
+
+def schema_ready(db):
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('watches', 'channel_scan_posts', 'board_cards', 'board_sources')"
+    )}
+    return CORE_TABLES.issubset(tables) and inbox.is_initialized(db) and board.is_initialized(db)
+
+
+def state_dir():
+    return Path(os.environ.get("MM_STATE_DIR", "~/.local/state/cc-skills/mattermost")).expanduser()
+
+
+@contextmanager
+def named_lock(kind, key):
+    locks = state_dir() / "locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()[:24]
+    path = locks / f"{kind}-{digest}.lock"
+    handle = open(path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
 def connect(readonly=False):
-    folder = Path(os.environ.get("MM_STATE_DIR", "~/.local/state/cc-skills/mattermost")).expanduser()
+    folder = state_dir()
+    db_path = folder / "watches.sqlite3"
     if readonly:
-        return sqlite3.connect((folder / "watches.sqlite3").resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
+        return sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db = sqlite3.connect(folder / "watches.sqlite3", timeout=60)
-    db.execute("CREATE TABLE IF NOT EXISTS watches (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
-    db.execute("""CREATE TABLE IF NOT EXISTS channel_scan_posts (
-        watch TEXT NOT NULL, post TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(watch,post))""")
+    db = sqlite3.connect(db_path, timeout=60)
+    if schema_ready(db):
+        return db
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS watches (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS channel_scan_posts (
+            watch TEXT NOT NULL, post TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(watch,post))""")
+        db.commit()
+    except BaseException:
+        if db.in_transaction:
+            db.rollback()
+        raise
     inbox.initialize(db)
     board.initialize(db)
     return db
@@ -433,11 +475,29 @@ def tick(db, state, now, force=False):
     if state["paused"] or state.get("suspended"):
         clear_batch(db, state)
         return idle
-    if state["until"] and now >= state["until"]:
-        pause(state)
-        clear_batch(db, state)
-        state.update(paused=True, token=None, lease=0)
-        return idle
+    if state.get("until") is not None and now >= state["until"]:
+        db.commit()
+        with named_lock("watch", state["id"]):
+            db.execute("BEGIN IMMEDIATE")
+            latest = db.execute("SELECT data FROM watches WHERE id=?", (state["id"],)).fetchone()
+            if not latest:
+                raise WatchChanged()
+            fresh = json.loads(latest[0])
+            if fresh["paused"] or fresh.get("until") is None or now < fresh["until"]:
+                state.clear()
+                state.update(fresh)
+                return idle
+            db.commit()
+            pause(fresh)
+            db.execute("BEGIN IMMEDIATE")
+            latest2 = db.execute("SELECT data FROM watches WHERE id=?", (state["id"],)).fetchone()
+            if not latest2:
+                raise WatchChanged()
+            state.clear()
+            state.update(json.loads(latest2[0]))
+            clear_batch(db, state)
+            state.update(paused=True, token=None, lease=0)
+            return idle
     reminder_due = bool(state.get("recheck") and state["recheck"] <= now)
     regular_due = now >= state["next"]
     # A worker that already read a legacy batch can still finish during the upgrade.
@@ -456,7 +516,7 @@ def tick(db, state, now, force=False):
             if not prepare_batch(db, state, reminder_due):
                 return idle
             auth = False
-        except (ChannelUnavailable, IncompletePage, SiteMismatch, ApiError, OSError) as error:
+        except (ChannelUnavailable, ConfigError, IncompletePage, SiteMismatch, ApiError, OSError) as error:
             state["source_link_blocked"] = (source_link_blocked(state) or isinstance(error, (ChannelUnavailable, SiteMismatch))
                                             or (state.get("kind") == "channel" and isinstance(error, ApiError)
                                                 and error.status in (403, 404)))
@@ -529,27 +589,55 @@ def notify(db, state, message, draft, headline, url, status_key):
         body += "\n\nЧерновик ответа\n" + draft
     if state["platform"] == "bb":
         if state.get("destination") == "shared" and not state.get("auth"):
-            child = inbox.deliver_to_child(db, state, body, run)
+            with named_lock("chat", state["chat"]):
+                child = inbox.deliver_to_child(db, state, body, run)
             if status_key == "answer":
                 # The full summary has already reached the child. A parent nudge
                 # must never cause it to be sent a second time.
-                state.setdefault("parent_notices", []).append(f"Ждут твоего ответа · {headline}\n{url}\nСводка: @thread:{child}")
-            return
+                return f"Ждут твоего ответа · {headline}\n{url}\nСводка: @thread:{child}"
+            return None
         run(["bb", "thread", "tell", state["chat"], "--mode", "queue", "--message-file", "-"], body)
     else:
         run(["orca", "orchestration", "send", "--to", "bot:" + state["owner"], "--chat", state["chat"],
              "--type", "handoff", "--subject", "Mattermost", "--body-file", "-"], body)
+    return None
 
 
-def deliver_parent_notices(state):
-    if state.get("suspended") or ended(state, time.time()):
-        state.pop("parent_notices", None)
-    if state.get("parent_notices"):
-        try:
-            run(["bb", "thread", "tell", state["chat"], "--mode", "queue", "--message-file", "-"], "\n\n".join(state["parent_notices"]))
-            state.pop("parent_notices")
-        except (OSError, subprocess.SubprocessError):
-            pass  # Retry the parent notice on the next scheduler heartbeat.
+def deliver_parent_notices_locked(db, watch_id):
+    """Send queued parent notices for a watch under its per-watch lock without holding SQLite write lock."""
+    db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT data FROM watches WHERE id=?", (watch_id,)).fetchone()
+    if not row:
+        db.commit()
+        return
+    current = json.loads(row[0])
+    if current.get("suspended") or ended(current, time.time()):
+        if current.pop("parent_notices", None) is not None:
+            save(db, watch_id, current)
+        db.commit()
+        return
+    notices = list(current.get("parent_notices") or [])
+    chat = current["chat"]
+    db.commit()
+    if not notices:
+        return
+    try:
+        run(["bb", "thread", "tell", chat, "--mode", "queue", "--message-file", "-"], "\n\n".join(notices))
+    except (OSError, subprocess.SubprocessError):
+        return  # Retry on the next scheduler heartbeat.
+    db.execute("BEGIN IMMEDIATE")
+    latest = db.execute("SELECT data FROM watches WHERE id=?", (watch_id,)).fetchone()
+    if latest:
+        fresh = json.loads(latest[0])
+        remaining = list(fresh.get("parent_notices") or [])
+        if remaining[:len(notices)] == notices:
+            remaining = remaining[len(notices):]
+        if remaining:
+            fresh["parent_notices"] = remaining
+        else:
+            fresh.pop("parent_notices", None)
+        save(db, watch_id, fresh)
+    db.commit()
 
 
 def pause(state):
@@ -560,22 +648,56 @@ def pause(state):
             run(["orca", "automations", "edit", state["schedule"], "--disabled"])
 
 
-def send_pending_push(db, state):
-    if not state.get("suspended") and state["push"] and not ended(state, time.time()):
-        try:
-            run(["bb", "push-notifications", "send", "--title", "Mattermost", "--thread", state["chat"],
-                 "--body", "В наблюдаемой ветке есть важное обновление"])
-        except (OSError, subprocess.SubprocessError):
-            state["push_problem"] = "Push не доставлен. Повторим по расписанию."
-            save(db, state["id"], state)
-            raise
-    state["pending_push"] = False
-    state.pop("push_problem", None)
-    save(db, state["id"], state)
+def send_pending_push_locked(db, watch_id):
+    """Send pending system push for a watch under its per-watch lock without holding SQLite write lock."""
+    db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT data FROM watches WHERE id=?", (watch_id,)).fetchone()
+    if not row:
+        db.commit()
+        return
+    current = json.loads(row[0])
+    if not current.get("pending_push"):
+        db.commit()
+        return
+    should_send = not current.get("suspended") and current.get("push") and not ended(current, time.time())
+    chat = current["chat"]
+    if not should_send:
+        current["pending_push"] = False
+        current.pop("push_problem", None)
+        save(db, watch_id, current)
+        db.commit()
+        return
+    db.commit()
+    try:
+        run(["bb", "push-notifications", "send", "--title", "Mattermost", "--thread", chat,
+             "--body", "В наблюдаемой ветке есть важное обновление"])
+    except (OSError, subprocess.SubprocessError):
+        db.execute("BEGIN IMMEDIATE")
+        latest = db.execute("SELECT data FROM watches WHERE id=?", (watch_id,)).fetchone()
+        if latest:
+            fresh = json.loads(latest[0])
+            if fresh.get("pending_push"):
+                fresh["push_problem"] = "Push не доставлен. Повторим по расписанию."
+                save(db, watch_id, fresh)
+        db.commit()
+        raise
+    db.execute("BEGIN IMMEDIATE")
+    latest = db.execute("SELECT data FROM watches WHERE id=?", (watch_id,)).fetchone()
+    if latest:
+        fresh = json.loads(latest[0])
+        fresh["pending_push"] = False
+        fresh.pop("push_problem", None)
+        save(db, watch_id, fresh)
+    db.commit()
 
 
 def handle(args):
-    with closing(connect(readonly=args.action == "review")) as db, db:
+    serialized = args.action in ("pause", "resume", "enable", "finish-setup", "unwatch", "resolve", "edit")
+    with ExitStack() as stack:
+        if serialized:
+            stack.enter_context(named_lock("watch", args.id))
+        db = stack.enter_context(closing(connect(readonly=args.action == "review")))
+        stack.enter_context(db)
         if args.action == "watch" and args.url == "list":
             rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened FROM watches w
                 LEFT JOIN summaries last ON last.id=(
@@ -608,8 +730,7 @@ def handle(args):
         elif args.action != "watch":
             db.execute("BEGIN IMMEDIATE")
         if args.action == "read-card":
-            updated = db.execute("UPDATE board_cards SET opened=1 WHERE id=? AND revision=?", (args.card, args.revision))
-            return {"matched": bool(updated.rowcount)}
+            return {"matched": board.mark_read(db, args.card, args.revision)}
         if args.action == "open-summary":
             return inbox.open_summary(db, args.chat, args.summary)
         now = int(time.time())
@@ -623,7 +744,7 @@ def handle(args):
                 raise ValueError("Shared summary threads require BB")
             if args.platform == "orca" and args.push:
                 raise ValueError("System push is available for BB. For Orca select chat delivery.")
-            if args.until and args.until <= now:
+            if args.until is not None and args.until <= now:
                 raise ValueError("--until must be in the future")
             client = Client(timeout=10) if args.new else Client()
             if urlsplit(args.url).path.rstrip("/").split("/")[-2:-1] == ["channels"]:
@@ -643,6 +764,13 @@ def handle(args):
             db.execute("BEGIN IMMEDIATE")
             binding = watch_id(client.base, root, args.platform, args.owner, args.chat)
             row = bound_watch(db, binding)
+            if row and not args.new:
+                existing_id = json.loads(row[0])["id"]
+                # Updating an existing watch must take the same per-watch lock as edit/resolve/pause.
+                db.commit()
+                stack.enter_context(named_lock("watch", existing_id))
+                db.execute("BEGIN IMMEDIATE")
+                row = bound_watch(db, binding)
             if row:
                 state = json.loads(row[0])
                 if ended(state, time.time()):
@@ -694,15 +822,27 @@ def handle(args):
         result = None
         if args.action == "tick":
             if state.get("pending_push"):
-                try:
-                    send_pending_push(db, state)
-                except (OSError, subprocess.SubprocessError):
-                    pass  # Keep polling while the push waits for another heartbeat.
+                db.commit()
+                with named_lock("watch", args.id):
+                    try:
+                        send_pending_push_locked(db, args.id)
+                    except (OSError, subprocess.SubprocessError):
+                        pass  # Keep polling while the push waits for another heartbeat.
+                db.execute("BEGIN IMMEDIATE")
+                fresh_row = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+                if not fresh_row:
+                    return 1 if state["platform"] == "orca" else 0
+                state = json.loads(fresh_row[0])
             try:
                 result = tick(db, state, now)
             except WatchChanged:
                 return 1 if state["platform"] == "orca" else 0
-            deliver_parent_notices(state)
+            save(db, args.id, state)
+            db.commit()
+            if state.get("parent_notices"):
+                with named_lock("watch", args.id):
+                    deliver_parent_notices_locked(db, args.id)
+            return result
         elif args.action in ("pause", "resume"):
             if ended(state, now):
                 raise ValueError("Наблюдение завершено")
@@ -717,23 +857,39 @@ def handle(args):
                 state.pop("push_problem", None)
                 save(db, args.id, state)
                 db.commit()
-                db.execute("BEGIN IMMEDIATE")
-                latest = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
-                current = json.loads(latest[0]) if latest else None
-                if current and current.get("suspended"):
-                    if current["platform"] == "orca" and not current["schedule"]:
-                        found = matching_schedules(current)
-                        if len(found) > 1:
-                            raise ValueError("Найдено несколько расписаний; подписка приостановлена локально")
-                        if found:
-                            current["schedule"] = found[0]["id"]
-                            save(db, args.id, current)
-                    pause(current)
+                # Run external scheduler CLI calls without holding SQLite write lock.
+                current = dict(state)
+                discovered_schedule = None
+                if current["platform"] == "orca" and not current["schedule"]:
+                    found = matching_schedules(current)
+                    if len(found) > 1:
+                        raise ValueError("Найдено несколько расписаний; подписка приостановлена локально")
+                    if found:
+                        discovered_schedule = found[0]["id"]
+                        current["schedule"] = discovered_schedule
+                if discovered_schedule:
+                    db.execute("BEGIN IMMEDIATE")
+                    fresh = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+                    if fresh:
+                        fresh_state = json.loads(fresh[0])
+                        if fresh_state.get("suspended") and not fresh_state.get("schedule"):
+                            fresh_state["schedule"] = discovered_schedule
+                            save(db, args.id, fresh_state)
+                    db.commit()
+                pause(current)
                 return None
             if not state.get("suspended"):
                 return None
-            state.update(suspended=False, next=now)
-            enable(state)
+            work = dict(state, suspended=False, next=now)
+            db.commit()
+            enable(work)
+            db.execute("BEGIN IMMEDIATE")
+            fresh = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+            if not fresh:
+                raise ValueError("Unknown watch ID")
+            state = json.loads(fresh[0])
+            state.update(suspended=False, next=now, schedule=work["schedule"])
+            state.pop("setup_pending", None)
             save(db, args.id, state)
             db.commit()
             if state["platform"] == "bb":
@@ -812,27 +968,45 @@ def handle(args):
                         return public(state)  # A concurrent activation already completed.
                     raise ValueError("Подписка не ожидает включения")
                 state["environment"] = args.environment
-            result = enable(state)
+                save(db, args.id, state)
+            if state.get("suspended"):
+                raise ValueError("Подписка на паузе")
+            if ended(state, now):
+                raise ValueError("This watch has ended")
+            work = dict(state)
+            db.commit()
+            enable(work)
+            db.execute("BEGIN IMMEDIATE")
+            fresh = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+            if not fresh:
+                raise ValueError("Unknown watch ID")
+            state = json.loads(fresh[0])
+            state["schedule"] = work["schedule"]
+            state.pop("setup_pending", None)
+            result = public(state)
         elif args.action == "unwatch":
-            if not state["schedule"]:
-                matches = matching_schedules(state)
+            snapshot = dict(state)
+            db.commit()
+            if not snapshot["schedule"]:
+                matches = matching_schedules(snapshot)
                 if len(matches) > 1:
                     raise ValueError("Cannot uniquely identify native schedule; inspect automations before retry")
                 if matches:
-                    state["schedule"] = matches[0]["id"]
-            if state["schedule"]:
+                    snapshot["schedule"] = matches[0]["id"]
+            if snapshot["schedule"]:
                 try:
-                    if state["platform"] == "bb":
-                        run(["bb", "automation", "delete", state["schedule"], "--project", schedule_owner(state), "--yes"])
+                    if snapshot["platform"] == "bb":
+                        run(["bb", "automation", "delete", snapshot["schedule"], "--project", schedule_owner(snapshot), "--yes"])
                     else:
-                        run(["orca", "automations", "remove", state["schedule"]])
+                        run(["orca", "automations", "remove", snapshot["schedule"]])
                 except subprocess.CalledProcessError:
-                    if any(row["id"] == state["schedule"] for row in schedules(state)):
+                    if any(row["id"] == snapshot["schedule"] for row in schedules(snapshot)):
                         raise
+            db.execute("BEGIN IMMEDIATE")
             board.discard(db, args.id)
-            clear_channel_scan(db, state)
+            db.execute("DELETE FROM channel_scan_posts WHERE watch=?", (args.id,))
             db.execute("DELETE FROM watches WHERE id=?", (args.id,))
-            return {"stopped": args.id, "removed_schedule": state["schedule"]}
+            return {"stopped": args.id, "removed_schedule": snapshot["schedule"]}
         elif args.action == "review":
             result = review(state, now)
             if state["platform"] == "bb" and not result.get("idle") and not state.get("auth"):
@@ -860,11 +1034,12 @@ def handle(args):
                 raise ValueError("An expired cookie needs one notice")
             if args.push and not (state["platform"] == "bb" and state["push"] and message):
                 raise ValueError("Push requires an enabled BB watch and a message")
+            previous = set(state.get("awaiting", []))
+            closed = set()
+            status = None
             if not state["auth"]:
                 status = args.status
                 event_status = status or "normal"
-                previous = set(state.get("awaiting", []))
-                closed = set()
                 if state.get("kind") == "channel" or args.awaiting or args.answered or previous:
                     awaiting = previous.copy()
                     if set(args.awaiting) - state["reviewed"].keys() or set(args.answered) - awaiting:
@@ -886,6 +1061,13 @@ def handle(args):
                     elif removed and status is None:
                         status = "normal"
                     state["awaiting"] = sorted(awaiting)
+                if state["platform"] == "bb" and args.cards_file:
+                    tracked_posts = {row[0] for row in db.execute(
+                        "SELECT b.post FROM board_cards b JOIN board_sources s ON s.card=b.id WHERE s.watch=?",
+                        (state["id"],),
+                    )}
+                    board.details(args.cards_file, state["reviewed"].keys() | tracked_posts)
+            if not state["auth"]:
                 if state["platform"] == "bb":
                     board.reconcile(db, state, args, message, draft, headline, now, closed, previous)
                 if status is not None:
@@ -906,23 +1088,18 @@ def handle(args):
                 state["reviewed"] = recent
             state.pop("recent_seen", None)
             state.pop("board_context", None)
+            delivery_state = None
             if message:
-                if state["until"] and time.time() >= state["until"]:
+                if state.get("until") is not None and time.time() >= state["until"]:
                     raise ValueError("This watch has ended")
+                # Persist summary, consume receipt and mark delivery uncertain BEFORE external I/O so
+                # a crash after external delivery cannot duplicate it on retry.
                 inbox.record(db, state, headline, message, draft, url, event_status, now)
-                try:
-                    notify(db, state, message, draft, headline, url, event_status)
-                except (OSError, subprocess.SubprocessError) as error:
-                    if state["platform"] == "orca":
-                        # A timeout may mean accepted delivery. Preserve the inbox and
-                        # consume the receipt rather than automatically duplicate it.
-                        state["delivery_problem"] = "Orca не подтвердила доставку. Сводка сохранена во Входящих; повторно не отправляем."
-                    elif isinstance(error, subprocess.TimeoutExpired) and list(error.cmd)[1:3] in (["thread", "tell"], ["thread", "spawn"]):
-                        state["delivery_problem"] = f"BB не подтвердил доставку «{headline}». Сводка сохранена в общей панели Mattermost в разделе «Подписки»."
-                    else:
-                        raise
+                delivery_state = dict(state)
+                if state["platform"] == "orca":
+                    state["delivery_problem"] = "Orca не подтвердила доставку. Сводка сохранена во Входящих; повторно не отправляем."
                 else:
-                    state.pop("delivery_problem", None)
+                    state["delivery_problem"] = f"BB не подтвердил доставку «{headline}». Сводка сохранена в общей панели Mattermost в разделе «Подписки»."
             if not state["auth"]:
                 state["last_review_notified"] = bool(message)
                 state["last_processed_at"] = int(time.time())
@@ -933,22 +1110,33 @@ def handle(args):
             state.update(seen=state["reviewed"], token=None, lease=0, reviewed=None,
                          auth_notified=state["auth"], pending_push=args.push or state.get("pending_push", False),
                          recheck=recheck)
-            if args.push or state.get("parent_notices"):
-                # Commit the summary before attempting independent notifications.
-                save(db, args.id, state)
-                db.commit()
-                db.execute("BEGIN IMMEDIATE")
-                latest = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
-                if latest:
-                    current = json.loads(latest[0])
-                    deliver_parent_notices(current)
-                    save(db, args.id, current)
-                    if args.push and current.get("pending_push"):
-                        try:
-                            send_pending_push(db, current)
-                        except (OSError, subprocess.SubprocessError):
-                            db.commit()  # Preserve the parent receipt even if push must retry.
-                            raise
-                return None
+            save(db, args.id, state)
+            db.commit()
+            if delivery_state is not None:
+                parent_notice = None
+                try:
+                    parent_notice = notify(db, delivery_state, message, draft, headline, url, event_status)
+                except (OSError, subprocess.SubprocessError) as error:
+                    if state["platform"] == "orca":
+                        pass  # Uncertain delivery already persisted above.
+                    elif isinstance(error, subprocess.TimeoutExpired) and list(error.cmd)[1:3] in (["thread", "tell"], ["thread", "spawn"]):
+                        pass  # Uncertain delivery already persisted above.
+                    else:
+                        raise
+                else:
+                    db.execute("BEGIN IMMEDIATE")
+                    latest = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+                    if latest:
+                        fresh = json.loads(latest[0])
+                        fresh.pop("delivery_problem", None)
+                        if parent_notice:
+                            fresh.setdefault("parent_notices", []).append(parent_notice)
+                        save(db, args.id, fresh)
+                    db.commit()
+            if delivery_state is not None or state.get("parent_notices"):
+                deliver_parent_notices_locked(db, args.id)
+            if args.push:
+                send_pending_push_locked(db, args.id)
+            return None
         save(db, args.id, state)
         return result

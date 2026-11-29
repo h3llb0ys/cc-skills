@@ -24,27 +24,51 @@ export default function mattermost(bb: BbPluginApi) {
     showThreadSubscriptions: { type: "boolean", label: "Показывать подписки в правой панели", default: true },
     stateDirectory: { type: "string", label: "Каталог подписок (MM_STATE_DIR)", default: "" },
   });
+  const lifecycle = new AbortController();
+  bb.onDispose?.(() => lifecycle.abort());
   let script: string | undefined;
-  async function cli(args: string[], input?: { url: string; cookie: string }) {
+  async function cli(
+    args: string[],
+    options?: {
+      input?: { url: string; cookie: string };
+      signal?: AbortSignal;
+      cancellable?: boolean;
+      stateDirectory?: string;
+    },
+  ) {
     if (!script) {
       const plugins = await bb.sdk.plugins.list();
       const own = plugins.plugins.find(p => p.id === bb.pluginId);
       if (!own) throw new Error("Не найден каталог плагина Mattermost");
       script = join(own.rootDir, "skills/mattermost/scripts/mm.py");
     }
-    const { stateDirectory } = await config.get();
+    const stateDirectory = options?.stateDirectory !== undefined
+      ? options.stateDirectory
+      : (await config.get()).stateDirectory;
     const env = { ...process.env };
     if (stateDirectory) env.MM_STATE_DIR = stateDirectory;
+    const signals = options?.cancellable
+      ? [lifecycle.signal, options.signal].filter((item): item is AbortSignal => item !== undefined)
+      : [];
+    const effectiveSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     try {
-      const task = execute("python3", ["-B", script, ...args], { env, timeout: 70000, maxBuffer: 8 * 1024 * 1024 });
-      if (input) {
+      const task = execute("python3", ["-B", script, ...args], {
+        env,
+        timeout: 70000,
+        maxBuffer: 8 * 1024 * 1024,
+        signal: effectiveSignal,
+      });
+      if (options?.input) {
         task.child.stdin?.on("error", () => { /* execFile reports child failures below. */ });
-        task.child.stdin?.end(JSON.stringify(input));
+        task.child.stdin?.end(JSON.stringify(options.input));
       }
       const { stdout } = await task;
       return JSON.parse(stdout);
     } catch (cause) {
-      const err = cause as { stderr?: string; killed?: boolean };
+      const err = cause as { stderr?: string; killed?: boolean; code?: string; name?: string };
+      if (options?.cancellable && (effectiveSignal?.aborted || err.code === "ABORT_ERR" || err.name === "AbortError")) {
+        throw new Error("Операция Mattermost отменена.");
+      }
       if (err.killed) throw new Error("Операция Mattermost не завершилась за 70 с. Проверьте состояние подписки и повторите попытку.");
       throw new Error(err.stderr?.trim().slice(0, 300) || "Не удалось прочитать хранилище подписок Mattermost");
     }
@@ -53,11 +77,11 @@ export default function mattermost(bb: BbPluginApi) {
     const thread = await bb.sdk.threads.get({ threadId: chat });
     if (thread.archivedAt || thread.deletedAt || thread.visibility === "hidden" || !thread.environmentId)
       throw new Error("Выбери активный тред BB с рабочим окружением");
-    return ["--chat", thread.id, "--owner", thread.projectId, "--environment", thread.environmentId];
+    return ["--chat=" + thread.id, "--owner=" + thread.projectId, "--environment=" + thread.environmentId];
   }
-  async function finishSetup(id: string, target: string[]) {
+  async function finishSetup(id: string, target: string[], stateDirectory?: string) {
     try {
-      await cli(["finish-setup", id, ...target]);
+      await cli(["finish-setup", id, ...target], stateDirectory !== undefined ? { stateDirectory } : undefined);
     } catch (cause) {
       throw new Error("Расписание не включено. Нажми «Включить расписание» у подписки. " + String(cause));
     } finally {
@@ -105,8 +129,11 @@ export default function mattermost(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate(["header-mode"]);
       return null;
     },
-    board: ({ chat, ...offsets }) => cli(["board", ...(chat ? ["--chat", chat] : []), ...Object.entries(offsets).flatMap(([status, offset]) =>
-      offset ? ["--" + status, String(offset)] : [])]),
+    board: ({ chat, ...offsets }, context) => cli(
+      ["board", ...(chat ? ["--chat=" + chat] : []), ...Object.entries(offsets).flatMap(([status, offset]) =>
+        offset ? ["--" + status, String(offset)] : [])],
+      { cancellable: true, signal: context?.experimental_signal },
+    ),
     readCard: async ({ id, revision }) => {
       await cli(["read-card", String(id), String(revision)]);
       bb.realtime.publish("changed", {});
@@ -118,27 +145,42 @@ export default function mattermost(bb: BbPluginApi) {
       return null;
     },
     check: async ({ id }) => {
-      const result = await cli(["check", id]);
+      const result = await cli(["check", id, "--platform", "bb"]);
       bb.realtime.publish("changed", {});
       return result;
     },
-    inbox: ({ chat, before }) => cli(["inbox", "--chat", chat, ...(before ? ["--before", String(before)] : [])]),
+    inbox: ({ chat, before }, context) => cli(
+      ["inbox", "--chat=" + chat, ...(before ? ["--before", String(before)] : [])],
+      { cancellable: true, signal: context?.experimental_signal },
+    ),
     openSummary: async ({ chat, id }) => {
-      const detail = await cli(["open-summary", String(id), "--chat", chat]);
+      const detail = await cli(["open-summary", String(id), "--chat=" + chat]);
       bb.realtime.publish("changed", {});
       return detail;
     },
-    sourceServer: () => cli(["connection", "source-url"]),
-    connection: () => cli(["connection", "status"]),
+    sourceServer: (_input, context) => cli(
+      ["connection", "source-url"],
+      { cancellable: true, signal: context?.experimental_signal },
+    ),
+    connection: (_input, context) => cli(
+      ["connection", "status"],
+      { cancellable: true, signal: context?.experimental_signal },
+    ),
     saveConnection: async input => {
-      const saved = await cli(["connection", "save"], input);
+      const saved = await cli(["connection", "save"], { input });
       bb.rpc.experimental_invalidate(["connection"]);
       return saved;
     },
-    testConnection: input => cli(["connection", "test"], input),
+    testConnection: (input, context) => cli(
+      ["connection", "test"],
+      { input, cancellable: true, signal: context?.experimental_signal },
+    ),
     colors,
-    list: async () => {
-      const [watches, currentColors] = await Promise.all([cli(["watch", "list", "--platform", "bb"]), colors()]);
+    list: async (_input, context) => {
+      const [watches, currentColors] = await Promise.all([
+        cli(["watch", "list", "--platform", "bb"], { cancellable: true, signal: context?.experimental_signal }),
+        colors(),
+      ]);
       return { watches, colors: currentColors };
     },
     unwatch: async ({ id }) => {
@@ -148,14 +190,17 @@ export default function mattermost(bb: BbPluginApi) {
     },
     finishSetup: async ({ id, chat }) => finishSetup(id, await targetThread(chat)),
     create: async input => {
+      const { stateDirectory } = await config.get();
       const target = await targetThread(input.chat);
-      const created = await cli(["watch", input.url, "--new", "--platform", "bb", ...target,
-        "--timezone", input.timezone, ...watchOptions(input)]);
-      return finishSetup(created.id, target);
+      const created = await cli(
+        ["watch", input.url, "--new", "--platform", "bb", ...target, "--timezone=" + input.timezone, ...watchOptions(input)],
+        { stateDirectory },
+      );
+      return finishSetup(created.id, target, stateDirectory);
     },
     edit: async input => {
       const target = input.chat ? await targetThread(input.chat) : [];
-      await cli(["edit", input.id, ...target, ...watchOptions(input)]);
+      await cli(["edit", input.id, "--platform", "bb", ...target, ...watchOptions(input)]);
       bb.realtime.publish("changed", {});
       return null;
     },

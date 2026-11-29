@@ -93,3 +93,28 @@ test('two details labels remain below the title and React replacements release o
   assert.ok(!old.classList.contains('workspace-labels-inline-line'));
   assert.ok(next.classList.contains('workspace-labels-inline-line'));
 });
+
+test('ignores mutations outside app-sidebar-body when sidebar container is present', async t => {
+  const dom = new JSDOM(`<main><div class="chat">hello</div></main><aside data-testid="app-sidebar-body"><div data-sidebar-rename-row><span class="content"><a data-sidebar-thread-id="t"></a><span class="title-line"><span class="bb-thread-title">Title</span></span><span class="metadata-line"><span data-thread-row-metadata><div><span class="workspace-labels" data-workspace-auto-inline="true"><span data-workspace-kind="branch">main</span></span></div></span></span></span></div></aside>`);
+  const { window: win } = dom;
+  const doc = win.document;
+  const frames = new Map<number, FrameRequestCallback>();
+  let serial = 0;
+  win.requestAnimationFrame = callback => { frames.set(++serial, callback); return serial; };
+  win.cancelAnimationFrame = id => { frames.delete(id); };
+  win.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 200 } as DOMRect);
+  const dispose = adaptiveRows(doc);
+  t.after(() => { dispose(); win.close(); });
+  for (const callback of [...frames.values()]) callback(0);
+  frames.clear();
+  const chat = doc.querySelector('.chat')!;
+  const msg = doc.createElement('p');
+  msg.textContent = 'streaming chunk';
+  chat.append(msg);
+  await Promise.resolve();
+  assert.equal(frames.size, 0, 'chat mutations outside sidebar must not schedule layout work');
+
+  doc.querySelector('.bb-thread-title')!.textContent = 'Updated title';
+  await Promise.resolve();
+  assert.ok(frames.size > 0, 'mutations inside app-sidebar-body must schedule layout work');
+});

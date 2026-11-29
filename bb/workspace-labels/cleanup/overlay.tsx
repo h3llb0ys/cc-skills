@@ -46,6 +46,20 @@ export function CleanupOverlay() {
   return current && <CleanupRequest key={current.threadId + current.action} current={current} />;
 }
 
+const SAMPLE_LIMIT = 8;
+
+function CleanupSample({ items, total }: { items: string[]; total: number }) {
+  if (!items.length) return null;
+  const shown = items.slice(0, SAMPLE_LIMIT);
+  const remaining = Math.max(0, total - shown.length);
+  return (
+    <ul className="workspace-cleanup-list">
+      {shown.map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}
+      {remaining > 0 && <li className="workspace-cleanup-more">… и ещё {remaining}</li>}
+    </ul>
+  );
+}
+
 function CleanupRequest({ current }: { current: Request }) {
   const { call } = useRpc<typeof cleanupRpc>();
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -99,9 +113,8 @@ function CleanupRequest({ current }: { current: Request }) {
   if (!preview) return null;
   const { inspection, nativeLifecycle } = preview;
   const destructive = Boolean(inspection?.fileCount || inspection?.unmergedCount);
-  const relatedThreadCount = nativeLifecycle?.relatedThreadCount ?? 0;
   const actionLabel = current.action === 'archive' && nativeLifecycle && !inspection
-    ? (relatedThreadCount ? 'Архивировать группу' : 'Архивировать тред')
+    ? 'Архивировать тред'
     : labels[current.action];
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !busy) setRequest(null); }}>
@@ -117,21 +130,21 @@ function CleanupRequest({ current }: { current: Request }) {
           </Dialog.Description>
           {preview.path && <p className="workspace-cleanup-path">{preview.path}</p>}
           {deleting && <p>История треда будет удалена без возможности восстановления.</p>}
-          {relatedThreadCount > 0 && (
-            <p>BB архивирует связанные треды ({relatedThreadCount}).</p>
-          )}
           {nativeLifecycle && <p>BB может удалить управляемые окружения вместе с локальными файлами.</p>}
-          {relatedThreadCount > 0 && inspection && (
-            <p>{inspection.branch ? 'Будут удалены worktree текущего треда и его локальная ветка.' : 'Будет удалён worktree текущего треда.'}</p>
-          )}
           {standalone && <p>Будут удалены worktree и его локальная ветка.</p>}
           {inspection && inspection.fileCount > 0 && (
-            <p>Будут удалены незакоммиченные и игнорируемые файлы ({inspection.fileCount}).</p>
+            <>
+              <p>Будут удалены незакоммиченные и игнорируемые файлы ({inspection.fileCount}).</p>
+              <CleanupSample items={inspection.files} total={inspection.fileCount} />
+            </>
           )}
           {inspection && inspection.unmergedCount > 0 && (
-            <p>{inspection.branch
-              ? `В ветке есть невлитые коммиты (${inspection.unmergedCount}). Ветка будет удалена.`
-              : `В worktree есть невлитые коммиты (${inspection.unmergedCount}). Они могут стать недоступны.`}</p>
+            <>
+              <p>{inspection.branch
+                ? `В ветке есть невлитые коммиты (${inspection.unmergedCount}). Ветка будет удалена.`
+                : `В worktree есть невлитые коммиты (${inspection.unmergedCount}). Они могут стать недоступны.`}</p>
+              <CleanupSample items={inspection.commits} total={inspection.unmergedCount} />
+            </>
           )}
           <footer>
             <button type="button" ref={cancelButton} disabled={busy} onClick={() => setRequest(null)}>Отмена</button>

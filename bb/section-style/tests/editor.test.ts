@@ -1,7 +1,18 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost'});
+// SDK 0.6.132 testing harness creates a QueryClient with default 5-minute gcTime without clearing it on unmount.
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+  const timer = realSetTimeout(fn, ms, ...args);
+  if (typeof ms === 'number' && ms >= 60_000) timer.unref();
+  return timer;
+}) as typeof setTimeout;
+after(() => {
+  globalThis.setTimeout = realSetTimeout;
+  dom.window.close();
+});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement});
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
 dom.window.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};

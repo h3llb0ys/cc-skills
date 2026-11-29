@@ -10,12 +10,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     cycle_get: ({ keys }) => store.readMany(keys),
-    cycle_dismiss: async ({ threadId }) => {
-      const cycle = await store.read(threadId);
-      if (cycle !== null) await store.write(threadId, { ...cycle, dismissed: true, updatedAt: now() });
-
-      return { ok: true as const };
-    },
+    cycle_dismiss: ({ threadId }) =>
+      store.update(threadId, (cycle) =>
+        cycle === null
+          ? { next: null, write: false, result: { ok: true as const } }
+          : { next: { ...cycle, dismissed: true, updatedAt: now() }, write: true, result: { ok: true as const } },
+      ),
   });
 
   bb.cli.register({

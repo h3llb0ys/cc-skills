@@ -172,3 +172,22 @@
   margin: 8px;
   color: var(--muted-foreground);
 }
+
+.message-forward-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+  font-size: 12px;
+}
+
+.message-forward-retry button {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--popover);
+}

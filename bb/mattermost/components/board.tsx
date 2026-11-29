@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { experimental_Icon as Icon, experimental_useRpcQuery, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { contract, defaults, labels, type BoardCard, type Signal } from "../contract";
 import { useSubscriptions, useWatchRefresh } from "../hooks/use-subscriptions";
@@ -42,6 +42,20 @@ export function Board({ colors, subscriptions, chat }: { colors: Colors; subscri
   useWatchRefresh(query.refetch);
   const [showResolved, setShowResolved] = useState(false);
   const data = query.data;
+  useEffect(() => {
+    if (!data) return;
+    setOffsets(prev => {
+      let changed = false;
+      const next = { ...prev };
+      for (const status of Object.keys(labels) as Signal[]) {
+        if (prev[status] > 0 && prev[status] >= data[status].total) {
+          next[status] = 0;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [data]);
   if (query.error) return <p role="alert">Не удалось загрузить входящие. <button onClick={() => void query.refetch()}>Повторить</button></p>;
   if (!data) return <p>Загрузка…</p>;
   if (Object.values(data).every(group => !group.total)) return <p>{subscriptions === 0
@@ -56,7 +70,7 @@ export function Board({ colors, subscriptions, chat }: { colors: Colors; subscri
     return <section className="mm-board-section" key={status} aria-label={labels[status]}>
       <h3>{status === "resolved" ? <button aria-expanded={showResolved} onClick={() => setShowResolved(!showResolved)}>
         <Icon name={showResolved ? "ChevronDown" : "ChevronRight"} aria-hidden /> {heading}</button> : heading}</h3>
-      {!collapsed && <>{rows.map(item => <Card key={item.id} item={item} />)}
+      {!collapsed && <>{rows.map(item => <Card key={`${item.id}:${item.chat}`} item={item} />)}
         <div className="mm-actions">
           {offsets[status] > 0 && <button onClick={() => page(offsets[status] - 30)}>← Новее</button>}
           {offsets[status] + rows.length < total && <button onClick={() => page(offsets[status] + rows.length)}>Ранее →</button>}

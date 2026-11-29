@@ -8,6 +8,9 @@ test("coalesces parallel requests, respects cache and strips account details", a
   const { bb, harness } = createFakePluginHost({
     pluginId: "provider-limits",
     sdk: {
+      providers: {
+        list: async () => [],
+      },
       system: {
         usageLimits: async () => {
           calls++;
@@ -60,6 +63,9 @@ test("handles failures without leaking provider errors and validates options", a
   const { bb, harness } = createFakePluginHost({
     pluginId: "provider-limits",
     sdk: {
+      providers: {
+        list: async () => [],
+      },
       system: {
         usageLimits: async () => {
           throw new Error("secret provider transport detail");
@@ -92,6 +98,9 @@ test("refreshes at reset and recovers from failure before the 30-minute interval
   const { bb, harness } = createFakePluginHost({
     pluginId: "provider-limits",
     sdk: {
+      providers: {
+        list: async () => [],
+      },
       system: {
         usageLimits: async () => {
           calls++;
@@ -147,6 +156,9 @@ test("aborts provider requests on disposal", async () => {
   const { bb, harness } = createFakePluginHost({
     pluginId: "provider-limits",
     sdk: {
+      providers: {
+        list: async () => [],
+      },
       system: {
         usageLimits: async (args) => {
           signal = args?.signal;
@@ -216,6 +228,75 @@ test("keeps stale windows visible without changing their observation time", asyn
     assert.equal(catalogCalls, 2);
   } finally {
     Date.now = originalNow;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("retries stale post-reset ok windows on a short interval until a fresh window arrives", async () => {
+  const originalNow = Date.now;
+  let now = 1_800_000_000_000;
+  Date.now = () => now;
+  const firstReset = new Date(now + 120_000).toISOString();
+  let calls = 0;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: {
+      providers: {
+        list: async () => [],
+      },
+      system: {
+        usageLimits: async () => {
+          calls++;
+          return {
+            codex: {
+              status: "ok",
+              accountEmail: null,
+              planLabel: null,
+              windows: [
+                {
+                  label: "Session",
+                  usedPercent: calls < 3 ? 95 : 10,
+                  resetsAt: calls < 3 ? firstReset : new Date(now + 3_600_000).toISOString(),
+                },
+              ],
+            },
+          };
+        },
+      },
+    },
+  });
+  plugin(bb);
+  try {
+    await harness.behavior.callRpc("snapshot", null);
+    assert.equal(calls, 1);
+    now += 120_000;
+    await harness.behavior.callRpc("snapshot", null);
+    assert.equal(calls, 2);
+    now += 30_000;
+    await harness.behavior.callRpc("snapshot", null);
+    assert.equal(calls, 2);
+    now += 30_000;
+    const fresh = (await harness.behavior.callRpc("snapshot", null)) as Snapshot;
+    assert.equal(calls, 3);
+    assert.equal(fresh.rows[0].windows[0].usedPercent, 10);
+    now += 60_000;
+    await harness.behavior.callRpc("snapshot", null);
+    assert.equal(calls, 3);
+  } finally {
+    Date.now = originalNow;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("falls back to default options on corrupted KV value without overwriting it", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "provider-limits" });
+  plugin(bb);
+  try {
+    await bb.storage.kv.set("options", { refreshSeconds: "broken" });
+    const opts = (await harness.behavior.callRpc("options", null)) as { refreshSeconds: number };
+    assert.equal(opts.refreshSeconds, optionsSchema.parse({}).refreshSeconds);
+    assert.deepEqual(await bb.storage.kv.get("options"), { refreshSeconds: "broken" });
+  } finally {
     await harness.lifecycle.dispose();
   }
 });

@@ -1,39 +1,107 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
-import { hostname, mrKey, rpc, snapshot, snapshotTag, worker, type Snapshot } from './contract';
+import {
+  hostname,
+  mrKey,
+  rpc,
+  snapshot,
+  snapshotTag,
+  worker,
+  type CheckoutIdentity,
+  type Snapshot,
+} from './contract';
 
+const DETAILS_CONCURRENCY = 3;
 const empty = (): Snapshot => ({ links: [], candidates: [], active: null, notice: null });
 const hostList = (value: string) => [...new Set(['gitlab.com', ...value.toLowerCase().split(/[\s,]+/).filter(Boolean)])];
+
+function errorCategory(error: unknown): string {
+  if (error && typeof error === 'object' && 'category' in error && typeof (error as { category?: unknown }).category === 'string') {
+    return (error as { category: string }).category;
+  }
+  if (error instanceof z.ZodError) return 'invalid_response';
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') return 'aborted';
+    if (error.message.includes('glab недоступен')) return 'glab_missing';
+    if (error.message.includes('не ответил вовремя')) return 'glab_timeout';
+    if (error.message.includes('некорректный JSON')) return 'glab_invalid_json';
+    if (error.message.includes('GitLab не ответил на запрос')) return 'glab_command_failed';
+  }
+  return 'request_failed';
+}
+
+function sameCheckout(first: CheckoutIdentity, second: CheckoutIdentity): boolean {
+  return first.environmentId === second.environmentId &&
+    first.hostId === second.hostId &&
+    first.path === second.path &&
+    first.hostname === second.hostname &&
+    first.project === second.project &&
+    first.branch === second.branch;
+}
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await work(items[index]);
+    }
+  }));
+  return results;
+}
 
 export default function plugin(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: worker });
   const settings = bb.settings.define({
     gitlabHosts: {
-      type: 'string', label: 'Дополнительные хосты GitLab', default: '',
+      type: 'string',
+      label: 'Дополнительные хосты GitLab',
+      default: '',
       description: 'Хосты через запятую или пробел, например gitlab.example.com.',
       experimental_schema: z.string().refine(value => hostList(value).every(item => hostname.safeParse(item).success)),
     },
     showSidebarBadges: {
-      type: 'boolean', label: 'Показывать MR в списке тредов', default: false,
+      type: 'boolean',
+      label: 'Показывать MR в списке тредов',
+      default: false,
       description: 'Добавляет цветные ссылки на сохранённые MR рядом с заголовками тредов.',
     },
     refreshMinutes: {
-      type: 'number', label: 'Обновление MR в открытом треде, минуты', default: 3,
+      type: 'number',
+      label: 'Обновление MR в открытом треде, минуты',
+      default: 3,
       description: '0 означает проверку только при открытии треда.',
       experimental_schema: z.number().int().min(0).max(1440),
     },
   });
   const pending = new Map<string, Promise<unknown>>();
   let intervalChanged = new AbortController();
+  let hostsChanged = new AbortController();
+  let lastHostsKey: string | undefined;
   settings.onChange(() => {
     intervalChanged.abort();
     intervalChanged = new AbortController();
+    void settings.get().then(current => {
+      const nextKey = hostList(current.gitlabHosts).sort().join('\0');
+      if (lastHostsKey !== undefined && lastHostsKey !== nextKey) {
+        hostsChanged.abort();
+        hostsChanged = new AbortController();
+      }
+      lastHostsKey = nextKey;
+    }).catch(() => {});
   });
 
-  function decode(value: unknown) {
+  function decode(value: unknown): Snapshot {
     const result = snapshot.safeParse(value);
-    return result.success ? result.data : empty();
+    if (!result.success) return empty();
+    const data = result.data;
+    // Hide legacy candidates persisted without checkout identity until the next refresh.
+    if (data.candidates.length > 0 && !data.candidatesCheckout) {
+      return { ...data, candidates: [] };
+    }
+    return data;
   }
 
   async function read(threadId: string) {
@@ -57,12 +125,43 @@ export default function plugin(bb: BbPluginApi) {
     }
   }
 
+  async function verifyLiveCheckout(
+    threadId: string,
+    expectedCheckout: CheckoutIdentity,
+    signal: AbortSignal,
+    extraHosts: readonly string[] = [],
+  ): Promise<boolean> {
+    if (signal.aborted) return false;
+    const initialHosts = hostList((await settings.get()).gitlabHosts);
+    if (!initialHosts.includes(expectedCheckout.hostname)) return false;
+    const thread = await bb.sdk.threads.get({ threadId, signal });
+    if (signal.aborted || !thread.environmentId || thread.environmentId !== expectedCheckout.environmentId) {
+      return false;
+    }
+    const env = await bb.sdk.environments.get({ environmentId: thread.environmentId, signal });
+    if (signal.aborted || !env.path || !env.hostId || env.hostId !== expectedCheckout.hostId || env.path !== expectedCheckout.path) {
+      return false;
+    }
+    const liveCheckout = await host.call('checkout', { path: env.path, hosts: initialHosts }, { hostId: env.hostId, signal });
+    if (signal.aborted || !liveCheckout) return false;
+    const latestHosts = hostList((await settings.get()).gitlabHosts);
+    if (signal.aborted || !latestHosts.includes(expectedCheckout.hostname)) return false;
+    if (extraHosts.some(item => !latestHosts.includes(item))) return false;
+    return sameCheckout(expectedCheckout, {
+      environmentId: thread.environmentId,
+      hostId: env.hostId,
+      path: env.path,
+      hostname: liveCheckout.hostname,
+      project: liveCheckout.project,
+      branch: liveCheckout.branch,
+    });
+  }
+
   async function refresh(threadId: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    const previous = await read(threadId);
     const thread = await bb.sdk.threads.get({ threadId, signal });
     const hosts = hostList((await settings.get()).gitlabHosts);
-    const next: Snapshot = { ...previous, active: null, candidates: [], notice: null };
+    lastHostsKey = [...hosts].sort().join('\0');
     const connections = new Map<string, Promise<boolean>>();
     function connected(hostId: string) {
       const current = connections.get(hostId);
@@ -75,92 +174,187 @@ export default function plugin(bb: BbPluginApi) {
       return lookup;
     }
 
+    let discovered: {
+      active: Snapshot['active'];
+      checkout?: CheckoutIdentity;
+      candidates: Snapshot['candidates'];
+      notice: string | null;
+    } = { active: null, candidates: [], notice: null };
+
     if (thread.environmentId) {
       try {
         const env = await bb.sdk.environments.get({ environmentId: thread.environmentId, signal });
         const { hostId, path } = env;
         if (path && hostId && await connected(hostId)) {
           const result = await host.call('discover', { path, hosts }, { hostId, signal });
-          next.active = result.active;
-          const candidates = result.candidates.map(mr => ({ ...mr, hostId }));
-          if (candidates.length === 1) {
-            const [candidate] = candidates;
-            const known = previous.links.find(link => mrKey(link) === mrKey(candidate));
-            next.links = [
-              ...previous.links.filter(link => mrKey(link) !== mrKey(candidate)),
-              { ...(known ?? candidate), hostId: candidate.hostId, stale: false },
-            ];
-          } else {
-            const linked = new Set(previous.links.map(mrKey));
-            next.candidates = candidates.filter(candidate => !linked.has(mrKey(candidate)));
+          const rawCheckout = result.checkout ?? result.active;
+          discovered.active = result.active;
+          discovered.candidates = result.candidates.map(mr => ({ ...mr, hostId }));
+          if (rawCheckout) {
+            discovered.checkout = {
+              environmentId: thread.environmentId,
+              hostId,
+              path,
+              hostname: rawCheckout.hostname,
+              project: rawCheckout.project,
+              branch: rawCheckout.branch,
+            };
           }
         }
-      } catch {
-        next.notice = 'Не удалось проверить текущую ветку. Проверьте доступ к GitLab и авторизацию glab.';
+      } catch (error) {
+        if (signal.aborted) throw error;
+        bb.log.warn(`GitLab discover failed (${errorCategory(error)}) for thread ${threadId}.`);
+        discovered.notice = 'Не удалось проверить текущую ветку. Проверьте доступ к GitLab и авторизацию glab.';
       }
     }
 
-    const links: Snapshot['links'] = [];
-    for (const link of next.links) {
+    signal.throwIfAborted();
+    const linksToRefresh = await transact(threadId, async () => {
+      signal.throwIfAborted();
+      const current = await read(threadId);
+      const next: Snapshot = {
+        ...current,
+        active: discovered.active,
+        candidates: [],
+        candidatesCheckout: undefined,
+        notice: discovered.notice,
+      };
+      if (discovered.candidates.length === 1) {
+        const [candidate] = discovered.candidates;
+        const stillMatches = discovered.checkout
+          ? await verifyLiveCheckout(threadId, discovered.checkout, signal, [candidate.hostname])
+          : hostList((await settings.get()).gitlabHosts).includes(candidate.hostname);
+        signal.throwIfAborted();
+        if (stillMatches) {
+          const known = current.links.find(link => mrKey(link) === mrKey(candidate));
+          next.links = [
+            ...current.links.filter(link => mrKey(link) !== mrKey(candidate)),
+            { ...(known ?? candidate), hostId: candidate.hostId, stale: false },
+          ];
+        } else {
+          next.active = null;
+        }
+      } else if (discovered.candidates.length > 1) {
+        const linked = new Set(current.links.map(mrKey));
+        next.candidates = discovered.candidates.filter(candidate => !linked.has(mrKey(candidate)));
+        if (next.candidates.length > 0 && discovered.checkout) {
+          next.candidatesCheckout = discovered.checkout;
+        }
+      }
+      signal.throwIfAborted();
+      await save(threadId, next, current);
+      return next.links;
+    });
+
+    const refreshedEntries = await mapConcurrent(linksToRefresh, DETAILS_CONCURRENCY, async link => {
       signal.throwIfAborted();
       try {
-        if (!hosts.includes(link.hostname) || !await connected(link.hostId)) {
-          links.push({ ...link, stale: true });
-          continue;
+        const currentHosts = hostList((await settings.get()).gitlabHosts);
+        signal.throwIfAborted();
+        if (!currentHosts.includes(link.hostname) || !await connected(link.hostId)) {
+          return { key: mrKey(link), link: { ...link, stale: true } };
         }
         const mr = { hostname: link.hostname, project: link.project, projectId: link.projectId, iid: link.iid };
         const current = await host.call('details', { mr }, { hostId: link.hostId, signal });
-        links.push({ ...current, hostId: link.hostId, stale: false });
-      } catch {
-        links.push({ ...link, stale: true });
+        const afterHosts = hostList((await settings.get()).gitlabHosts);
+        if (!afterHosts.includes(link.hostname) || !afterHosts.includes(current.hostname)) {
+          return { key: mrKey(link), link: { ...link, stale: true } };
+        }
+        return { key: mrKey(link), link: { ...current, hostId: link.hostId, stale: false } };
+      } catch (error) {
+        if (signal.aborted) throw error;
+        bb.log.warn(`GitLab details failed (${errorCategory(error)}) for ${mrKey(link)}.`);
+        return { key: mrKey(link), link: { ...link, stale: true } };
       }
-    }
+    });
+
     signal.throwIfAborted();
-    await save(threadId, { ...next, links }, previous);
+    const byKey = new Map(refreshedEntries.map(entry => [entry.key, entry.link]));
+    await transact(threadId, async () => {
+      signal.throwIfAborted();
+      const latestHosts = hostList((await settings.get()).gitlabHosts);
+      const current = await read(threadId);
+      signal.throwIfAborted();
+      const mergedLinks = current.links.map(link => {
+        const updated = byKey.get(mrKey(link));
+        if (!updated) return link;
+        if (!latestHosts.includes(updated.hostname)) return { ...link, stale: true };
+        return updated;
+      });
+      await save(threadId, { ...current, links: mergedLinks }, current);
+    });
   }
 
   bb.rpc.register(rpc, {
     async snapshot({ keys }) {
       if (!keys.length) return {};
-      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: keys });
-      const byThread = new Map(threads.map(({ threadId, metadata }) => [threadId, decode(metadata.mergeRequests)]));
+      const byThread = new Map<string, Snapshot>();
+      for (let offset = 0; offset < keys.length; offset += 200) {
+        const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({
+          threadIds: keys.slice(offset, offset + 200),
+        });
+        for (const { threadId, metadata } of threads) {
+          byThread.set(threadId, decode(metadata.mergeRequests));
+        }
+      }
       return Object.fromEntries(keys.map(threadId => [threadId, byThread.get(threadId) ?? empty()]));
     },
     watch: ({ keys }) => Object.fromEntries(keys.map(threadId => [threadId, true as const])),
-    choose: ({ threadId, key }, { experimental_signal: signal }) => transact(threadId, async () => {
-      const current = await read(threadId);
-      const selected = current.candidates.find(candidate => mrKey(candidate) === key);
-      if (!selected) return false;
-      const { hostname, project, projectId, iid, hostId } = selected;
-      const allowed = hostList((await settings.get()).gitlabHosts).includes(hostname);
-      if (!allowed) return false;
-      const details = await host.call('details', { mr: { hostname, project, projectId, iid } }, { hostId, signal });
-      await save(threadId, {
-        ...current, candidates: [], links: [...current.links, { ...details, hostId, stale: false }],
-      }, current);
-      return true;
-    }),
+    choose: async ({ threadId, key }, { experimental_signal: signal }) => {
+      const initial = await read(threadId);
+      const selected = initial.candidates.find(candidate => mrKey(candidate) === key);
+      const expectedCheckout = initial.candidatesCheckout;
+      if (!selected || !expectedCheckout) return false;
+      const { hostname: mrHost, project, projectId, iid, hostId } = selected;
+      if (!await verifyLiveCheckout(threadId, expectedCheckout, signal, [mrHost])) return false;
+
+      const details = await host.call('details', { mr: { hostname: mrHost, project, projectId, iid } }, { hostId, signal });
+      return transact(threadId, async () => {
+        if (signal.aborted) return false;
+        const current = await read(threadId);
+        if (!current.candidates.some(candidate => mrKey(candidate) === key)) return false;
+        if (!current.candidatesCheckout || !sameCheckout(current.candidatesCheckout, expectedCheckout)) return false;
+        if (!await verifyLiveCheckout(threadId, expectedCheckout, signal, [mrHost, details.hostname])) return false;
+        const nextLinks = [
+          ...current.links.filter(link => mrKey(link) !== mrKey(details)),
+          { ...details, hostId, stale: false },
+        ];
+        await save(threadId, {
+          ...current,
+          candidates: [],
+          candidatesCheckout: undefined,
+          links: nextLinks,
+        }, current);
+        return true;
+      });
+    },
   });
 
-  bb.rpc.experimental_whileWatched('watch', async (read, signal) => {
-    if (!('key' in read) || !/^thr_[a-zA-Z0-9_-]+$/.test(read.key)) return;
-    const threadId = read.key;
+  bb.rpc.experimental_whileWatched('watch', async (watchRead, signal) => {
+    if (!('key' in watchRead) || !/^thr_[a-zA-Z0-9_-]+$/.test(watchRead.key)) return;
+    const threadId = watchRead.key;
     while (!signal.aborted) {
+      const hostsSignal = hostsChanged.signal;
+      const runSignal = AbortSignal.any([signal, hostsSignal]);
       try {
-        await transact(threadId, () => refresh(threadId, signal));
-      } catch {
-        if (!signal.aborted) bb.log.warn('Не удалось обновить MR открытого треда.');
+        await refresh(threadId, runSignal);
+      } catch (error) {
+        if (hostsSignal.aborted && !signal.aborted) continue;
+        if (!signal.aborted) bb.log.warn(`Не удалось обновить MR открытого треда (${errorCategory(error)}).`);
       }
       while (!signal.aborted) {
         const changed = intervalChanged.signal;
+        const sleepHostsSignal = hostsChanged.signal;
+        if (hostsSignal.aborted) break;
         const minutes = (await settings.get()).refreshMinutes;
         try {
           await sleep(minutes === 0 ? 2_147_483_647 : minutes * 60_000, undefined, {
-            signal: AbortSignal.any([signal, changed]),
+            signal: AbortSignal.any([signal, changed, sleepHostsSignal]),
           });
           if (minutes !== 0) break;
         } catch {
           if (signal.aborted) return;
+          if (sleepHostsSignal.aborted) break;
         }
       }
     }

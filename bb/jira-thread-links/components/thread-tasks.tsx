@@ -36,7 +36,12 @@ function ThreadTasks({ threadId, inInfoTab }: ThreadTasksProps) {
     void refresh();
     return () => { request.current++; };
   }, [refresh, connection]);
-  useRealtime('bindings-changed', () => { void refresh(); });
+  useRealtime('bindings-changed', payload => {
+    const changed = typeof payload === 'object' && payload !== null && 'threadId' in payload
+      ? (payload as { threadId?: unknown }).threadId
+      : undefined;
+    if (!changed || changed === threadId) void refresh();
+  });
 
   if (!tasks.keys.length) return null;
 

@@ -80,3 +80,18 @@ test('font sizes are bounded, saved with new icons, and old settings still load'
   assert.deepEqual(await harness.behavior.callRpc('list',null),{'section:sec_a':{...appearance,icon:'server',fontSize:18}});
  } finally {await harness.lifecycle.dispose();}
 });
+
+test('corrupted entries in KV do not block reading or saving valid overrides', async () => {
+ const { bb, harness } = createFakePluginHost({ pluginId: 'section-style' });
+ try {
+  await bb.storage.kv.set('appearances', {
+   'section:sec_a': appearance,
+   'section:sec_bad': { color: 'not-a-color', icon: 'removed-icon', emoji: null },
+   'invalid:target': appearance,
+  });
+  plugin(bb);
+  assert.deepEqual(await harness.behavior.callRpc('list', null), { 'section:sec_a': appearance });
+  await harness.behavior.callRpc('save', { target: 'section:sec_a', appearance: null });
+  assert.deepEqual(await harness.behavior.callRpc('list', null), {});
+ } finally { await harness.lifecycle.dispose(); }
+});

@@ -3,15 +3,87 @@ import json
 from pathlib import Path
 
 SIGNALS = ("answer", "attention", "resolved")
+PRIORITY = {"answer": 3, "attention": 2, "resolved": 1}
 PAGE = 30
+SOURCE_COLUMNS = {"watch", "card", "status", "headline", "body", "draft", "updated", "opened", "revision"}
+
+
+def is_initialized(db):
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('board_cards', 'board_sources')"
+    )}
+    if tables != {"board_cards", "board_sources"}:
+        return False
+    columns = {row[1] for row in db.execute("PRAGMA table_info(board_sources)")}
+    return SOURCE_COLUMNS.issubset(columns)
+
+
+def _migrate_source_columns(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(board_sources)")}
+    if SOURCE_COLUMNS.issubset(columns):
+        return
+    if "status" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN status TEXT NOT NULL DEFAULT ''")
+    if "headline" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN headline TEXT NOT NULL DEFAULT ''")
+    if "body" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN body TEXT NOT NULL DEFAULT ''")
+    if "draft" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN draft TEXT NOT NULL DEFAULT ''")
+    if "updated" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN updated INTEGER NOT NULL DEFAULT 0")
+    added_read_state = False
+    if "opened" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN opened INTEGER NOT NULL DEFAULT 0")
+        added_read_state = True
+    if "revision" not in columns:
+        db.execute("ALTER TABLE board_sources ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        added_read_state = True
+    if added_read_state:
+        db.execute("""UPDATE board_sources SET
+            opened=(SELECT b.opened FROM board_cards b WHERE b.id=board_sources.card),
+            revision=(SELECT b.revision FROM board_cards b WHERE b.id=board_sources.card)""")
+    has_summaries = bool(db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='summary_sources'"
+    ).fetchone())
+    cards = db.execute("SELECT id, url, status, updated FROM board_cards").fetchall()
+    for card_id, url, status, updated in cards:
+        sources = db.execute("""SELECT s.watch, COALESCE(json_extract(w.data,'$.draft'),0)
+            FROM board_sources s LEFT JOIN watches w ON w.id=s.watch
+            WHERE s.card=? AND s.status=''""", (card_id,)).fetchall()
+        if not sources:
+            continue
+        for watch_id, allow_draft in sources:
+            summary = None
+            if has_summaries:
+                summary = db.execute("""SELECT sm.status, sm.headline, sm.body, sm.draft, sm.created
+                    FROM summary_sources ss JOIN summaries sm ON sm.id=ss.summary
+                    WHERE ss.watch=? AND sm.url=? ORDER BY sm.id DESC LIMIT 1""",
+                    (watch_id, url)).fetchone()
+            if summary:
+                s_status = summary[0] if summary[0] in SIGNALS else status
+                s_head, s_body = summary[1], summary[2]
+                s_draft = summary[3] if s_status == "answer" and allow_draft else ""
+                s_updated = summary[4]
+            else:
+                s_status = status
+                # Require a confirmed summary even for a single remaining source so deleted watches' drafts cannot leak.
+                s_head, s_body, s_draft = "", "", ""
+                s_updated = updated
+            db.execute("""UPDATE board_sources SET status=?, headline=?, body=?, draft=?, updated=?
+                WHERE watch=? AND card=?""", (s_status, s_head, s_body, s_draft, s_updated, watch_id, card_id))
 
 
 def initialize(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_cards'").fetchone():
+    if is_initialized(db):
         return
     # Schema and initial projection become visible together, including on concurrent startup.
     db.execute("BEGIN IMMEDIATE")
+    if is_initialized(db):
+        db.commit()
+        return
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_cards'").fetchone():
+        _migrate_source_columns(db)
         db.commit()
         return
     db.execute("""CREATE TABLE board_cards (
@@ -19,8 +91,13 @@ def initialize(db):
         status TEXT NOT NULL, headline TEXT NOT NULL, body TEXT NOT NULL,
         draft TEXT NOT NULL, author TEXT NOT NULL, updated INTEGER NOT NULL,
         opened INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)""")
-    db.execute("""CREATE TABLE board_sources (watch TEXT NOT NULL, card INTEGER NOT NULL,
-                  PRIMARY KEY(watch,card))""")
+    db.execute("""CREATE TABLE board_sources (
+        watch TEXT NOT NULL, card INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT '', headline TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '',
+        updated INTEGER NOT NULL DEFAULT 0,
+        opened INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY(watch,card))""")
     db.execute("CREATE INDEX board_sources_card ON board_sources(card)")
     db.execute("CREATE INDEX IF NOT EXISTS board_status ON board_cards(status, updated DESC, id DESC)")
 
@@ -44,6 +121,8 @@ def initialize(db):
                   head, body, draft if state.get("draft") else "", "", updated)
             if opened:
                 db.execute("UPDATE board_cards SET opened=1 WHERE url=?", (prefix + post,))
+                db.execute("""UPDATE board_sources SET opened=1
+                    WHERE watch=? AND card=(SELECT id FROM board_cards WHERE url=?)""", (state["id"], prefix + post))
     db.commit()
 
 
@@ -51,29 +130,118 @@ def permalink(state, post):
     return state["url"].rsplit("/", 2)[0] + "/pl/" + post
 
 
+def _sync_card_summary(db, card_id, author, now, reset_opened):
+    best = db.execute("""SELECT status, headline, body, draft, updated
+        FROM board_sources WHERE card=?
+        ORDER BY CASE status WHEN 'answer' THEN 3 WHEN 'attention' THEN 2 WHEN 'resolved' THEN 1 ELSE 0 END DESC,
+                 CASE WHEN draft!='' THEN 1 ELSE 0 END DESC,
+                 updated DESC, watch ASC
+        LIMIT 1""", (card_id,)).fetchone()
+    if not best:
+        return
+    status, headline, body, draft, updated = best
+    if reset_opened:
+        db.execute("""UPDATE board_cards
+            SET status=?, headline=?, body=?, draft=?,
+                author=CASE WHEN ?!='' THEN ? ELSE author END,
+                updated=MAX(updated, ?), opened=0, revision=revision+1
+            WHERE id=?""", (status, headline, body, draft, author, author, max(updated, now), card_id))
+    else:
+        db.execute("""UPDATE board_cards
+            SET status=?, headline=?, body=?, draft=?,
+                author=CASE WHEN ?!='' THEN ? ELSE author END,
+                updated=MAX(updated, ?)
+            WHERE id=?""", (status, headline, body, draft, author, author, max(updated, now), card_id))
+
+
 def write(db, state, post, status, headline, body, draft, author, now):
     url = permalink(state, post)
-    current = db.execute("SELECT id,status,draft FROM board_cards WHERE url=?", (url,)).fetchone()
-    if current and current[1] == "answer":
-        if status == "attention":
-            # Informational chatter in an overlapping watch cannot close a personal question.
-            db.execute("INSERT OR IGNORE INTO board_sources VALUES (?,?)", (state["id"], current[0]))
-            return
-        if status == "answer" and not state.get("draft"):
-            draft = current[2]
-    db.execute("""INSERT INTO board_cards(url,post,status,headline,body,draft,author,updated)
-        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
-        status=excluded.status, headline=excluded.headline, body=excluded.body,
-        draft=excluded.draft, author=excluded.author, updated=excluded.updated, opened=0, revision=revision+1
-        WHERE (status,headline,body,draft,author) !=
-              (excluded.status,excluded.headline,excluded.body,excluded.draft,excluded.author)""",
-        (url, post, status, headline[:160], body[:1000], draft[:8000], author[:160], now))
-    db.execute("INSERT OR IGNORE INTO board_sources SELECT ?,id FROM board_cards WHERE url=?", (state["id"], url))
+    headline = headline[:160]
+    body = body[:1000]
+    draft = draft[:8000] if state.get("draft") and status == "answer" else ""
+    author = author[:160]
+    current = db.execute("SELECT id, author, opened, revision FROM board_cards WHERE url=?", (url,)).fetchone()
+    if not current:
+        cursor = db.execute("""INSERT INTO board_cards(url,post,status,headline,body,draft,author,updated)
+            VALUES(?,?,?,?,?,?,?,?)""", (url, post, status, headline, body, draft, author, now))
+        card_id = cursor.lastrowid
+        db.execute("""INSERT INTO board_sources(watch,card,status,headline,body,draft,updated,opened,revision)
+            VALUES(?,?,?,?,?,?,?,0,1)""", (state["id"], card_id, status, headline, body, draft, now))
+        return
+    card_id, cur_author, card_opened, card_revision = current
+    existing = db.execute(
+        "SELECT status, headline, body, draft, opened, revision FROM board_sources WHERE watch=? AND card=?",
+        (state["id"], card_id),
+    ).fetchone()
+    if existing is None:
+        # Inherit shared read state/revision only when another watch already holds the exact same visible content
+        # or a higher-priority card is already read; otherwise assign a unique monotonic revision for this card.
+        other_higher = db.execute(
+            """SELECT MAX(CASE s.status WHEN 'answer' THEN 3 WHEN 'attention' THEN 2 WHEN 'resolved' THEN 1 ELSE 0 END)
+               FROM board_sources s JOIN watches d ON d.id=s.watch
+               WHERE s.card=? AND s.watch!=?
+                 AND COALESCE(json_extract(d.data,'$.suspended'),0)=0
+                 AND COALESCE(json_extract(d.data,'$.paused'),0)=0
+                 AND (json_extract(d.data,'$.until') IS NULL OR json_extract(d.data,'$.until')>?)""",
+            (card_id, state["id"], now),
+        ).fetchone()[0] or 0
+        same_content = db.execute(
+            """SELECT revision, opened FROM board_sources
+               WHERE card=? AND status=? AND headline=? AND body=? AND draft=?
+               ORDER BY revision DESC LIMIT 1""",
+            (card_id, status, headline, body, draft),
+        ).fetchone()
+        if same_content:
+            next_revision, inherit_opened = same_content[0], same_content[1]
+        else:
+            inherit_opened = 1 if (card_opened and PRIORITY.get(status, 0) < other_higher) else 0
+            next_revision = card_revision + 1
+            db.execute("UPDATE board_cards SET revision=? WHERE id=?", (next_revision, card_id))
+        db.execute("""INSERT INTO board_sources(watch,card,status,headline,body,draft,updated,opened,revision)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (state["id"], card_id, status, headline, body, draft, now, inherit_opened, next_revision))
+        _sync_card_summary(db, card_id, author, now, reset_opened=PRIORITY.get(status, 0) > other_higher)
+        return
+    changed = existing[:4] != (status, headline, body, draft) or (bool(author) and author != cur_author)
+    if changed:
+        next_revision = max(existing[5], card_revision) + 1
+        db.execute("""UPDATE board_sources
+            SET status=?, headline=?, body=?, draft=?, updated=?, opened=0, revision=?
+            WHERE watch=? AND card=?""",
+            (status, headline, body, draft, now, next_revision, state["id"], card_id))
+        db.execute("UPDATE board_cards SET revision=? WHERE id=?", (next_revision, card_id))
+    else:
+        db.execute("UPDATE board_sources SET updated=? WHERE watch=? AND card=?", (now, state["id"], card_id))
+    # Keep per-source opened/revision isolated on board_sources; only bump board_cards metadata without resetting other sources.
+    _sync_card_summary(db, card_id, author, now, reset_opened=False)
 
 
 def close(db, state, post, now):
-    db.execute("""UPDATE board_cards SET status='resolved',draft='',updated=?,opened=0,revision=revision+1
-                  WHERE url=? AND status!='resolved'""", (now, permalink(state, post)))
+    row = db.execute(
+        """SELECT s.card, s.status, s.revision, b.revision FROM board_sources s
+           JOIN board_cards b ON b.id=s.card
+           WHERE s.watch=? AND b.url=?""",
+        (state["id"], permalink(state, post)),
+    ).fetchone()
+    if not row or row[1] == "resolved":
+        return
+    card_id, _, src_rev, card_rev = row
+    next_rev = max(src_rev, card_rev) + 1
+    db.execute(
+        "UPDATE board_sources SET status='resolved', draft='', updated=?, opened=0, revision=? WHERE watch=? AND card=?",
+        (now, next_rev, state["id"], card_id),
+    )
+    db.execute("UPDATE board_cards SET revision=? WHERE id=?", (next_rev, card_id))
+    _sync_card_summary(db, card_id, "", now, reset_opened=True)
+
+
+def mark_read(db, card_id, revision):
+    sources = db.execute(
+        "UPDATE board_sources SET opened=1 WHERE card=? AND revision=?",
+        (card_id, revision),
+    ).rowcount
+    cards = db.execute("UPDATE board_cards SET opened=1 WHERE id=? AND revision=?", (card_id, revision)).rowcount
+    return bool(sources or cards)
 
 
 def details(path, allowed):
@@ -133,35 +301,55 @@ def reconcile(db, state, args, message, draft, headline, now, closed, previous):
 
 
 def active_items(db, watch):
-    return dict(db.execute("""SELECT post,headline FROM board_cards b JOIN board_sources s ON s.card=b.id
-                              WHERE s.watch=? AND status!='resolved'""", (watch,)))
+    return dict(db.execute("""SELECT b.post, s.headline FROM board_cards b
+                              JOIN board_sources s ON s.card=b.id
+                              WHERE s.watch=? AND s.status!='resolved'""", (watch,)))
 
 
 def discard(db, watch, post=None):
     if post is None:
+        affected = [row[0] for row in db.execute("SELECT card FROM board_sources WHERE watch=?", (watch,))]
         db.execute("DELETE FROM board_sources WHERE watch=?", (watch,))
     else:
-        db.execute("""DELETE FROM board_sources WHERE watch=? AND card IN
-                      (SELECT id FROM board_cards WHERE post=? AND status!='resolved')""", (watch, post))
+        affected = [row[0] for row in db.execute(
+            """SELECT s.card FROM board_sources s JOIN board_cards b ON b.id=s.card
+               WHERE s.watch=? AND b.post=? AND s.status!='resolved'""",
+            (watch, post),
+        )]
+        db.execute("""DELETE FROM board_sources WHERE watch=? AND status!='resolved' AND card IN
+                      (SELECT id FROM board_cards WHERE post=?)""", (watch, post))
     db.execute("DELETE FROM board_cards WHERE NOT EXISTS (SELECT 1 FROM board_sources s WHERE s.card=board_cards.id)")
+    for card_id in affected:
+        _sync_card_summary(db, card_id, "", 0, reset_opened=False)
 
 
 def listing(db, status, offset, now, chat=None):
-    # Derive the destination and draft visibility from the same active sources.
-    active = """WITH active_cards AS (
-        SELECT s.card, MIN(s.watch) AS source, MAX(COALESCE(json_extract(d.data,'$.draft'),0)) AS show_draft
+    # Aggregate status, text, draft and per-source read state strictly from active sources in the requested scope.
+    scoped = """WITH ranked AS (
+        SELECT s.card, s.watch, s.status, s.headline, s.body,
+               CASE WHEN s.status='answer' AND COALESCE(json_extract(d.data,'$.draft'),0)!=0 THEN s.draft ELSE '' END AS draft,
+               s.updated, s.opened, s.revision,
+               json_extract(d.data,'$.channel') AS channel,
+               json_extract(d.data,'$.title') AS title,
+               json_extract(d.data,'$.chat') AS chat,
+               ROW_NUMBER() OVER (
+                   PARTITION BY s.card
+                   ORDER BY CASE s.status WHEN 'answer' THEN 3 WHEN 'attention' THEN 2 WHEN 'resolved' THEN 1 ELSE 0 END DESC,
+                            CASE WHEN s.status='answer' AND COALESCE(json_extract(d.data,'$.draft'),0)!=0 AND s.draft!='' THEN 1 ELSE 0 END DESC,
+                            s.updated DESC, s.watch ASC
+               ) AS rn
         FROM board_sources s JOIN watches d ON d.id=s.watch
         WHERE COALESCE(json_extract(d.data,'$.suspended'),0)=0 AND COALESCE(json_extract(d.data,'$.paused'),0)=0
           AND (json_extract(d.data,'$.until') IS NULL OR json_extract(d.data,'$.until')>?)
           AND (? IS NULL OR json_extract(d.data,'$.chat')=?)
-        GROUP BY s.card)"""
-    sources = "FROM board_cards b JOIN active_cards a ON a.card=b.id JOIN watches w ON w.id=a.source WHERE b.status=?"
-    count = db.execute(f"{active} SELECT COUNT(*) {sources}", (now, chat, chat, status)).fetchone()[0]
-    rows = db.execute(f"""{active} SELECT b.id,b.revision,b.headline,b.body,
-            CASE WHEN a.show_draft THEN b.draft ELSE '' END,
-            b.author,b.updated,b.opened,b.url,
-            json_extract(w.data,'$.channel'),json_extract(w.data,'$.title'),json_extract(w.data,'$.chat')
-            {sources} ORDER BY b.updated DESC,b.id DESC LIMIT ? OFFSET ?""", (now, chat, chat, status, PAGE, offset))
+    ), active_cards AS (
+        SELECT * FROM ranked WHERE rn=1
+    )"""
+    sources = "FROM board_cards b JOIN active_cards a ON a.card=b.id WHERE a.status=?"
+    count = db.execute(f"{scoped} SELECT COUNT(*) {sources}", (now, chat, chat, status)).fetchone()[0]
+    rows = db.execute(f"""{scoped} SELECT b.id, a.revision, a.headline, a.body, a.draft,
+            b.author, a.updated, a.opened, b.url, a.channel, a.title, a.chat
+            {sources} ORDER BY a.updated DESC, b.id DESC LIMIT ? OFFSET ?""", (now, chat, chat, status, PAGE, offset))
     return dict(total=count, rows=[dict(id=key, revision=revision, headline=head, body=body, draft=draft, author=author,
                 updated=updated, opened=bool(opened), url=url,
                 source=("#" + channel if channel else title or "Mattermost"), chat=chat)

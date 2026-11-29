@@ -69,6 +69,22 @@
 .workspace-cleanup-dialog h2 { margin: 0; font-size: 1.05rem; font-weight: 600; }
 .workspace-cleanup-dialog p { margin: 0; }
 .workspace-cleanup-path { color: var(--muted-foreground); font-family: monospace; }
+.workspace-cleanup-list {
+  margin: 0;
+  padding: .45rem .65rem;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: .45rem;
+  background: var(--surface-recessed, var(--muted, transparent));
+  font-family: var(--font-mono, monospace);
+  font-size: .75rem;
+  line-height: 1.45;
+  max-height: 9rem;
+  overflow: auto;
+  display: grid;
+  gap: .15rem;
+}
+.workspace-cleanup-more { color: var(--muted-foreground); font-family: inherit; }
 .workspace-cleanup-dialog footer { display: flex; gap: .5rem; flex-wrap: wrap; justify-content: flex-end; }
 .workspace-cleanup-dialog button {
   border: 1px solid var(--border);

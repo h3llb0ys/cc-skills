@@ -601,10 +601,13 @@ it.each(["В приложении", "В браузере"])("opens Markdown perm
   const hostClick = vi.fn((event: MouseEvent) => event.preventDefault());
   anchor.addEventListener("click", hostClick);
   const open = vi.fn(() => true);
+  const sourceServer = vi.fn(() => server);
   const view = renderSlot(app.appOverlays.find(s => s.id === "message-links")!, {}, {
-    settings: { openTarget: preference }, rpc: { sourceServer: () => server }, openUrl: open,
+    settings: { openTarget: preference }, rpc: { sourceServer }, openUrl: open,
   });
   try {
+    await waitFor(() => expect(sourceServer).toHaveBeenCalled());
+    await act(async () => { await Promise.resolve(); });
     const desktop = preference === "В приложении";
     const expected = desktop ? url.replace("https:", "mattermost:") : url;
     fireEvent.click(anchor.querySelector("b")!);
@@ -634,7 +637,7 @@ it.each(["В приложении", "В браузере"])("opens Markdown perm
   } finally { view.lifecycle.unmount(); fixture.remove(); }
 });
 
-it("routes a single early answer click after loading and releases other hosts to BB", async () => {
+it("lets early clicks pass normally before trusted server loads and intercepts only trusted links afterward", async () => {
   const app = await loadPluginApp(() => import("./app"));
   const server = "https://mm.example";
   const path = "/team/channels/promo";
@@ -655,10 +658,16 @@ it("routes a single early answer click after loading and releases other hosts to
   try {
     fireEvent.click(source);
     fireEvent.click(other);
-    expect(host).not.toHaveBeenCalled();
+    expect(host).toHaveBeenCalledTimes(2);
     expect(open).not.toHaveBeenCalled();
-    await act(async () => { resolve(server); });
-    await waitFor(() => expect(open).toHaveBeenCalledWith("mattermost://mm.example" + path));
+    host.mockClear();
+    await act(async () => {
+      resolve(server);
+      await new Promise(done => setTimeout(done, 0));
+    });
+    fireEvent.click(source);
+    fireEvent.click(other);
+    expect(open).toHaveBeenCalledWith("mattermost://mm.example" + path);
     expect(open).toHaveBeenCalledTimes(1);
     expect(host).toHaveBeenCalledTimes(1);
     expect(host.mock.calls[0][0].target).toBe(other);

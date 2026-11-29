@@ -36,6 +36,9 @@ def delegated(raw: bytes, directory: Path) -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) < 3:
+        print("Usage: codex-hook.py <handoff-dir> <command> [args...]", file=sys.stderr)
+        return 2
     directory, *command = sys.argv[1:]
     raw = sys.stdin.buffer.read()
     if command[-2:] == ["--event", "stop"] and delegated(raw, Path(directory)):

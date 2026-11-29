@@ -38,9 +38,10 @@ class ConnectionTests(unittest.TestCase):
         with patch.dict(os.environ, MM_URL="https://env.example/team/", MM_COOKIE="session=fixture"):
             self.assertEqual(connection("source-url"), Client().base)
             connection("save", self.data)
-            self.assertEqual(connection("status"), self.saved)
+            self.assertEqual(connection("status"), {**self.saved, "envUrl": "https://env.example/team"})
             self.assertEqual(connection("source-url"), Client().base)
             with patch.dict(os.environ, MM_URL="https://user@invalid.example"):
+                self.assertEqual(connection("status"), {**self.saved, "envUrlInvalid": True})
                 with self.assertRaises(ValueError):
                     connection("source-url")
         self.assertEqual(connection("source-url"), self.saved["url"])

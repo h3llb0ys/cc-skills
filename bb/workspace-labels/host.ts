@@ -2,7 +2,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk/host';
 import { hostCleanup } from './cleanup/contract';
-import { identifyWorktree, inspectWorktree, removeCheckout, removeLocalBranch, worktreeState } from './cleanup/git';
+import { identifyWorktree, inspectPendingBranch, inspectWorktree, removeCheckout, removeLocalBranch, worktreeState } from './cleanup/git';
 
 export default experimental_defineHostEntry({
   contract: hostCleanup,
@@ -42,6 +42,7 @@ export default experimental_defineHostEntry({
       return matches.filter(candidate => candidate !== null);
     },
     inspect: (target, { signal }) => inspectWorktree(target, signal),
+    inspectBranch: (pending, { signal }) => inspectPendingBranch(pending, signal),
     removeCheckout: ({ target, inspection, force }, { signal }) => removeCheckout(target, inspection, force, signal),
     removeBranch: ({ inspection, force }, { signal }) => removeLocalBranch(inspection, force, signal),
   },

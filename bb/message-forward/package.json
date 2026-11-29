@@ -15,6 +15,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
     "build": "bb plugin build ."
   },
   "devDependencies": {

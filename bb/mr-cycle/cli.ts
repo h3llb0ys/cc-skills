@@ -18,24 +18,80 @@ import {
 } from "./model";
 import type { CycleStore } from "./store";
 
+type OptionName = "thread" | "note" | "title" | "json";
+
+interface CommandSpec {
+  name: string;
+  summary: string;
+  usage: string;
+  description?: string;
+  arity: number;
+  options: readonly OptionName[];
+}
+
+const COMMAND_SPECS: readonly CommandSpec[] = [
+  {
+    name: "start",
+    summary: "Begin an MR cycle, replacing the thread's previous one",
+    usage: "bb mr-cycle start [--title <branch>]",
+    description: "new MR cycle; the same title counts as the next iteration",
+    arity: 0,
+    options: ["title", "json", "thread"],
+  },
+  {
+    name: "stage",
+    summary: "Set a stage's status",
+    usage: "bb mr-cycle stage <0-9> <running|done|skipped> [--note <text>]",
+    arity: 2,
+    options: ["note", "json", "thread"],
+  },
+  {
+    name: "sub",
+    summary: "Mark a stage substep",
+    usage: "bb mr-cycle sub <stage> <key> <done|pending>",
+    description: "stage 7 keys: bottom, top, mutation",
+    arity: 3,
+    options: ["json", "thread"],
+  },
+  {
+    name: "check",
+    summary: "Record a check result",
+    usage: "bb mr-cycle check <name> <ok|fail>",
+    description: "e.g. build, vet, lint, unit, integration",
+    arity: 2,
+    options: ["json", "thread"],
+  },
+  {
+    name: "show",
+    summary: "Print the thread's MR cycle",
+    usage: "bb mr-cycle show [--json]",
+    arity: 0,
+    options: ["json", "thread"],
+  },
+  {
+    name: "clear",
+    summary: "Remove the thread's MR cycle",
+    usage: "bb mr-cycle clear",
+    description: "remove the cycle from the thread",
+    arity: 0,
+    options: ["thread"],
+  },
+];
+
+const COMMAND_BY_NAME = new Map(COMMAND_SPECS.map((spec) => [spec.name, spec]));
+
 export const USAGE = [
   "Usage (inside a bb thread, or with --thread <id>):",
-  "  bb mr-cycle start [--title <branch>]                      new MR cycle; the same title counts as the next iteration",
-  "  bb mr-cycle stage <0-9> <running|done|skipped> [--note <text>]",
-  "  bb mr-cycle sub <stage> <key> <done|pending>              stage 7 keys: bottom, top, mutation",
-  "  bb mr-cycle check <name> <ok|fail>                        e.g. build, vet, lint, unit, integration",
-  "  bb mr-cycle show [--json]",
-  "  bb mr-cycle clear                                         remove the cycle from the thread",
+  ...COMMAND_SPECS.map((spec) =>
+    spec.description === undefined ? `  ${spec.usage}` : `  ${spec.usage.padEnd(57)} ${spec.description}`,
+  ),
 ].join("\n");
 
-export const COMMANDS = [
-  { name: "start", summary: "Begin an MR cycle, replacing the thread's previous one", usage: "bb mr-cycle start [--title <branch>]" },
-  { name: "stage", summary: "Set a stage's status", usage: "bb mr-cycle stage <0-9> <running|done|skipped> [--note <text>]" },
-  { name: "sub", summary: "Mark a stage substep", usage: "bb mr-cycle sub <stage> <key> <done|pending>" },
-  { name: "check", summary: "Record a check result", usage: "bb mr-cycle check <name> <ok|fail>" },
-  { name: "show", summary: "Print the thread's MR cycle", usage: "bb mr-cycle show [--json]" },
-  { name: "clear", summary: "Remove the thread's MR cycle", usage: "bb mr-cycle clear" },
-];
+export const COMMANDS = COMMAND_SPECS.map(({ name, summary: textSummary, usage }) => ({
+  name,
+  summary: textSummary,
+  usage,
+}));
 
 interface Parsed {
   positional: string[];
@@ -43,28 +99,42 @@ interface Parsed {
   thread?: string;
   note?: string;
   title?: string;
+  usedOptions: OptionName[];
 }
 
 class UsageError extends Error {}
 
 const STATUS_MARK = { pending: " ", running: ">", done: "x", skipped: "-" } as const;
-const VALUE_OPTIONS: Record<string, "thread" | "note" | "title"> = { "--thread": "thread", "--note": "note", "--title": "title" };
+const VALUE_OPTIONS: Record<string, "thread" | "note" | "title"> = {
+  "--thread": "thread",
+  "--note": "note",
+  "--title": "title",
+};
+const OPTION_FLAG: Record<OptionName, string> = {
+  thread: "--thread",
+  note: "--note",
+  title: "--title",
+  json: "--json",
+};
 
 function parseArgs(argv: readonly string[]): Parsed {
-  const parsed: Parsed = { positional: [], json: false };
+  const parsed: Parsed = { positional: [], json: false, usedOptions: [] };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") {
       parsed.json = true;
+      parsed.usedOptions.push("json");
       continue;
     }
-    const option = VALUE_OPTIONS[arg];
-    if (option !== undefined) {
+    if (Object.hasOwn(VALUE_OPTIONS, arg)) {
+      const option = VALUE_OPTIONS[arg];
       const value = argv[++i];
-      if (value === undefined) throw new UsageError(`${arg} needs a value`);
+      if (value === undefined || value.startsWith("-")) throw new UsageError(`${arg} needs a value`);
       parsed[option] = value;
+      parsed.usedOptions.push(option);
       continue;
     }
+    if (arg.startsWith("-")) throw new UsageError(`unknown option ${arg}`);
     parsed.positional.push(arg);
   }
 
@@ -72,9 +142,12 @@ function parseArgs(argv: readonly string[]): Parsed {
 }
 
 function stageIndex(raw: string | undefined): number {
+  if (raw === undefined || !/^\d+$/.test(raw)) {
+    throw new UsageError(`stage must be 0–${STAGES.length - 1}, got ${raw === "" ? "empty" : raw ?? "nothing"}`);
+  }
   const index = Number(raw);
-  if (raw === undefined || !Number.isInteger(index) || index < 0 || index >= STAGES.length) {
-    throw new UsageError(`stage must be 0–${STAGES.length - 1}, got ${raw ?? "nothing"}`);
+  if (!Number.isInteger(index) || index < 0 || index >= STAGES.length) {
+    throw new UsageError(`stage must be 0–${STAGES.length - 1}, got ${raw}`);
   }
 
   return index;
@@ -139,7 +212,7 @@ function apply(
       if (name === undefined || !CHECK_NAME.test(name)) throw new UsageError("check name: lowercase letters, digits and dashes");
       const status = checkStatusSchema.safeParse(raw);
       if (!status.success) throw new UsageError("check status must be ok or fail");
-      if (!(name in base.checks) && Object.keys(base.checks).length >= CHECKS_MAX) {
+      if (!Object.hasOwn(base.checks, name) && Object.keys(base.checks).length >= CHECKS_MAX) {
         throw new UsageError(`at most ${CHECKS_MAX} checks`);
       }
 
@@ -158,23 +231,42 @@ export async function runCli(
   try {
     const parsed = parseArgs(argv);
     const [command, ...args] = parsed.positional;
-    if (command === undefined || command === "help") return { exitCode: 0, stdout: USAGE };
+    if (command === undefined || command === "help") {
+      if (args.length > 0 || parsed.usedOptions.length > 0) {
+        throw new UsageError("help takes no arguments");
+      }
+
+      return { exitCode: 0, stdout: USAGE };
+    }
+    const spec = COMMAND_BY_NAME.get(command);
+    if (spec === undefined) throw new UsageError(`unknown command ${command}`);
+    for (const option of parsed.usedOptions) {
+      if (!spec.options.includes(option)) {
+        throw new UsageError(`${OPTION_FLAG[option]} is not valid for ${command}`);
+      }
+    }
+    if (args.length > spec.arity) {
+      throw new UsageError(`expected ${spec.arity} argument(s) for ${command}, got ${args.length}`);
+    }
     const threadId = parsed.thread ?? contextThreadId;
     if (threadId === undefined) throw new UsageError("no thread: run inside a bb thread or pass --thread <id>");
 
-    const cycle = await store.read(threadId);
     if (command === "show") {
+      const cycle = await store.read(threadId);
       if (parsed.json) return { exitCode: 0, stdout: JSON.stringify(cycle) };
 
       return { exitCode: 0, stdout: cycle === null ? "No MR cycle in this thread." : describe(cycle) };
     }
     if (command === "clear") {
-      await store.clear(threadId);
+      await store.update(threadId, () => ({ next: null, write: true, result: undefined }));
 
       return { exitCode: 0, stdout: "MR cycle cleared." };
     }
-    const next = apply(cycle, command, args, parsed, now());
-    await store.write(threadId, next);
+    const next = await store.update(threadId, (cycle) => {
+      const updated = apply(cycle, command, args, parsed, now());
+
+      return { next: updated, write: true, result: updated };
+    });
 
     return { exitCode: 0, stdout: parsed.json ? JSON.stringify(next) : summary(next) };
   } catch (error) {

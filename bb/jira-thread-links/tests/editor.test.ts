@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+
 const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost'});
 Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,MutationObserver:dom.window.MutationObserver,requestAnimationFrame:(fn:FrameRequestCallback)=>setTimeout(()=>fn(0),0)});
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
@@ -65,4 +66,35 @@ test('manual input remains usable when history lookup fails and cancel does not 
    fireEvent.click(slot.getByRole('button',{name:'Отмена'}));
    assert.equal(edits,0);
  } finally {slot.lifecycle.unmount();}
+});
+
+test('closing the editor cancels an in-flight candidates scan on the server', async () => {
+  const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+  const { fireEvent, act, waitFor } = await import('@testing-library/react');
+  const app = await loadPluginApp(() => import('../app'));
+  let startedScanId: string | undefined;
+  const cancelledIds: string[] = [];
+  const slot = renderSlot(app.appOverlays[0], {}, {
+    rpc: {
+      list: () => ({ thr_abort: { keys: [], revision: 0, reason: '', updatedAt: 0, issues: [], prefix: '' } }),
+      candidates: (input: { scanId?: string }) => {
+        startedScanId = input.scanId;
+        return new Promise(() => {});
+      },
+      cancelCandidates: (input: { scanId: string }) => {
+        cancelledIds.push(input.scanId);
+        return { cancelled: true };
+      },
+    },
+  });
+  try {
+    await act(async () => {
+      window.dispatchEvent(new dom.window.CustomEvent('jira-thread-links:edit', { detail: 'thr_abort' }));
+    });
+    await waitFor(() => assert.ok(startedScanId));
+    fireEvent.click(slot.getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => assert.deepEqual(cancelledIds, [startedScanId!]));
+  } finally {
+    slot.lifecycle.unmount();
+  }
 });

@@ -121,9 +121,33 @@ test('groups all fitting links below the title and puts the overflow and colored
  } finally {
   dispose();
   assert.equal(doc.querySelector('.section-style-compact-links'), null);
+  assert.equal(doc.querySelector('[data-section-style-compact-transferred]'), null);
   assert.equal(anchor.hasAttribute('title'), false);
   assert.equal(doc.querySelector('[data-bb-compact-thread-row]'), null);
 
+  dom.window.close();
+ }
+});
+
+test('unparseable workspace payload and unknown link groups stay visible until transferred', () => {
+ const dom = new JSDOM(`<div data-testid="app-sidebar-body"><div data-sidebar-rename-row>
+   <span id="content"><a data-sidebar-thread-id="t" href="/thread/t"></a>
+    <span><span class="bb-thread-title">Thread</span></span>
+    <span id="unknown-links" data-bb-thread-row-links="future"><a href="https://example.test/1">#1</a></span>
+    <span id="valid-links" data-bb-thread-row-links="jira"><a href="https://jira.example/AFT-1">AFT-1</a></span>
+    <span><span data-thread-row-metadata><span id="bad-ws" data-bb-thread-row-workspace="{broken json"></span></span></span>
+   </span>
+  </div></div>`, { pretendToBeVisual: true });
+ const doc = dom.window.document;
+ const dispose = mountCompactRows(doc);
+ try {
+  assert.equal(doc.getElementById('valid-links')!.hasAttribute('data-section-style-compact-transferred'), true);
+  assert.equal(doc.getElementById('unknown-links')!.hasAttribute('data-section-style-compact-transferred'), false);
+  assert.equal(doc.getElementById('bad-ws')!.hasAttribute('data-section-style-compact-transferred'), false);
+  assert.equal(doc.querySelector('.section-style-compact-workspace'), null);
+ } finally {
+  dispose();
+  assert.equal(doc.getElementById('valid-links')!.hasAttribute('data-section-style-compact-transferred'), false);
   dom.window.close();
  }
 });

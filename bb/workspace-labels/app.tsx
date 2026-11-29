@@ -12,7 +12,14 @@ import { WorkspaceColorSettings, useWorkspaceColors } from './components/color-s
 import type { WorkspaceColors } from './sidebar/colors';
 import { WorktreeCardSection, WorktreeInfoSection } from './worktree-widget';
 
-type Data = { colors?: WorkspaceColors; layout: Layout; autoInline: boolean; hideMain: boolean; statuses: Record<string, GitStatus> | undefined; linkedWorktrees: Record<string, LinkedWorktree> | undefined };
+type Data = {
+  colors?: WorkspaceColors;
+  layout: Layout;
+  autoInline: boolean;
+  hideMain: boolean;
+  statuses: Record<string, GitStatus> | undefined;
+  linkedWorktrees: Record<string, LinkedWorktree | null> | undefined;
+};
 function useData({ threads }: ExperimentalThreadRowMetadataDataInput): Data {
   const { values } = useSettings();
   const keys = [...new Set(threads.flatMap(thread => thread.environment?.id ? [thread.environment.id] : []))];
@@ -24,7 +31,14 @@ function useData({ threads }: ExperimentalThreadRowMetadataDataInput): Data {
     pluginId: 'workspace-labels', contract: cleanupRpc, method: 'linkedWorktrees', keys: threadIds, enabled: threadIds.length > 0,
   });
   const { data: colors } = useWorkspaceColors();
-  return { colors, linkedWorktrees, layout: parseLayout(values?.layout), autoInline: values?.autoInline !== false, hideMain: values?.hideMain === true, statuses: data };
+  return {
+    colors,
+    linkedWorktrees,
+    layout: parseLayout(values?.layout),
+    autoInline: values?.autoInline !== false,
+    hideMain: values?.hideMain === true,
+    statuses: data,
+  };
 }
 function Metadata({ thread, data }: ExperimentalThreadRowMetadataProps<Data>) {
   const linked = !thread.environment?.isWorktree ? data.linkedWorktrees?.[thread.id] : undefined;

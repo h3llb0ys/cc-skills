@@ -1,11 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, open, readdir, realpath, unlink } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { experimental_killProcessesWithCwdUnder } from '@get-bb/plugin-sdk/host';
-import type { Inspection, Target } from './contract';
+import type { Inspection, PendingBranch, Target } from './contract';
 
 const run = promisify(execFile);
 const limit = 50;
@@ -64,6 +65,16 @@ async function worktreeLocation(target: string, signal?: AbortSignal) {
 async function worktreeId(gitDir: string) {
   const directory = await lstat(gitDir, { bigint: true });
   return `${directory.dev}:${directory.ino}:${directory.birthtimeNs}`;
+}
+
+async function verifyRefStorageFiles(context: string[], signal?: AbortSignal) {
+  const format = await git(context, ['config', '--local', '--get', 'extensions.refStorage'], signal).catch(error => {
+    if (!signal?.aborted && (error as { code?: unknown }).code === 1) return 'files';
+    throw error;
+  });
+  if (format.trim() !== 'files') {
+    throw new Error('Автоматическое удаление ветки требует файлового хранилища ссылок Git.');
+  }
 }
 
 async function originDefaultBranch(context: string[], signal?: AbortSignal) {
@@ -129,7 +140,11 @@ export async function worktreeState(path: string, expected: Target['expected'], 
   }
 }
 
-export async function inspectWorktree(target: Target, signal?: AbortSignal): Promise<Inspection> {
+export async function inspectWorktree(
+  target: Target,
+  signal?: AbortSignal,
+  options?: { canonicalPath?: string; allowCleanupLock?: string },
+): Promise<Inspection> {
   const context = ['-C', target.path];
   const [{ root, path, gitDir, commonDir }, branchName, head, status, ignored, staged, index] = await Promise.all([
     worktreeLocation(target.path, signal),
@@ -140,7 +155,13 @@ export async function inspectWorktree(target: Target, signal?: AbortSignal): Pro
     git(context, ['diff', '--cached', '--raw', '--no-abbrev', '-z', '--no-renames'], signal),
     git(context, ['ls-files', '-v', '--stage', '-z'], signal),
   ]);
-  if (await pathExists(join(gitDir, 'locked'))) throw new Error('Git worktree заблокирован.');
+  const lockFile = join(gitDir, 'locked');
+  if (await pathExists(lockFile)) {
+    const content = options?.allowCleanupLock ? await readFile(lockFile, 'utf8').catch(() => '') : '';
+    if (!options?.allowCleanupLock || content !== options.allowCleanupLock) {
+      throw new Error('Git worktree заблокирован.');
+    }
+  }
   for (const marker of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_START', 'sequencer', 'rebase-apply', 'rebase-merge']) {
     if (await pathExists(join(gitDir, marker))) {
       throw new Error(`Операция Git ещё не завершена (${marker}). Очистка остановлена.`);
@@ -159,6 +180,9 @@ export async function inspectWorktree(target: Target, signal?: AbortSignal): Pro
   if (branch === 'main' || branch === target.defaultBranch || branch === remoteDefault ||
       (expected && !remoteDefault && branch === 'master')) {
     throw new Error(`Ветка ${branch} защищена.`);
+  }
+  if (branch !== null) {
+    await verifyRefStorageFiles(context, signal);
   }
   for (const entry of index.split('\0')) {
     const tag = entry[0] ?? '';
@@ -223,7 +247,7 @@ export async function inspectWorktree(target: Target, signal?: AbortSignal): Pro
     fileVersions.push(...versions);
   }
   const result = {
-    path, gitDir: repository, worktreeId: checkoutId, branch, head: head.trim(), baseRef,
+    path: options?.canonicalPath ?? path, gitDir: repository, worktreeId: checkoutId, branch, head: head.trim(), baseRef,
     files: files.slice(0, limit), fileCount: files.length,
     commits: log.trimEnd().split('\n').filter(Boolean),
     unmergedCount: unmerged.split('\n').filter(Boolean).length,
@@ -235,22 +259,433 @@ export async function inspectWorktree(target: Target, signal?: AbortSignal): Pro
   };
 }
 
+export async function inspectPendingBranch(pending: PendingBranch, signal?: AbortSignal): Promise<Inspection | null> {
+  const context = ['--git-dir', pending.gitDir];
+  const ref = `refs/heads/${pending.branch}`;
+  const actual = await git(context, ['for-each-ref', '--format=%(refname) %(objectname)', ref], signal);
+  const tip = actual.split('\n').find(line => line.startsWith(`${ref} `))?.slice(ref.length + 1);
+  if (!tip) return null;
+  const remoteDefault = await originDefaultBranch(context, signal);
+  if (pending.branch === 'main' || pending.branch === pending.defaultBranch || pending.branch === remoteDefault) {
+    throw new Error(`Ветка ${pending.branch} защищена.`);
+  }
+  await verifyRefStorageFiles(context, signal);
+  const worktrees = await git(context, ['worktree', 'list', '--porcelain', '-z'], signal);
+  if (worktrees.split('\0').includes(`branch ${ref}`)) {
+    throw new Error('Ветка открыта в другом worktree. Локальная ветка сохранена.');
+  }
+  if (tip !== pending.expectedHead) {
+    throw new Error('Ветка изменилась после удаления worktree. Локальная ветка сохранена.');
+  }
+  const isOwnRef = (candidate: string) =>
+    candidate === ref || (candidate.startsWith('refs/remotes/') && candidate.endsWith('/' + pending.branch));
+  let baseRef = await resolveBase(
+    context,
+    pending.baseBranch === pending.branch ? pending.defaultBranch : pending.baseBranch,
+    signal,
+  );
+  if (isOwnRef(baseRef)) baseRef = await resolveBase(context, pending.defaultBranch, signal);
+  if (isOwnRef(baseRef)) throw new Error('Нужна целевая ветка, отличная от очищаемой ветки.');
+  const commitRange = `${baseRef}..${tip}`;
+  const [unmerged, log] = await Promise.all([
+    git(context, ['rev-list', '--topo-order', commitRange], signal),
+    git(context, ['log', '--no-color', '-n', String(limit), '--format=%h %s', commitRange], signal),
+  ]);
+  const result = {
+    path: pending.path,
+    gitDir: pending.gitDir,
+    worktreeId: pending.worktreeId,
+    branch: pending.branch,
+    head: tip,
+    baseRef,
+    files: [] as string[],
+    fileCount: 0,
+    commits: log.trimEnd().split('\n').filter(Boolean),
+    unmergedCount: unmerged.split('\n').filter(Boolean).length,
+    unmergedFingerprint: createHash('sha256').update(unmerged).digest('hex'),
+  };
+  return {
+    ...result,
+    fingerprint: createHash('sha256').update(JSON.stringify([result, 'pending-branch'])).digest('hex'),
+  };
+}
+
+async function resolveWorktreeAdminDir(worktreePath: string, expectedCommonDir: string, signal?: AbortSignal) {
+  const location = await worktreeLocation(worktreePath, signal);
+  const [resolvedGitDir, resolvedCommonDir] = await Promise.all([
+    realpath(location.gitDir),
+    realpath(location.commonDir),
+  ]);
+  if (resolvedCommonDir !== expectedCommonDir) {
+    throw new Error('Репозиторий worktree изменился.');
+  }
+  const adminRoot = join(resolvedCommonDir, 'worktrees');
+  const rel = relative(adminRoot, resolvedGitDir);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || rel.includes(sep) || isAbsolute(rel)) {
+    throw new Error('Некорректная служебная директория Git worktree.');
+  }
+  return resolvedGitDir;
+}
+
+async function collectManifestPaths(worktreePath: string, includeDirty: boolean, signal?: AbortSignal) {
+  const context = ['-C', worktreePath];
+  const [tracked, status, ignored] = await Promise.all([
+    git(context, ['ls-files', '-z'], signal),
+    includeDirty ? git(context, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], signal) : Promise.resolve(''),
+    includeDirty ? git(context, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], signal) : Promise.resolve(''),
+  ]);
+  const paths = new Set<string>();
+  for (const item of tracked.split('\0')) {
+    if (item && item !== '.git') paths.add(item);
+  }
+  if (includeDirty) {
+    const entries = status.split('\0');
+    entries.pop();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const file = entry.slice(3);
+      if (file && file !== '.git') paths.add(file);
+      if (/[RC]/.test(entry.slice(0, 2))) {
+        const from = entries[++i];
+        if (from && from !== '.git') paths.add(from);
+      }
+    }
+    for (const item of ignored.split('\0')) {
+      if (item && item !== '.git') paths.add(item);
+    }
+  }
+  return [...paths];
+}
+
+async function removeEmptyDirsExceptGit(rootDir: string) {
+  const dirs: string[] = [];
+  const walk = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (dir === rootDir && entry.name === '.git') continue;
+      if (entry.isDirectory()) {
+        await walk(join(dir, entry.name));
+      } else {
+        throw new Error(`Во время удаления в worktree появился неподтверждённый файл: ${relative(rootDir, join(dir, entry.name))}`);
+      }
+    }
+    if (dir !== rootDir) dirs.push(dir);
+  };
+  await walk(rootDir);
+  for (const dir of dirs) {
+    await rmdir(dir);
+  }
+}
+
+type VerifiedFile = {
+  relPath: string;
+  fullPath: string;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  isSymbolicLink: boolean;
+};
+
+type MovedFile = VerifiedFile & {
+  trashPath: string;
+};
+
+async function hasOpenDescriptorsUnder(directories: string[], signal?: AbortSignal): Promise<boolean> {
+  const roots = (await Promise.all(directories.map(dir => realpath(dir).catch(() => dir)))).filter(Boolean);
+  const matchesRoot = (target: string) => {
+    const clean = target.endsWith(' (deleted)') ? target.slice(0, -' (deleted)'.length) : target;
+    return roots.some(root => clean === root || clean.startsWith(root + sep));
+  };
+  if (process.platform === 'linux') {
+    const entries = await readdir('/proc').catch(() => [] as string[]);
+    const selfPid = String(process.pid);
+    for (const pid of entries) {
+      if (!/^\d+$/.test(pid) || pid === selfPid) continue;
+      const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => '');
+      if (cwd && matchesRoot(cwd)) return true;
+      const fds = await readdir(`/proc/${pid}/fd`).catch(() => [] as string[]);
+      for (const fd of fds) {
+        const link = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => '');
+        if (link && matchesRoot(link)) return true;
+      }
+    }
+    return false;
+  }
+  if (process.platform === 'darwin') {
+    const selfPid = String(process.pid);
+    for (const root of roots) {
+      try {
+        const { stdout } = await run('/usr/sbin/lsof', ['-F', 'p', '+D', root], {
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+          signal,
+        });
+        for (const line of stdout.split('\n')) {
+          if (line.startsWith('p') && line.slice(1) !== selfPid) return true;
+        }
+      } catch (error) {
+        const err = error as { code?: unknown; stdout?: string };
+        if (signal?.aborted) throw error;
+        if (typeof err.stdout === 'string') {
+          for (const line of err.stdout.split('\n')) {
+            if (line.startsWith('p') && line.slice(1) !== selfPid) return true;
+          }
+        }
+        // lsof exits with code 1 when no open files match.
+        if (err.code !== 1) throw error;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+async function restoreFileWithoutOverwrite(srcPath: string, dstPath: string, isSymbolicLink: boolean): Promise<boolean> {
+  await mkdir(dirname(dstPath), { recursive: true });
+  if (isSymbolicLink) {
+    const linkTarget = await readlink(srcPath);
+    try {
+      await symlink(linkTarget, dstPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+    await unlink(srcPath);
+    return true;
+  }
+  try {
+    await link(srcPath, dstPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+  await unlink(srcPath);
+  return true;
+}
+
+async function moveVerifiedFileToTrash(file: VerifiedFile, trashPath: string): Promise<MovedFile | null> {
+  await mkdir(dirname(trashPath), { recursive: true });
+  try {
+    await rename(file.fullPath, trashPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (file.isSymbolicLink) {
+    const stat = await lstat(trashPath, { bigint: true });
+    if (!stat.isSymbolicLink() || stat.ino !== file.ino || stat.mtimeNs !== file.mtimeNs) {
+      await restoreFileWithoutOverwrite(trashPath, file.fullPath, true).catch(() => undefined);
+      throw new Error('Файл изменился во время удаления.');
+    }
+    return { ...file, trashPath };
+  }
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let handle;
+  try {
+    handle = await open(trashPath, flags);
+  } catch (error) {
+    await restoreFileWithoutOverwrite(trashPath, file.fullPath, false).catch(() => undefined);
+    throw error;
+  }
+  try {
+    const stat = await handle.stat({ bigint: true });
+    // rename updates ctimeNs in POSIX; verify identity and data timestamps via ino, size and mtimeNs.
+    if (!stat.isFile() || stat.ino !== file.ino || stat.size !== file.size || stat.mtimeNs !== file.mtimeNs) {
+      await restoreFileWithoutOverwrite(trashPath, file.fullPath, false).catch(() => undefined);
+      throw new Error('Файл изменился во время удаления.');
+    }
+    return { ...file, trashPath };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function verifyTrashUnchanged(movedFiles: MovedFile[]) {
+  for (const file of movedFiles) {
+    const stat = await lstat(file.trashPath, { bigint: true });
+    if (stat.ino !== file.ino || stat.mtimeNs !== file.mtimeNs ||
+        (!file.isSymbolicLink && (!stat.isFile() || stat.size !== file.size))) {
+      throw new Error('Файл изменился во время удаления.');
+    }
+  }
+}
+
+async function restoreMovedFiles(movedFiles: MovedFile[]): Promise<string[]> {
+  const conflicts: string[] = [];
+  for (let i = movedFiles.length - 1; i >= 0; i--) {
+    const file = movedFiles[i]!;
+    if (!await pathExists(file.trashPath)) continue;
+    const restored = await restoreFileWithoutOverwrite(file.trashPath, file.fullPath, file.isSymbolicLink);
+    if (!restored) conflicts.push(file.relPath);
+  }
+  return conflicts;
+}
+
+async function removeAdminDirSafely(adminDir: string, expectedId: string, lockPath: string) {
+  if (await worktreeId(adminDir) !== expectedId) {
+    throw new Error('Служебная директория Git worktree изменилась. Удаление метаданных остановлено.');
+  }
+  const entries = await readdir(adminDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === 'locked') continue;
+    await rm(join(adminDir, entry.name), { recursive: true, force: true });
+  }
+  await unlink(lockPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  await rmdir(adminDir);
+}
+
 export async function removeCheckout(target: Target, inspection: Inspection, force: boolean, signal?: AbortSignal) {
-  const recheck = async () => {
-    const current = await inspectWorktree(target, signal);
+  const recheck = async (pathToCheck: string, options?: { canonicalPath?: string; allowCleanupLock?: string }) => {
+    const current = await inspectWorktree(
+      pathToCheck === target.path ? target : { ...target, path: pathToCheck },
+      signal,
+      options,
+    );
     if (current.fingerprint !== inspection.fingerprint) throw new Error('Состояние изменилось. Проверьте worktree повторно.');
     if (current.fileCount && !force) throw new Error('Для удаления изменённых файлов нужно подтверждение.');
     return current;
   };
-  const current = await recheck();
+  const current = await recheck(target.path);
   if (target.managed) {
     await experimental_killProcessesWithCwdUnder({ directories: [current.path] });
-    await recheck();
+    await recheck(target.path);
   }
-  const args = ['worktree', 'remove'];
-  if (current.fileCount) args.push('--force');
-  await git(['--git-dir', current.gitDir], [...args, '--', current.path], signal);
-  return true;
+  const adminDir = await resolveWorktreeAdminDir(current.path, current.gitDir, signal);
+  const expectedAdminId = await worktreeId(adminDir);
+  if (expectedAdminId !== current.worktreeId) {
+    throw new Error('Служебная директория Git worktree изменилась.');
+  }
+  const lockPath = join(adminDir, 'locked');
+  const lockToken = `bb-cleanup-${process.pid}-${randomBytes(12).toString('hex')}\n`;
+  let lockOwned = false;
+  try {
+    const handle = await open(lockPath, 'wx');
+    try {
+      await handle.writeFile(lockToken, 'utf8');
+    } finally {
+      await handle.close();
+    }
+    lockOwned = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error('Git worktree заблокирован.');
+    }
+    throw error;
+  }
+  const parentDir = dirname(current.path);
+  const suffix = `${process.pid}-${randomBytes(8).toString('hex')}`;
+  const stagedPath = join(parentDir, `.bb-cleanup-${suffix}`);
+  const trashDir = join(parentDir, `.bb-cleanup-trash-${suffix}`);
+  let moved = false;
+  let committed = false;
+  const movedFiles: MovedFile[] = [];
+  try {
+    await rename(current.path, stagedPath);
+    moved = true;
+    if (target.managed) {
+      await experimental_killProcessesWithCwdUnder({ directories: [stagedPath] });
+    }
+    await recheck(stagedPath, { canonicalPath: current.path, allowCleanupLock: lockToken });
+    const manifest = await collectManifestPaths(stagedPath, Boolean(current.fileCount), signal);
+    const stagedRoot = await realpath(stagedPath);
+    const verifiedFiles: VerifiedFile[] = [];
+    for (const relPath of manifest) {
+      const fullPath = join(stagedRoot, relPath);
+      const rel = relative(stagedRoot, fullPath);
+      if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+        throw new Error(`Некорректный путь файла в worktree: ${relPath}`);
+      }
+      const stat = await lstat(fullPath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (!stat || stat.isDirectory()) continue;
+      verifiedFiles.push({
+        relPath,
+        fullPath,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeNs: stat.mtimeNs,
+        isSymbolicLink: stat.isSymbolicLink(),
+      });
+    }
+    await recheck(stagedPath, { canonicalPath: current.path, allowCleanupLock: lockToken });
+    await mkdir(trashDir, { recursive: true, mode: 0o700 });
+    for (const file of verifiedFiles) {
+      const movedFile = await moveVerifiedFileToTrash(file, join(trashDir, file.relPath));
+      if (movedFile) movedFiles.push(movedFile);
+    }
+    await removeEmptyDirsExceptGit(stagedRoot);
+    // Refuse irreversible deletion while any external process holds an open file descriptor or cwd inside the checkout or trash.
+    if (await hasOpenDescriptorsUnder([stagedRoot, trashDir], signal)) {
+      throw new Error('Файлы worktree открыты другим процессом. Закройте процессы и повторите очистку.');
+    }
+    await verifyTrashUnchanged(movedFiles);
+    // Keep .git reversible inside trash until rmdir(stagedRoot) confirms no late file appeared.
+    const gitFilePath = join(stagedRoot, '.git');
+    const gitStat = await lstat(gitFilePath, { bigint: true });
+    const gitTrashPath = join(trashDir, '.git');
+    await rename(gitFilePath, gitTrashPath);
+    movedFiles.push({
+      relPath: '.git',
+      fullPath: gitFilePath,
+      trashPath: gitTrashPath,
+      ino: gitStat.ino,
+      size: gitStat.size,
+      mtimeNs: gitStat.mtimeNs,
+      isSymbolicLink: gitStat.isSymbolicLink(),
+    });
+    await rmdir(stagedRoot);
+    committed = true;
+    await rm(trashDir, { recursive: true, force: true });
+    await removeAdminDirSafely(adminDir, expectedAdminId, lockPath);
+    lockOwned = false;
+    return true;
+  } catch (error) {
+    if (!committed) {
+      let restoreFailure: string | null = null;
+      let conflicts: string[] = [];
+      if (movedFiles.length > 0 && await pathExists(stagedPath)) {
+        try {
+          conflicts = await restoreMovedFiles(movedFiles);
+        } catch (restoreError) {
+          restoreFailure = restoreError instanceof Error ? restoreError.message : String(restoreError);
+        }
+      }
+      if (!restoreFailure && conflicts.length === 0 && await pathExists(trashDir)) {
+        await rm(trashDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (!restoreFailure && moved && await pathExists(stagedPath)) {
+        try {
+          await rename(stagedPath, current.path);
+          moved = false;
+        } catch (restoreError) {
+          restoreFailure = restoreError instanceof Error ? restoreError.message : String(restoreError);
+        }
+      }
+      if (conflicts.length > 0) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${message} Новые файлы сохранены (${conflicts.join(', ')}); исходные копии оставлены в ${trashDir}.`,
+          { cause: error },
+        );
+      }
+      if (restoreFailure) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${message} Не удалось полностью восстановить каталог (${stagedPath}, ${trashDir}): ${restoreFailure}`,
+          { cause: error },
+        );
+      }
+    }
+    throw error;
+  } finally {
+    if (lockOwned && !moved) {
+      await unlink(lockPath).catch(() => undefined);
+    }
+  }
 }
 
 async function deletePreparedRef(
@@ -333,6 +768,8 @@ export async function removeLocalBranch(inspection: Inspection, force: boolean, 
     throw error;
   });
   const locks: string[] = [];
+  let primaryError: unknown;
+  let hasPrimaryError = false;
   try {
     // Git uses these locks to serialize checkout in the main and linked worktrees.
     const adminDirectories = entries.filter(entry => entry.isDirectory()).map(entry => join(adminRoot, entry.name));
@@ -364,11 +801,32 @@ export async function removeLocalBranch(inspection: Inspection, force: boolean, 
       await verifyCheckout();
     } catch (error) {
       // A worktree registered during commit may have an entirely new HEAD.
-      await git(context, ['update-ref', '--no-deref', ref, head, '0'.repeat(head.length)], signal);
+      await git(
+        context,
+        ['update-ref', '--no-deref', ref, head, '0'.repeat(head.length)],
+        AbortSignal.timeout(5_000),
+      );
       throw error;
     }
+  } catch (error) {
+    primaryError = error;
+    hasPrimaryError = true;
+    throw error;
   } finally {
-    await Promise.all(locks.map(lock => unlink(lock)));
+    const results = await Promise.allSettled(locks.map(lock => unlink(lock)));
+    const failedLocks = locks.filter((_lock, index) => {
+      const outcome = results[index];
+      if (outcome?.status !== 'rejected') return false;
+      return (outcome.reason as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT';
+    });
+    if (failedLocks.length) {
+      const lockSummary = `Не удалось удалить lock-файлы Git: ${failedLocks.join(', ')}.`;
+      if (hasPrimaryError) {
+        const baseMessage = primaryError instanceof Error ? primaryError.message : String(primaryError);
+        throw new Error(`${baseMessage} ${lockSummary}`, { cause: primaryError });
+      }
+      throw new Error(lockSummary);
+    }
   }
   return true;
 }

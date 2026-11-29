@@ -74,12 +74,16 @@ def read_config(lines):
     return values
 
 
+class ConfigError(ValueError):
+    pass
+
+
 def site_url(value):
     base = value.strip().rstrip("/")
     site = urlsplit(base)
     if (site.scheme != "https" or not site.hostname or site.username is not None
             or "?" in base or "#" in base or chr(92) in base or any(c.isspace() or ord(c) < 32 for c in base)):
-        raise ValueError("Укажите HTTPS-адрес сервера Mattermost")
+        raise ConfigError("Укажите HTTPS-адрес сервера Mattermost")
     return base
 
 

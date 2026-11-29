@@ -81,7 +81,12 @@ async function symbolicValue(path: string, args: string[], signal: AbortSignal) 
   }
 }
 
+function taggedError(category: string, message: string) {
+  return Object.assign(new Error(message), { category });
+}
+
 async function readGitLab(host: string, endpoint: string, signal: AbortSignal, paginate = false): Promise<unknown> {
+  let stdout: string;
   try {
     const env: NodeJS.ProcessEnv = { ...process.env, GLAB_NO_PROMPT: '1', GITLAB_HOST: host };
     // Use glab's credentials and API configuration for the selected host.
@@ -90,30 +95,37 @@ async function readGitLab(host: string, endpoint: string, signal: AbortSignal, p
       'GITLAB_REPO', 'GITLAB_URI', 'GITLAB_URL', 'GITLAB_API_HOST', 'GITLAB_SUBFOLDER',
       'GLAB_API_PROTOCOL', 'API_PROTOCOL', 'GLAB_DEBUG_HTTP',
     ]) delete env[key];
-    const { stdout } = await exec('glab', [
+    ({ stdout } = await exec('glab', [
       'api', '--method', 'GET', '--hostname', host, ...(paginate ? ['--paginate'] : []), endpoint,
     ], {
       cwd: tmpdir(), signal, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
       env,
-    });
-    return JSON.parse(stdout);
+    }));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('glab недоступен на машине окружения.');
-    throw new Error('GitLab не ответил на запрос. Проверьте доступ и авторизацию glab.');
+    if (signal.aborted) throw error;
+    const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+    if (err.code === 'ENOENT') throw taggedError('glab_missing', 'glab недоступен на машине окружения.');
+    if (err.killed || err.code === 'ETIMEDOUT') throw taggedError('glab_timeout', 'GitLab не ответил вовремя. Проверьте сеть и авторизацию glab.');
+    throw taggedError('glab_command_failed', 'GitLab не ответил на запрос. Проверьте доступ и авторизацию glab.');
+  }
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw taggedError('glab_invalid_json', 'GitLab вернул некорректный JSON-ответ.');
   }
 }
 
-export async function discover({ path, hosts }: { path: string; hosts: string[] }, signal: AbortSignal) {
+export async function inspectCheckout({ path, hosts }: { path: string; hosts: string[] }, signal: AbortSignal) {
   try {
     if (await git(path, ['rev-parse', '--is-inside-work-tree'], signal) !== 'true') {
-      return { active: null, candidates: [] };
+      return null;
     }
   } catch (error) {
-    if ((error as { code?: unknown }).code === 128) return { active: null, candidates: [] };
+    if ((error as { code?: unknown }).code === 128) return null;
     throw error;
   }
   const ref = await symbolicValue(path, ['symbolic-ref', '--quiet', 'HEAD'], signal);
-  if (!ref?.startsWith('refs/heads/')) return { active: null, candidates: [] };
+  if (!ref?.startsWith('refs/heads/')) return null;
   const branch = ref.slice('refs/heads/'.length);
   const remotes = (await git(path, ['remote'], signal)).split('\n').filter(Boolean);
   const pushRemote = await symbolicValue(path, ['config', '--get', `branch.${branch}.pushRemote`], signal) ||
@@ -122,14 +134,25 @@ export async function discover({ path, hosts }: { path: string; hosts: string[] 
     : await symbolicValue(path, ['config', '--get', `branch.${branch}.remote`], signal);
   const remote = pushRemote || (upstream === '.' ? null : upstream) ||
     (remotes.length === 1 ? remotes[0] : 'origin');
-  if (!remotes.includes(remote)) return { active: null, candidates: [] };
+  if (!remotes.includes(remote)) return null;
   const repo = parseRemote(await git(path, ['remote', 'get-url', '--push', '--', remote], signal));
-  if (!repo || !hosts.includes(repo.hostname)) return { active: null, candidates: [] };
-  const endpoint = `projects/${encodeURIComponent(repo.project)}/merge_requests?state=opened&source_branch=${encodeURIComponent(branch)}&per_page=100`;
+  if (!repo || !hosts.includes(repo.hostname)) return null;
+  return { ...repo, branch };
+}
+
+export async function discover({ path, hosts }: { path: string; hosts: string[] }, signal: AbortSignal) {
+  const checkout = await inspectCheckout({ path, hosts }, signal);
+  if (!checkout) return { active: null, checkout: null, candidates: [] };
+  const repo = { hostname: checkout.hostname, project: checkout.project };
+  const endpoint = `projects/${encodeURIComponent(repo.project)}/merge_requests?state=opened&source_branch=${encodeURIComponent(checkout.branch)}&per_page=100`;
   const open = z.array(rawMr).parse(await readGitLab(repo.hostname, endpoint, signal, true));
-  const candidates = open.filter(mr => mr.source_branch === branch && mr.source_project_id === mr.target_project_id)
+  const candidates = open.filter(mr => mr.source_branch === checkout.branch && mr.source_project_id === mr.target_project_id)
     .map(mr => summarize(repo, mr));
-  return { active: { ...repo, project: candidates[0]?.project ?? repo.project, branch }, candidates };
+  return {
+    active: { ...repo, project: candidates[0]?.project ?? repo.project, branch: checkout.branch },
+    checkout,
+    candidates,
+  };
 }
 
 export async function details(mr: Identity, signal: AbortSignal) {

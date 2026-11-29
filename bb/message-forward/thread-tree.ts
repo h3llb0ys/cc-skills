@@ -5,7 +5,12 @@ type ThreadNode = {
   children: ThreadNode[];
 };
 
-type ThreadRow = {
+export type ThreadTree = {
+  projectNames: ReadonlyMap<string, string>;
+  rootsByProject: ReadonlyMap<string, readonly ThreadNode[]>;
+};
+
+export type ThreadRow = {
   thread: PluginSidebarThread;
   rootProjectId: string;
   rootProjectName: string;
@@ -14,16 +19,10 @@ type ThreadRow = {
   hasChildren: boolean;
 };
 
-export function getThreadRows(
+export function buildThreadTree(
   threads: readonly PluginSidebarThread[],
   projects: readonly PluginSidebarProject[],
-  { sourceId, search, expanded, rootLimit }: {
-    sourceId: string;
-    search: string;
-    expanded: ReadonlySet<string>;
-    rootLimit: number;
-  },
-): { rows: ThreadRow[]; hasMore: boolean } {
+): ThreadTree {
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
   const nodes = new Map<string, ThreadNode>();
   const rootsByProject = new Map<string, ThreadNode[]>();
@@ -45,6 +44,20 @@ export function getThreadRows(
     if (roots) roots.push(node);
     else rootsByProject.set(projectId, [node]);
   }
+
+  return { projectNames, rootsByProject };
+}
+
+export function getThreadRowsFromTree(
+  tree: ThreadTree,
+  { sourceId, search, expanded, rootLimit }: {
+    sourceId: string;
+    search: string;
+    expanded: ReadonlySet<string>;
+    rootLimit: number;
+  },
+): { rows: ThreadRow[]; hasMore: boolean } {
+  const { projectNames, rootsByProject } = tree;
 
   function projectName(projectId: string) {
     return projectNames.get(projectId) ?? "Проект";
@@ -79,12 +92,25 @@ export function getThreadRows(
   let shownRoots = 0;
   for (const [projectId, roots] of rootsByProject) {
     for (const root of roots) {
-      const tree = matchingTree(root);
-      if (!tree) continue;
+      const matched = matchingTree(root);
+      if (!matched) continue;
       if (shownRoots === rootLimit) return { rows, hasMore: true };
       shownRoots += 1;
-      visit(tree, projectId, 0);
+      visit(matched, projectId, 0);
     }
   }
   return { rows, hasMore: false };
+}
+
+export function getThreadRows(
+  threads: readonly PluginSidebarThread[],
+  projects: readonly PluginSidebarProject[],
+  options: {
+    sourceId: string;
+    search: string;
+    expanded: ReadonlySet<string>;
+    rootLimit: number;
+  },
+): { rows: ThreadRow[]; hasMore: boolean } {
+  return getThreadRowsFromTree(buildThreadTree(threads, projects), options);
 }
