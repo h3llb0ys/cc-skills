@@ -16,19 +16,29 @@
 | [Section Style](section-style/README.md) | `0.49` | `bb/section-style` | `section-style` |
 | [Workspace Tools](workspace-labels/README.md) | `0.49` | `bb/workspace-labels` | `workspace-labels` |
 
-## Установка из GitHub
+## Установка из GitHub (с автообновлениями в BB)
 
-Подставьте каталог нужного плагина из таблицы. Например, для Jira Thread Links:
+Подставьте каталог и ID нужного плагина из таблицы. Например, для Jira Thread Links:
+
+```sh
+bb plugin install 'git:https://github.com/h3llb0ys/cc-skills.git@^1.0.0' \
+  --subdirectory bb/jira-thread-links \
+  --tag-prefix 'jira-thread-links/'
+```
+
+BB скачает последний совместимый релизный тег (`<id>/v1.x.y`), соберёт плагин и добавит его в список автообновлений в **Settings → Plugins** (`bb plugin outdated` / `bb plugin update --all`). Для ручного обновления одного плагина используйте его ID:
+
+```sh
+bb plugin update jira-thread-links
+```
+
+Если нужен слепок напрямую с ветки `main` без отслеживания релизных тегов (в список автообновлений BB он не попадёт):
 
 ```sh
 bb plugin install git:https://github.com/h3llb0ys/cc-skills.git@main --subdirectory bb/jira-thread-links
 ```
 
-BB скачает репозиторий и соберёт плагин. Для обновления используйте его ID:
-
-```sh
-bb plugin update jira-thread-links
-```
+Правила версионирования и выпуска тегов для разработчиков и LLM описаны в [AGENTS.md](AGENTS.md).
 
 После установки откройте README выбранного плагина. Там описаны настройки
 и дополнительные требования, например настроенный `jira-boards` для Jira Thread Links
