@@ -40,6 +40,10 @@
 .workspace-preview-measure .workspace-preview-title-line { flex: none; }
 .workspace-preview-measure .workspace-preview-title { flex: none; overflow: visible; }
 
+[data-sidebar-thread-trailing] button[data-thread-action="workspace-labels/archive-and-cleanup"] [data-icon-root] {
+  color: light-dark(#a74615, #ff9c55);
+}
+
 .workspace-cleanup-backdrop {
   position: fixed;
   inset: 0;
