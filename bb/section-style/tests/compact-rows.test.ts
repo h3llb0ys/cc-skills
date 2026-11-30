@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { threadRowWorkspace, workspaceRowDetails } from '../../shared-ui/thread-row';
@@ -18,7 +19,7 @@ test('groups all fitting links below the title and puts the overflow and colored
     <span data-bb-thread-row-links="mr">
      <a href="https://git.example/mr/629">!629</a><a href="https://git.example/mr/628">!628</a>
     </span>
-    <span><span data-thread-row-metadata><span>✓</span><span id="workspace"></span></span></span>
+    <span><span data-thread-row-metadata><span>✓</span><span data-bb-plugin="workspace-labels"><span id="workspace"></span></span></span></span>
    </span>
  </div></div>`, { pretendToBeVisual: true });
  const doc = dom.window.document;
@@ -65,6 +66,7 @@ test('groups all fitting links below the title and puts the overflow and colored
   const branch = popup.querySelector<HTMLElement>('[data-kind="branch"] > span')!;
   assert.equal(worktree.textContent, 'fraudcore/AFT-1346');
   assert.equal(worktree.title, '/local/fraudcore/AFT-1346');
+  assert.ok(source.parentElement?.hasAttribute('data-section-style-compact-transferred'));
   assert.equal(worktree.style.color, 'rgb(217, 187, 114)');
   assert.equal(branch.textContent, 'feature/auth');
   assert.equal(branch.style.color, 'rgb(107, 213, 152)');
@@ -149,5 +151,33 @@ test('unparseable workspace payload and unknown link groups stay visible until t
   dispose();
   assert.equal(doc.getElementById('valid-links')!.hasAttribute('data-section-style-compact-transferred'), false);
   dom.window.close();
+ }
+});
+
+test('compact row CSS hides transferred badges and keeps native metadata visible', () => {
+ const dom = new JSDOM(`<div data-bb-compact-thread-row>
+  <div data-section-style-compact-content>
+   <span id="mr" data-section-style-compact-transferred>!629</span>
+   <div id="line"><div data-thread-row-metadata>
+    <span data-section-style-compact-transferred>Worktree</span>
+    <span id="status">✓</span>
+   </div></div>
+  </div>
+ </div>`);
+ const { window } = dom;
+ try {
+  const sheet = new window.CSSStyleSheet();
+  sheet.replaceSync(readFileSync(new URL('../app.css', import.meta.url), 'utf8'));
+  const doc = window.document;
+  doc.adoptedStyleSheets = [sheet];
+
+  const line = doc.getElementById('line')!;
+  const status = doc.getElementById('status')!;
+  assert.equal(window.getComputedStyle(doc.getElementById('mr')!).display, 'none');
+  assert.notEqual(window.getComputedStyle(line).display, 'none');
+  status.remove();
+  assert.equal(window.getComputedStyle(line).display, 'none');
+ } finally {
+  window.close();
  }
 });

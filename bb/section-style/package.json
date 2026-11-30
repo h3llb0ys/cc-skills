@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-section-style",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "engines": {
     "bb": ">=0.49",

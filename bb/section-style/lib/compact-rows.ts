@@ -291,7 +291,10 @@ export function mountCompactRows(doc: Document, { preview, firstKind = 'jira' }:
    const transferred = new Set<Element>(links.map(link => link.group));
    if (workspaceComplete && workspace.length > 0) {
     const workspaceSource = content.querySelector(`[${threadRowWorkspace}]`);
-    if (workspaceSource) transferred.add(workspaceSource);
+    if (workspaceSource) {
+     const wrapper = workspaceSource.closest('[data-bb-plugin="workspace-labels"]');
+     transferred.add(wrapper && content.contains(wrapper) ? wrapper : workspaceSource);
+    }
    }
    const stacked = links.length > 1;
    const metadata = content.querySelector<HTMLElement>(`:scope > * > ${metadataSelector}`);

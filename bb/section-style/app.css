@@ -92,7 +92,7 @@
 
 [data-bb-compact-thread-row] [data-section-style-compact-transferred] { display:none !important; }
 [data-section-style-compact-content] >
- :has(> [data-thread-row-metadata] [data-section-style-compact-transferred]):not(:has(> .section-style-compact-links, > [data-thread-row-metadata] > :not(:empty, [data-section-style-compact-transferred], [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred])))) {
+ :has(> [data-thread-row-metadata] [data-section-style-compact-transferred]):not(:has(> .section-style-compact-links, > [data-thread-row-metadata] > :not(:empty, [data-section-style-compact-transferred]))) {
  display:none !important;
 }
 [data-section-style-compact-content]:not([data-section-style-compact-stacked]):has(> [data-section-style-compact-transferred]) { padding-block:0 !important; }
@@ -130,11 +130,8 @@
  width:max-content;
  max-width:45%;
 }
-[data-section-style-compact-stacked] [data-thread-row-metadata]:has(> :not(:empty, [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred]), [data-section-style-compact-transferred])) + .section-style-compact-links {
+[data-section-style-compact-stacked] [data-thread-row-metadata]:has(> :not(:empty, [data-section-style-compact-transferred])) + .section-style-compact-links {
  margin-inline-start:7px;
-}
-[data-section-style-compact-stacked] [data-thread-row-metadata]:has(+ .section-style-compact-links) > [data-bb-plugin="workspace-labels"]:has([data-section-style-compact-transferred]) {
- display:none;
 }
 
 /* The host reserves action space for native parent and cross-project rows. */
