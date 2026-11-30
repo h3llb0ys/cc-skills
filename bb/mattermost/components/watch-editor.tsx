@@ -1,7 +1,13 @@
-import { useEffect, useState } from "react";
+import { ThreadPicker } from "../../shared-ui/thread-picker";
+import { threadIdentity, type PickerThread } from "../../shared-ui/thread-tree";
+import { useEffect, useId, useState } from "react";
 import { experimental_Icon as Icon, experimental_useRpcQuery, experimental_useSidebarThreads, useBbNavigate, useSdk, useBbContext, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { activeSummaryThread } from "./watch-action";
 import { contract, type Watch, type WatchSettings } from "../contract";
+
+function canReceive(thread: PickerThread) {
+  return !thread.isArchived && !thread.isHidden && !!thread.environment?.id;
+}
 
 function localDate(seconds: number | null) {
   if (seconds === null) return "";
@@ -30,16 +36,19 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
   const nav = useBbNavigate();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const { status, threads } = experimental_useSidebarThreads();
+  const { projects = [], status, threads } = experimental_useSidebarThreads();
   const currentChat = watch?.chat || threadId;
   const context = useBbContext();
-  const targets = threads.filter(t => !t.isArchived && !t.isHidden && t.environment?.id);
+  const targets = threads.filter(canReceive);
+  const [choosingThread, setChoosingThread] = useState(false);
+  const targetLabel = useId();
   const [selectedChat, setSelectedChat] = useState<string>();
   const chat = selectedChat ?? currentChat ?? targets.find(t => t.id === context.threadId)?.id ?? "";
-  const titleCounts = new Map<string, number>();
-  for (const t of targets) titleCounts.set(t.displayTitle, (titleCounts.get(t.displayTitle) ?? 0) + 1);
   const [destination, setDestination] = useState(watch?.destination ?? "chat");
-  const chatTitle = targets.find(t => t.id === chat)?.displayTitle ?? chat;
+  const target = targets.find(t => t.id === chat);
+  const chatTitle = target?.displayTitle ?? chat;
+  const targetHint = target && targets.some(t => t.id !== target.id && t.displayTitle === chatTitle)
+    ? threadIdentity(target) : "";
   const [rule, setRule] = useState(watch?.rule ?? "Все новые сообщения");
   const [source, setSource] = useState("");
   const [lookupUrl, setLookupUrl] = useState("");
@@ -57,9 +66,9 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
     return () => window.clearTimeout(timer);
   }, [source]);
   const presets = ["Все новые сообщения", "Ждут моего ответа", "Блокеры и решения"];
-  return <form aria-label={watch ? "Настройки подписки" : "Новая подписка"} className="mm-sheet" onSubmit={async event => {
+  return <><form aria-label={watch ? "Настройки подписки" : "Новая подписка"} className="mm-sheet" onSubmit={async event => {
     event.preventDefault();
-    if (duplicate) return;
+    if (duplicate || !chat) return;
     const data = new FormData(event.currentTarget);
     const end = String(data.get("until"));
     setError("");
@@ -88,11 +97,15 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
         {duplicate && <small>Выбери другой тред BB, чтобы добавить получателя.</small>}
       </section>}
       <label>Интервал, минуты<input name="interval" type="number" min="1" required defaultValue={watch?.interval ?? 10} /></label>
-      <label className="wide">Куда присылать<select name="chat" required value={chat} onChange={e => setSelectedChat(e.target.value)}>
-        {!currentChat && <option value="">Выбери тред BB</option>}
-        {chat && !targets.some(t => t.id === chat) && <option value={chat}>{chat}</option>}
-        {targets.map(t => <option key={t.id} value={t.id}>{t.displayTitle}{titleCounts.get(t.displayTitle)! > 1 && ` · ${t.environment?.name || t.projectId} · ${t.id}`}</option>)}
-      </select></label>
+      <div className="wide mm-thread-target">
+        <span id={targetLabel}>Куда присылать</span>
+        <button type="button" aria-labelledby={targetLabel} aria-describedby={targetLabel + "-value"} aria-haspopup="dialog" aria-expanded={choosingThread}
+          title={targetHint ? chatTitle + " · " + targetHint : chatTitle}
+          onClick={() => setChoosingThread(true)}>
+          <span id={targetLabel + "-value"}>{chatTitle || "Выбери тред BB"}{targetHint && <small> · {targetHint}</small>}</span>
+          <Icon name="ChevronDown" aria-hidden />
+        </button>
+      </div>
       {status === "error" && <small className="wide" role="alert">Не удалось загрузить список тредов BB.</small>}
       {status === "loading" && <small className="wide" role="status">Загружаем треды BB…</small>}
       {status === "ready" && !targets.length && !currentChat && <small className="wide">Открой тред BB с рабочим окружением, чтобы получать сводки.</small>}
@@ -118,6 +131,10 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
     </fieldset>
     {saving && !watch && <p role="status">Читаем сообщения из Mattermost, затем включаем проверки в BB.</p>}
     {error && <p role="alert">{error}</p>}
-    <div className="mm-actions"><button disabled={saving || duplicate || (!watch && !threadId && !targets.length)} type="submit">{saving ? (watch ? "Сохраняем…" : "Подключаем…") : watch ? "Сохранить" : "Создать подписку"}</button><button disabled={saving} type="button" onClick={close}>Отмена</button></div>
-  </form>;
+    <div className="mm-actions"><button disabled={saving || duplicate || !chat} type="submit">{saving ? (watch ? "Сохраняем…" : "Подключаем…") : watch ? "Сохранить" : "Создать подписку"}</button><button disabled={saving} type="button" onClick={close}>Отмена</button></div>
+  </form>
+  {choosingThread && <ThreadPicker title="Куда присылать" threads={threads} projects={projects} status={status}
+    selectedId={chat} eligible={canReceive} onClose={() => setChoosingThread(false)}
+    onChoose={id => { setSelectedChat(id); setChoosingThread(false); }} />}
+  </>;
 }

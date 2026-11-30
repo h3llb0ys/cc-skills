@@ -1,7 +1,17 @@
-import type { PluginSidebarProject, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
+export type PickerThread = {
+  id: string;
+  displayTitle: string;
+  projectId: string;
+  parentThreadId?: string | null;
+  isHidden?: boolean;
+  isArchived?: boolean;
+  updatedAt: number;
+  environment?: { id: string | null; name?: string | null } | null;
+};
+export type PickerProject = { id: string; name: string };
 
 type ThreadNode = {
-  thread: PluginSidebarThread;
+  thread: PickerThread;
   children: ThreadNode[];
 };
 
@@ -11,7 +21,7 @@ export type ThreadTree = {
 };
 
 export type ThreadRow = {
-  thread: PluginSidebarThread;
+  thread: PickerThread;
   rootProjectId: string;
   rootProjectName: string;
   otherProjectName?: string;
@@ -20,8 +30,8 @@ export type ThreadRow = {
 };
 
 export function buildThreadTree(
-  threads: readonly PluginSidebarThread[],
-  projects: readonly PluginSidebarProject[],
+  threads: readonly PickerThread[],
+  projects: readonly PickerProject[],
 ): ThreadTree {
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
   const nodes = new Map<string, ThreadNode>();
@@ -50,8 +60,9 @@ export function buildThreadTree(
 
 export function getThreadRowsFromTree(
   tree: ThreadTree,
-  { sourceId, search, expanded, rootLimit }: {
-    sourceId: string;
+  { sourceId, search, expanded, rootLimit, eligible }: {
+    sourceId?: string;
+    eligible?: (thread: PickerThread) => boolean;
     search: string;
     expanded: ReadonlySet<string>;
     rootLimit: number;
@@ -67,7 +78,7 @@ export function getThreadRowsFromTree(
     const children = node.children
       .map(matchingTree)
       .filter(child => child !== null);
-    const matches = node.thread.id !== sourceId &&
+    const matches = node.thread.id !== sourceId && (eligible?.(node.thread) ?? true) &&
       (node.thread.displayTitle + " " + projectName(node.thread.projectId)).toLowerCase().includes(search);
     return matches || children.length > 0 ? { thread: node.thread, children } : null;
   }
@@ -102,15 +113,6 @@ export function getThreadRowsFromTree(
   return { rows, hasMore: false };
 }
 
-export function getThreadRows(
-  threads: readonly PluginSidebarThread[],
-  projects: readonly PluginSidebarProject[],
-  options: {
-    sourceId: string;
-    search: string;
-    expanded: ReadonlySet<string>;
-    rootLimit: number;
-  },
-): { rows: ThreadRow[]; hasMore: boolean } {
-  return getThreadRowsFromTree(buildThreadTree(threads, projects), options);
+export function threadIdentity(thread: PickerThread) {
+  return [thread.environment?.name, thread.id].filter(Boolean).join(" · ");
 }

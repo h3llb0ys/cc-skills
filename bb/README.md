@@ -64,8 +64,8 @@ BB использует этот каталог на месте. После об
 подставив ID своего плагина. Если переместили клон, повторите `bb plugin install .`
 из нового каталога плагина.
 
-Для локальных тестов и проверки типов Jira Thread Links, Mattermost, Section Style и
-Workspace Tools дополнительно выполните `npm ci --prefix ../shared-ui`
-из каталога плагина. [`shared-ui`](shared-ui/README.md) содержит общую палитру
-и включается в сборки этих плагинов. Для локального запуска тестов с `jsdom`
+Для локальных тестов и проверки типов Jira Thread Links, Mattermost, Message Forward,
+Section Style и Workspace Tools дополнительно выполните `npm ci --prefix ../shared-ui`
+из каталога плагина. [`shared-ui`](shared-ui/README.md) содержит общие компоненты,
+которые включаются в сборки плагинов. Для локального запуска тестов с `jsdom`
 требуется Node.js `>=22.22.2` (или `>=24.15.0` / `>=26.0.0`).

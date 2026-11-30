@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   definePluginApp,
   experimental_useSidebarThreads,
@@ -17,11 +17,10 @@ import {
   type PendingDelivery,
   type RetryState,
 } from "./forward";
-import { buildThreadTree, getThreadRowsFromTree } from "./thread-tree";
+import { ThreadPicker } from "../shared-ui/thread-picker";
 import "./app.css";
 
 const actionTitle = "Переслать в чат…";
-const rootPageSize = 30;
 type Source = Pick<PluginMessageActionContext, "message" | "selectedText">;
 type SourceRequest = { source: Source; retry?: RetryState };
 type Destination = PendingDelivery<Source>;
@@ -130,7 +129,7 @@ function MessageForward() {
   }
 
   const picker = requestState ? (
-    <ThreadPicker
+    <ForwardThreadPicker
       key={JSON.stringify([
         requestState.source.message.threadId,
         requestState.source.message.id,
@@ -177,17 +176,12 @@ function useSourceHref(threadId: string, sidebarHref: string | undefined, linkab
   return sidebarHref ?? resolvedHref;
 }
 
-function ThreadPicker({ request, retry, busy, onChoose }: {
+function ForwardThreadPicker({ request, retry, busy, onChoose }: {
   request: Source;
   retry?: RetryState;
   busy: boolean;
   onChoose: (threadId: string, content: string, mode: ForwardMode) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const searchInput = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
-  const [rootLimit, setRootLimit] = useState(rootPageSize);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const { projects, status, threads } = experimental_useSidebarThreads();
   const sourceThread = threads.find(thread => thread.id === request.message.threadId);
   const sequence = request.message.experimental_messageSeq;
@@ -197,154 +191,22 @@ function ThreadPicker({ request, retry, busy, onChoose }: {
   const href = useSourceHref(request.message.threadId, sourceThread?.href, linkable, status === "loading");
   const linkHref = buildMessageLink(href, sequence, window.location.origin);
   const text = request.selectedText ?? request.message.text;
-  const content = mode === "link"
-    ? (linkHref ?? (retry?.mode === "link" ? retry.content : ""))
-    : text;
-  const search = query.trim().toLowerCase();
-  const tree = useMemo(() => buildThreadTree(threads, projects), [threads, projects]);
-  const { rows, hasMore } = getThreadRowsFromTree(tree, {
-    sourceId: request.message.threadId,
-    search,
-    expanded,
-    rootLimit,
-  });
+  const content = mode === "link" ? (linkHref ?? (retry?.mode === "link" ? retry.content : "")) : text;
 
-  function toggleChildren(threadId: string) {
-    setExpanded(current => {
-      const next = new Set(current);
-      if (next.has(threadId)) next.delete(threadId);
-      else next.add(threadId);
-      return next;
-    });
-  }
-
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    searchInput.current?.focus();
-    return () => element?.close();
-  }, []);
-
-  return (
-    <dialog
-      ref={dialog}
-      className="message-forward-picker"
-      aria-label="Переслать в чат"
-      onCancel={event => {
-        event.preventDefault();
-        showSource(null);
-      }}
-      onClick={event => {
-        if (event.currentTarget === event.target) showSource(null);
-      }}
-    >
-      <section>
-        <header>
-          <h2>Переслать в чат</h2>
-          <button type="button" aria-label="Закрыть" onClick={() => showSource(null)}>×</button>
-        </header>
-        {retry && (
-          <div className="message-forward-retry" role="alert">
-            <span>{retry.error}</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onChoose(retry.threadId, retry.content, retry.mode)}
-            >
-              Повторить
-            </button>
-          </div>
-        )}
-        <div className="message-forward-form">
-          <input
-            ref={searchInput}
-            type="search"
-            aria-label="Поиск чата или проекта"
-            placeholder="Поиск чата или проекта"
-            value={query}
-            onChange={event => {
-              setQuery(event.target.value);
-              setRootLimit(rootPageSize);
-            }}
-          />
-          <div className="message-forward-modes" role="group" aria-label="Что добавить в черновик">
-            <button
-              type="button"
-              disabled={!linkHref && retry?.mode !== "link"}
-              aria-pressed={mode === "link"}
-              onClick={() => setMode("link")}
-            >
-              Ссылка
-            </button>
-            <button type="button" disabled={!text.trim()} aria-pressed={mode === "text"} onClick={() => setMode("text")}>Текст</button>
-          </div>
-        </div>
-        {mode === "link" && !linkHref && retry?.mode !== "link" && (
-          <p role="status">
-            {href === undefined ? "Загружаю ссылку…" : "Ссылка недоступна. Можно выбрать текст."}
-          </p>
-        )}
-        <ul className="message-forward-targets">
-          {rows.map((row, index) => {
-            const { thread, rootProjectId, rootProjectName, otherProjectName, depth, hasChildren } = row;
-            const isSource = thread.id === request.message.threadId;
-            const isExpanded = expanded.has(thread.id);
-            const title = thread.displayTitle + " · " + (otherProjectName ?? rootProjectName);
-            return (
-              <Fragment key={thread.id}>
-                {rows[index - 1]?.rootProjectId !== rootProjectId && (
-                  <li className="message-forward-project">{rootProjectName}</li>
-                )}
-                <li className="message-forward-row">
-                  {depth > 0 && (
-                    <span
-                      aria-hidden="true"
-                      className="message-forward-branch"
-                      style={{ width: depth * 22 }}
-                    />
-                  )}
-                  {hasChildren && !search ? (
-                    <button
-                      type="button"
-                      className="message-forward-toggle"
-                      aria-label={(isExpanded ? "Свернуть: " : "Развернуть: ") + thread.displayTitle}
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleChildren(thread.id)}
-                    >
-                      <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
-                    </button>
-                  ) : <span className="message-forward-toggle" />}
-                  <button
-                    type="button"
-                    className="message-forward-target"
-                    title={thread.displayTitle}
-                    aria-label={title}
-                    disabled={isSource || busy || !content.trim()}
-                    onClick={() => onChoose(thread.id, content, mode)}
-                  >
-                    <span>{thread.displayTitle}</span>
-                    {otherProjectName && <small>{otherProjectName}</small>}
-                  </button>
-                </li>
-              </Fragment>
-            );
-          })}
-          {hasMore && (
-            <li>
-              <button type="button" onClick={() => setRootLimit(current => current + rootPageSize)}>
-                Показать ещё
-              </button>
-            </li>
-          )}
-        </ul>
-        {rows.length === 0 && (
-          <p role="status">
-            {status === "loading" ? "Загружаю чаты…" : status === "error" ? "Не удалось загрузить чаты" : "Чаты не найдены"}
-          </p>
-        )}
-      </section>
-    </dialog>
-  );
+  return <ThreadPicker title="Переслать в чат" threads={threads} projects={projects} status={status}
+    sourceId={request.message.threadId} disabled={busy || !content.trim()}
+    onClose={() => showSource(null)} onChoose={id => onChoose(id, content, mode)}
+    beforeSearch={retry && <div className="message-forward-retry" role="alert">
+      <span>{retry.error}</span>
+      <button type="button" disabled={busy} onClick={() => onChoose(retry.threadId, retry.content, retry.mode)}>Повторить</button>
+    </div>}
+    searchActions={<div className="message-forward-modes" role="group" aria-label="Что добавить в черновик">
+      <button type="button" disabled={!linkHref && retry?.mode !== "link"} aria-pressed={mode === "link"} onClick={() => setMode("link")}>Ссылка</button>
+      <button type="button" disabled={!text.trim()} aria-pressed={mode === "text"} onClick={() => setMode("text")}>Текст</button>
+    </div>}
+    afterSearch={mode === "link" && !linkHref && retry?.mode !== "link" && <p role="status">
+      {href === undefined ? "Загружаю ссылку…" : "Ссылка недоступна. Можно выбрать текст."}
+    </p>} />;
 }
 
 export default definePluginApp(app => {

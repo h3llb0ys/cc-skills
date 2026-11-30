@@ -43,6 +43,7 @@
 | --- | --- |
 | `bb/shared-ui/color-palette.*` | `jira-thread-links`, `mattermost`, `section-style`, `workspace-labels` |
 | `bb/shared-ui/thread-row.ts` | `gitlab-mr`, `jira-thread-links`, `section-style`, `workspace-labels` |
+| `bb/shared-ui/thread-picker.*`, `bb/shared-ui/thread-tree.ts` | `mattermost`, `message-forward` |
 | `skills/mattermost/**` | `mattermost` |
 
 ## 4. Таблица плагинов и формат Git-тегов

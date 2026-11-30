@@ -24,6 +24,7 @@ bb plugin install git:https://github.com/h3llb0ys/cc-skills.git@main --subdirect
 
     cd ~/extra/cc-skills/bb/message-forward
     npm ci --include=dev
+    npm ci --prefix ../shared-ui
     npm run build
     bb plugin install .
 

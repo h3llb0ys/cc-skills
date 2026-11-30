@@ -1,0 +1,154 @@
+.cc-thread-picker {
+  width: min(438px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  margin: auto;
+  padding: 0;
+  color: var(--popover-foreground);
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+}
+
+.cc-thread-picker::backdrop {
+  background: rgb(0 0 0 / 40%);
+}
+
+.cc-thread-picker section {
+  padding: 14px;
+}
+
+.cc-thread-picker header,
+.cc-thread-picker-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cc-thread-picker header {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.cc-thread-picker h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.cc-thread-picker button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.cc-thread-picker button:is(:hover, [aria-pressed="true"]):not(:disabled) {
+  color: var(--accent-foreground);
+  background: var(--accent);
+}
+
+.cc-thread-picker button:disabled {
+  cursor: default;
+  opacity: .45;
+}
+
+.cc-thread-picker :is(button, input):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.cc-thread-picker-form input {
+  min-width: 0;
+  flex: 1;
+  height: 30px;
+  font: inherit;
+  font-size: 13px;
+  padding: 0 9px;
+  border: 1px solid var(--input);
+  border-radius: 6px;
+  background: var(--background);
+}
+
+.cc-thread-picker-form {
+  gap: 8px;
+}
+
+.cc-thread-picker-targets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(265px, 48dvh);
+  overflow: auto;
+}
+
+.cc-thread-picker-project {
+  padding: 11px 6px 4px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+}
+
+.cc-thread-picker-row {
+  display: flex;
+  align-items: center;
+  min-height: 27px;
+}
+
+.cc-thread-picker-branch {
+  align-self: stretch;
+  flex: 0 0 auto;
+  background: repeating-linear-gradient(
+    to right,
+    transparent 0 10px,
+    var(--border) 10px 11px,
+    transparent 11px 22px
+  );
+}
+
+.cc-thread-picker .cc-thread-picker-toggle {
+  width: 24px;
+  flex: 0 0 24px;
+  padding: 0;
+  height: 24px;
+  line-height: 1;
+  color: var(--muted-foreground);
+  font-size: 15px;
+}
+
+.cc-thread-picker .cc-thread-picker-target {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 7px;
+  font-size: 13px;
+  line-height: 18px;
+  text-align: start;
+}
+
+.cc-thread-picker-target :is(span, small) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-thread-picker-target small {
+  flex: 0 0 auto;
+  max-width: 40%;
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.cc-thread-picker p {
+  margin: 8px;
+  color: var(--muted-foreground);
+}
+
+.cc-thread-picker .cc-thread-picker-target[aria-current="true"] { background: var(--muted); }

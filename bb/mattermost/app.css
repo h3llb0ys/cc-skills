@@ -185,3 +185,9 @@
 .mm-widget-options { grid-template-columns:minmax(0,1fr); max-width:290px; margin-bottom:8px }
 .mm-connection-problem { margin:8px 0; padding:8px; border:1px solid var(--border); border-radius:6px }
 .mm-connection-problem > summary { cursor:pointer; color:var(--warning-text,var(--foreground)) }
+
+.mm-thread-target { display:grid; gap:4px; min-width:0 }
+.mm-thread-target > span { color:var(--muted-foreground); font-size:12px }
+.mm-ui .mm-thread-target > button { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:30px; border:1px solid var(--input) }
+.mm-thread-target > button > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.mm-thread-target > button > svg { flex:none; width:14px; height:14px }

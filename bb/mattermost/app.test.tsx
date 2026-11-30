@@ -3,6 +3,7 @@ import { act, fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { expect, it, vi } from "vitest";
 import { mountSidebarRows } from "./hooks/sidebar-rows";
+import { openDestinationPicker } from "./dialog-test";
 import { contract } from "./contract";
 
 it("navigates from the registry, edits conditions and leaves the palette in plugin settings", async () => {
@@ -38,10 +39,8 @@ it("navigates from the registry, edits conditions and leaves the palette in plug
       { method: "openUrl", url: w.url },
     ]);
     fireEvent.click(slot.getByLabelText("Настройки: Релиз"));
-    const target = slot.getByLabelText("Куда присылать") as HTMLSelectElement;
-    expect(target.value).toBe("thread1");
-    expect(Array.from(target.options, option => option.text)).toContain("Дежурство");
-    fireEvent.change(target, { target: { value: "thread2" } });
+    expect(slot.getByRole("button", { name: "Куда присылать" }).textContent).toContain("thread1");
+    fireEvent.click(openDestinationPicker().getByRole("button", { name: /^Дежурство/ }));
     fireEvent.click(slot.getByRole("button", { name: "В сабтред сводок" }));
     fireEvent.change(slot.getByLabelText("Интервал, минуты"), { target: { value: "12" } });
     fireEvent.click(slot.getByText("Сохранить"));
@@ -210,7 +209,7 @@ it("shows only subscriptions bound to the thread and keeps their actions", async
     await rendered.findByRole("menuitem", { name: "Настроить подписку" });
     fireEvent.click(rendered.getByRole("menuitem", { name: "Настроить подписку" }));
     expect(rendered.queryByText("Чужая ветка")).toBeNull();
-    expect((rendered.getByLabelText("Куда присылать") as HTMLSelectElement).value).toBe(w.chat);
+    expect(rendered.getByRole("button", { name: "Куда присылать" }).textContent).toContain(w.chat);
     expect((rendered.getByLabelText("Полное правило") as HTMLTextAreaElement).value).toBe(w.rule);
   } finally { rendered.lifecycle.unmount(); }
 });
@@ -397,9 +396,10 @@ it("creates a watch from the empty subscriptions panel and keeps inputs when sch
     fireEvent.click(await view.findByRole("button", { name: "Добавить подписку" }));
     const url = "https://mm.example/team/channels/qa";
     fireEvent.change(view.getByLabelText("Ссылка на канал или ветку Mattermost"), { target: { value: url } });
-    expect(view.getByRole("option", { name: /Дежурство.*thread1/ })).toBeTruthy();
-    expect(view.getByRole("option", { name: /Дежурство.*thread2/ })).toBeTruthy();
-    fireEvent.change(view.getByLabelText("Куда присылать"), { target: { value: "thread1" } });
+    const picker = openDestinationPicker();
+    expect(picker.getByRole("button", { name: /Дежурство.*thread2/ })).toBeTruthy();
+    fireEvent.click(picker.getByRole("button", { name: /Дежурство.*thread1/ }));
+    expect(view.getByRole("button", { name: "Куда присылать" }).textContent).toContain("Дежурство · main · thread1");
     fireEvent.click(view.getByRole("button", { name: "Создать подписку" }));
     await view.findByRole("alert");
     expect((view.getByLabelText("Ссылка на канал или ветку Mattermost") as HTMLInputElement).value).toBe(url);
@@ -607,12 +607,13 @@ it.each(["В приложении", "В браузере"])("opens Markdown perm
     settings: { openTarget: preference }, rpc: { sourceServer }, openUrl: open,
   });
   try {
-    await waitFor(() => expect(sourceServer).toHaveBeenCalled());
-    await act(async () => { await Promise.resolve(); });
     const desktop = preference === "В приложении";
     const expected = desktop ? url.replace("https:", "mattermost:") : url;
-    fireEvent.click(anchor.querySelector("b")!);
-    await waitFor(() => expect(open).toHaveBeenCalledWith(expected));
+    await waitFor(() => {
+      hostClick.mockClear();
+      fireEvent.click(anchor.querySelector("b")!);
+      expect(open).toHaveBeenCalledWith(expected);
+    });
     expect(open).toHaveBeenCalledTimes(1);
     expect(hostClick).not.toHaveBeenCalled();
     open.mockClear();
@@ -661,14 +662,13 @@ it("lets early clicks pass normally before trusted server loads and intercepts o
     fireEvent.click(other);
     expect(host).toHaveBeenCalledTimes(2);
     expect(open).not.toHaveBeenCalled();
-    host.mockClear();
-    await act(async () => {
-      resolve(server);
-      await new Promise(done => setTimeout(done, 0));
+    await act(async () => { resolve(server); });
+    await waitFor(() => {
+      host.mockClear();
+      fireEvent.click(source);
+      expect(open).toHaveBeenCalledWith("mattermost://mm.example" + path);
     });
-    fireEvent.click(source);
     fireEvent.click(other);
-    expect(open).toHaveBeenCalledWith("mattermost://mm.example" + path);
     expect(open).toHaveBeenCalledTimes(1);
     expect(host).toHaveBeenCalledTimes(1);
     expect(host.mock.calls[0][0].target).toBe(other);
@@ -737,7 +737,7 @@ it("shows an existing destination with an icon and allows another BB thread", as
   try {
     fireEvent.click(view.getByRole("button", { name: "Добавить подписку" }));
     fireEvent.change(view.getByLabelText("Ссылка на канал или ветку Mattermost"), { target: { value: "https://mm.example/team/pl/abc" } });
-    fireEvent.change(view.getByLabelText("Куда присылать"), { target: { value: "first" } });
+    fireEvent.click(openDestinationPicker().getByRole("button", { name: /^Тред first/ }));
     const open = await view.findByRole("button", { name: "Открыть тред BB" });
     expect(open.textContent).toBe("");
     fireEvent.click(open);
@@ -745,7 +745,7 @@ it("shows an existing destination with an icon and allows another BB thread", as
     const createButton = view.getByRole("button", { name: "Создать подписку" }) as HTMLButtonElement;
     expect(createButton.disabled).toBe(true);
     expect(view.getByText("Дополнительно", { exact: false }).closest("details")?.open).toBe(false);
-    fireEvent.change(view.getByLabelText("Куда присылать"), { target: { value: "second" } });
+    fireEvent.click(openDestinationPicker().getByRole("button", { name: /^Тред second/ }));
     fireEvent.click(createButton);
     await waitFor(() => expect(create).toHaveBeenCalled());
     expect(view.inspection.rpcCalls.some(call => call.method === "create")).toBe(true);
@@ -866,5 +866,34 @@ it("does not leave an editor opened from the sidebar when a prior edit finishes"
     await act(async () => finish(null));
     expect(view.inspection.navigateCalls).toHaveLength(0);
     expect((view.getByLabelText("Интервал, минуты") as HTMLInputElement).value).toBe("15");
+  } finally { view.lifecycle.unmount(); }
+});
+
+it("searches across projects and opens eligible children under an unavailable parent", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  type SidebarThread = ReturnType<typeof import("@get-bb/plugin-sdk/app").experimental_useSidebarThreads>["threads"][number];
+  const threads = [
+    { id: "parent", projectId: "p", displayTitle: "Релиз", environment: null, updatedAt: 5 },
+    { id: "child", projectId: "p", parentThreadId: "parent", displayTitle: "Проверка", environment: { id: "env" }, updatedAt: 4 },
+    { id: "other", projectId: "q", displayTitle: "Проверка", environment: { id: "env" }, updatedAt: 3 },
+    { id: "archived", projectId: "p", displayTitle: "Архив", environment: { id: "env" }, isArchived: true, updatedAt: 2 },
+  ] as unknown as SidebarThread[];
+  const view = renderSlot(app.navPanels[0]!, { subPath: "list" }, {
+    sidebarThreads: { threads, projects: [{ id: "p", name: "Продажи" }, { id: "q", name: "Дежурство" }]
+      .map(project => ({ ...project, isPersonal: false, href: "/projects/" + project.id, settingsHref: "" })) },
+    rpc: { list: () => ({ watches: [], colors: { answer: null, attention: null, resolved: null } }) },
+  });
+  try {
+    fireEvent.click(view.getByRole("button", { name: "Добавить подписку" }));
+    const picker = openDestinationPicker();
+    expect((picker.getByRole("button", { name: "Релиз · Продажи" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(picker.queryByRole("button", { name: /Архив/ })).toBeNull();
+    fireEvent.click(picker.getByRole("button", { name: "Развернуть: Релиз" }));
+    expect(picker.getByRole("button", { name: "Проверка · Продажи · child" })).toBeTruthy();
+    fireEvent.change(picker.getByRole("searchbox"), { target: { value: "Продажи" } });
+    expect(picker.queryByRole("button", { name: "Проверка · Дежурство · other" })).toBeNull();
+    fireEvent.click(picker.getByRole("button", { name: "Проверка · Продажи · child" }));
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(view.getByRole("button", { name: "Куда присылать" }).textContent).toContain("Проверка");
   } finally { view.lifecycle.unmount(); }
 });

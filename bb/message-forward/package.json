@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-message-forward",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "engines": {
     "bb": ">=0.50.1",

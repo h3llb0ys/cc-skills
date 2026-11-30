@@ -8,7 +8,7 @@ import {
   tryCompleteDelivery,
   type ComposerLike,
 } from "../forward.ts";
-import { buildThreadTree, getThreadRows, getThreadRowsFromTree } from "../thread-tree.ts";
+import { buildThreadTree, getThreadRowsFromTree } from "../../shared-ui/thread-tree.ts";
 
 function makeThread(overrides: Partial<PluginSidebarThread> & { id: string; projectId: string; displayTitle: string }): PluginSidebarThread {
   return {
@@ -121,7 +121,7 @@ test("builds thread tree once and filters, expands, and paginates rows", () => {
     ["t_child", 1, "Beta"],
   ]);
 
-  const searched = getThreadRows(threads, projects, {
+  const searched = getThreadRowsFromTree(tree, {
     sourceId: "t_root",
     search: "child",
     expanded: new Set(),

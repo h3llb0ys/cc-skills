@@ -10,3 +10,6 @@ Jira Thread Links, Mattermost, Section Style и Workspace Tools импортир
 `thread-row.ts` описывает общий формат разметки для компактных строк Section
 Style. Jira Thread Links, GitLab MR и Workspace Tools публикуют метаданные,
 которые уже загрузили для штатного списка.
+
+`ThreadPicker` — диалог выбора треда с поиском и деревом проектов. Его используют
+Message Forward и редактор подписки Mattermost.
