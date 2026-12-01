@@ -7,6 +7,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from '../server';
 import type { TaskLink } from '../lib/rows';
+import { useSidebarAppearance } from './sidebar-settings';
 
 export const taskSectionTitle = 'Задачи Jira';
 export const editEvent = 'jira-thread-links:edit';
@@ -20,6 +21,8 @@ type ThreadTasksProps = { threadId: string; inInfoTab?: boolean };
 function ThreadTasks({ threadId, inInfoTab }: ThreadTasksProps) {
   const rpc = useRpc<typeof rpcContract>();
   const connection = useRealtimeConnectionState();
+  const { data: appearance } = useSidebarAppearance();
+  const keyStyle = appearance?.color ? { color: appearance.color } : undefined;
   const [tasks, setTasks] = useState<{ keys: string[]; issues: TaskLink[] }>({ keys: [], issues: [] });
   const request = useRef(0);
   const refresh = useCallback(async () => {
@@ -55,13 +58,13 @@ function ThreadTasks({ threadId, inInfoTab }: ThreadTasksProps) {
     <nav aria-label="Задачи Jira этого треда" className="grid min-w-0 gap-1">
       {tasks.keys.map(key => {
         const issue = tasks.issues.find(item => item.key === key);
-        if (!issue) return <span key={key} className="px-1 py-1 text-xs text-muted-foreground">{key}</span>;
+        if (!issue) return <span key={key} className="px-1 py-1 text-xs text-muted-foreground" style={keyStyle}>{key}</span>;
         const label = issue.summary ? `${key} · ${issue.summary}` : key;
         return (
           <a key={issue.key} href={issue.url} target="_blank" rel="noopener noreferrer"
             aria-label={label} title={label}
             className="flex min-w-0 items-baseline gap-2 rounded px-1 py-1 text-xs hover:bg-accent">
-            <span className="shrink-0 font-medium text-foreground">{issue.key}</span>
+            <span className="shrink-0 font-medium text-foreground" style={keyStyle}>{issue.key}</span>
             <span className="truncate text-muted-foreground">{issue.summary}</span>
           </a>
         );

@@ -104,7 +104,7 @@ export function SidebarColorSettings() {
   return (
     <div>
       <p style={{ fontSize: 13, color: 'var(--muted-foreground)', marginBottom: 12 }}>
-        Цвет номеров задач в левом списке тредов. На виджет задач не влияет.
+        Цвет номеров задач в списке тредов и в правой панели.
       </p>
       {data
         ? <ColorControls initial={data} beginSave={beginSave} acceptSaved={acceptSaved} />

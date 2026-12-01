@@ -15,6 +15,7 @@ Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, co
 
 test('Jira sections show the current thread’s links and open its editor', async t => {
   const { loadPluginApp, renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+  const { waitFor } = await import('@testing-library/react');
   const app = await loadPluginApp(() => import('../app'));
   assert.equal(app.composerCustomizations.length, 0);
 
@@ -28,11 +29,13 @@ test('Jira sections show the current thread’s links and open its editor', asyn
     await t.test(section === card ? 'context card' : 'Info tab', async () => {
       const props = { threadId: 'thr_one', projectId: 'proj_one', environment: null };
       let keys: string[] = [];
+      let color: string | null = '#8b5cf6';
       let openedThread: string | undefined;
       const onEdit = (event: Event) => { openedThread = (event as CustomEvent<string>).detail; };
       window.addEventListener('jira-thread-links:edit', onEdit);
       const slot = renderSlot(section, props, {
         rpc: {
+          sidebarAppearance: () => ({ color }),
           list: ({ threadIds }: { threadIds: string[] }) => Object.fromEntries(threadIds.map(id => [
             id,
             { keys: id === props.threadId ? keys : [], issues: id === props.threadId ? keys.filter(key => key !== 'AFT-404').map(key => ({
@@ -52,6 +55,12 @@ test('Jira sections show the current thread’s links and open its editor', asyn
         assert.equal(link.getAttribute('href'), 'https://jira.example/browse/AFT-1196');
         assert.equal(link.getAttribute('target'), '_blank');
         assert.equal(slot.getAllByRole('link').length, 1);
+        const keyLabel = slot.getByText('AFT-1196');
+        await waitFor(() => assert.equal(keyLabel.style.color, 'rgb(139, 92, 246)'));
+        assert.equal(slot.getByText('Task AFT-1196').style.color, '');
+        color = null;
+        await slot.behavior.emitRealtime('sidebar-appearance-changed', {});
+        assert.equal(keyLabel.style.color, '');
         slot.getByRole('button', { name: 'Изменить' }).click();
         assert.equal(openedThread, 'thr_one');
 
@@ -61,8 +70,10 @@ test('Jira sections show the current thread’s links and open its editor', asyn
         assert.equal(slot.getAllByRole('link').length, 2);
 
         keys = ['AFT-404'];
+        color = '#22c55e';
+        await slot.behavior.emitRealtime('sidebar-appearance-changed', {});
         await slot.behavior.emitRealtime('bindings-changed', { threadId: 'thr_one' });
-        assert.ok(slot.getByText('AFT-404'));
+        assert.equal(slot.getByText('AFT-404').style.color, 'rgb(34, 197, 94)');
         assert.equal(slot.queryByRole('link'), null);
         assert.ok(slot.getByRole('button', { name: 'Изменить' }));
 
