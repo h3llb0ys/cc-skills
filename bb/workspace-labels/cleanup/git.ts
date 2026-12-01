@@ -401,8 +401,6 @@ async function hasOpenDescriptorsUnder(directories: string[], signal?: AbortSign
     const selfPid = String(process.pid);
     for (const pid of entries) {
       if (!/^\d+$/.test(pid) || pid === selfPid) continue;
-      const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => '');
-      if (cwd && matchesRoot(cwd)) return true;
       const fds = await readdir(`/proc/${pid}/fd`).catch(() => [] as string[]);
       for (const fd of fds) {
         const link = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => '');
@@ -413,24 +411,26 @@ async function hasOpenDescriptorsUnder(directories: string[], signal?: AbortSign
   }
   if (process.platform === 'darwin') {
     const selfPid = String(process.pid);
+    const hasExternalDescriptor = (output: string) => {
+      let pid: string | undefined;
+      for (const field of output.split('\n')) {
+        if (field.startsWith('p')) pid = field.slice(1);
+        else if (pid && pid !== selfPid && field.startsWith('f') && field !== 'fcwd') return true;
+      }
+      return false;
+    };
     for (const root of roots) {
       try {
-        const { stdout } = await run('/usr/sbin/lsof', ['-F', 'p', '+D', root], {
+        const { stdout } = await run('/usr/sbin/lsof', ['-F', 'pf', '+D', root], {
           encoding: 'utf8',
           maxBuffer: 4 * 1024 * 1024,
           signal,
         });
-        for (const line of stdout.split('\n')) {
-          if (line.startsWith('p') && line.slice(1) !== selfPid) return true;
-        }
+        if (hasExternalDescriptor(stdout)) return true;
       } catch (error) {
         const err = error as { code?: unknown; stdout?: string };
         if (signal?.aborted) throw error;
-        if (typeof err.stdout === 'string') {
-          for (const line of err.stdout.split('\n')) {
-            if (line.startsWith('p') && line.slice(1) !== selfPid) return true;
-          }
-        }
+        if (typeof err.stdout === 'string' && hasExternalDescriptor(err.stdout)) return true;
         // lsof exits with code 1 when no open files match.
         if (err.code !== 1) throw error;
       }
@@ -618,7 +618,8 @@ export async function removeCheckout(target: Target, inspection: Inspection, for
       if (movedFile) movedFiles.push(movedFile);
     }
     await removeEmptyDirsExceptGit(stagedRoot);
-    // Refuse irreversible deletion while any external process holds an open file descriptor or cwd inside the checkout or trash.
+    // Block on open descriptors. A process whose cwd is here can stay alive
+    // after rmdir; any file it creates beforehand still stops removal.
     if (await hasOpenDescriptorsUnder([stagedRoot, trashDir], signal)) {
       throw new Error('Файлы worktree открыты другим процессом. Закройте процессы и повторите очистку.');
     }

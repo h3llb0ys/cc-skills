@@ -446,6 +446,27 @@ test('preserves a late ignored file written via an open cwd inside quarantine an
   assert.equal(execFileSync('git', ['-C', replacement, 'status', '--porcelain']).toString().trim(), '');
 });
 
+test('removes a worktree while a process only has its current directory there', async t => {
+  const { path, target } = fixture(t);
+  const inspection = await inspectWorktree(target);
+  const { spawn } = await import('node:child_process');
+  const holder = spawn(process.execPath, ['-e', `
+    process.stdout.write('READY\\n');
+    setInterval(() => {}, 1000);
+  `], { cwd: path, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => holder.kill());
+  await new Promise<void>((resolve, reject) => {
+    holder.stdout!.once('data', () => resolve());
+    holder.once('exit', () => reject(new Error('holder exited early')));
+    holder.once('error', reject);
+  });
+
+  await removeCheckout(target, inspection, false);
+  assert.equal(existsSync(path), false);
+  assert.equal(holder.exitCode, null, 'cleanup must leave the process running');
+  assert.equal(holder.signalCode, null);
+});
+
 test('refuses irreversible removal and restores all files when another process holds an open file descriptor', async t => {
   const { path, target } = fixture(t);
   const trackedFile = join(path, 'open.txt');
