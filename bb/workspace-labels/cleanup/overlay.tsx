@@ -79,7 +79,7 @@ function CleanupRequest({ current }: { current: Request }) {
         discardFiles: Boolean(plan.inspection?.fileCount || plan.group?.worktrees.some(item => item.fileCount)),
         discardCommits: Boolean(plan.inspection?.unmergedCount || plan.group?.worktrees.some(item => item.unmergedCount)),
         confirmDelete: deleting,
-        confirmArchive: current.action === 'archive' && Boolean(plan.nativeLifecycle),
+        confirmArchive: current.action === 'archive' && Boolean(plan.nativeLifecycle || plan.group),
       });
       if (result.state === 'done') {
         toast.success(result.message, { id: toastId });
@@ -97,7 +97,7 @@ function CleanupRequest({ current }: { current: Request }) {
     let cancelled = false;
     void call('prepare', current).then(plan => {
       if (cancelled) return;
-      if (!deleting && !plan.nativeLifecycle && !plan.inspection?.fileCount && !plan.inspection?.unmergedCount) {
+      if (!deleting && !plan.group && !plan.nativeLifecycle && !plan.inspection?.fileCount && !plan.inspection?.unmergedCount) {
         void execute(plan);
       } else {
         setPreview(plan);
@@ -117,7 +117,7 @@ function CleanupRequest({ current }: { current: Request }) {
   const relatedThreadCount = nativeLifecycle?.relatedThreadCount ?? 0;
   const actionLabel = current.action === 'archive' && nativeLifecycle && !inspection
     ? (relatedThreadCount ? 'Архивировать группу' : 'Архивировать тред')
-    : group ? 'Удалить группу и очистить' : labels[current.action];
+    : group ? (deleting ? 'Удалить группу и очистить' : 'Архивировать группу и очистить') : labels[current.action];
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !busy) setRequest(null); }}>
       <Dialog.Portal>
@@ -179,7 +179,7 @@ function CleanupRequest({ current }: { current: Request }) {
             <button type="button" className="workspace-cleanup-danger"
               disabled={busy}
               onClick={() => void execute(preview)}>
-              {destructive ? 'Удалить принудительно' : actionLabel}
+              {destructive && current.action !== 'archive' ? 'Удалить принудительно' : actionLabel}
             </button>
           </footer>
         </Dialog.Content>

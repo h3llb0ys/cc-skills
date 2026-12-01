@@ -66,6 +66,17 @@ export function registerCleanup(bb: BbPluginApi) {
     return readBinding((await bb.sdk.threads.getPluginMetadata({ threadId })).worktree);
   }
 
+  async function clearRemovedBinding(threadId: string, binding: LinkedWorktree) {
+    try {
+      if (JSON.stringify(await readThreadBinding(threadId)) === JSON.stringify(binding)) {
+        await bb.sdk.threads.updatePluginMetadata({ threadId, remove: ['worktree'] });
+        bb.rpc.experimental_invalidate([worktreeTag(threadId)]);
+      }
+    } catch (error) {
+      bb.log.warn(`Не удалось убрать привязку удалённого worktree у треда ${threadId}: ${errorText(error)}`);
+    }
+  }
+
   async function isRelevantThread(thread: HistoryThread) {
     if (history.hasSource(thread.id)) return true;
     if (await readThreadBinding(thread.id)) return true;
@@ -235,16 +246,16 @@ export function registerCleanup(bb: BbPluginApi) {
     return (threads[0]?.cascadeThreadIds ?? []).filter(id => id !== threadId).sort();
   }
 
-  async function deletionDependents(threadId: string) {
+  async function groupDependents(threadId: string, action: CleanupAction) {
     const [listed, visibleIds] = await Promise.all([
       listAll((offset, limit) => bb.sdk.threads.list({ includeHidden: true, offset, limit })),
-      cascadeIds(threadId, 'delete'),
+      cascadeIds(threadId, action),
     ]);
-    // BB's cascade preview reports visible threads only, but deletion also
-    // follows parent and lifecycle ownership links to hidden threads.
+    // The SDK cascade preview omits hidden threads, which BB still closes.
     const children = new Map<string, ListedThread[]>();
     for (const thread of listed) {
-      for (const ownerId of new Set([thread.parentThreadId, thread.lifecycleOwnerThreadId])) {
+      const hiddenSource = action === 'archive' && thread.visibility === 'hidden' ? thread.sourceThreadId : null;
+      for (const ownerId of new Set([thread.parentThreadId, thread.lifecycleOwnerThreadId, hiddenSource])) {
         if (!ownerId) continue;
         const entries = children.get(ownerId) ?? [];
         entries.push(thread);
@@ -262,36 +273,36 @@ export function registerCleanup(bb: BbPluginApi) {
         dependents.push(child);
       }
     }
-    const actualVisible = dependents.filter(thread => thread.visibility !== 'hidden').map(thread => thread.id).sort();
+    const actualVisible = dependents
+      .filter(thread => thread.visibility !== 'hidden' && (action === 'delete' || thread.archivedAt === null))
+      .map(thread => thread.id).sort();
     if (JSON.stringify(actualVisible) !== JSON.stringify(visibleIds)) {
-      throw new Error('Состав группы изменился. Откройте действие удаления заново.');
+      throw new Error('Состав группы изменился. Откройте действие очистки заново.');
     }
     return dependents.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async function prepare(threadId: string, action: CleanupAction, deletionGroup: string[] = []) {
+  async function prepare(threadId: string, action: CleanupAction, closingGroup: string[] = []) {
     const thread = await bb.sdk.threads.get({ threadId });
     if (thread.status !== 'idle' && thread.status !== 'error') {
       throw new Error('Дождитесь окончания работы треда перед очисткой.');
     }
     await verifyWorktreeOwnersIdle([threadId]);
-    const archiveGroup = action === 'archive' ? await cascadeIds(threadId, action) : [];
     const environmentId = thread.environmentId;
     const fingerprint = (target: unknown, gitFingerprint: string | null) => createHash('sha256').update(JSON.stringify([
-      threadId, action, thread.archivedAt, environmentId, archiveGroup, target, gitFingerprint,
+      threadId, action, thread.archivedAt, environmentId, target, gitFingerprint,
     ])).digest('hex');
     const environment = environmentId ? await bb.sdk.environments.get({ environmentId }) : null;
     const binding = environment?.isWorktree ? undefined
       : readBinding((await bb.sdk.threads.getPluginMetadata({ threadId })).worktree);
     const linked = binding !== undefined;
-    const nativeLifecycle = archiveGroup.length > 0 ||
-      (environment?.managed && !environment.isWorktree && environment.status !== 'destroyed')
-      ? { relatedThreadCount: archiveGroup.length }
-      : null;
+    const nativeCleanup = environment?.managed && environment.status !== 'destroyed' &&
+      (!environment.isWorktree || (action === 'archive' && closingGroup.length > 0));
+    const nativeLifecycle = nativeCleanup ? { relatedThreadCount: 0 } : null;
     const common = { environmentId, environmentHostId: environment?.hostId, title: thread.title ?? threadId, archivedAt: thread.archivedAt,
-      linked, binding, nativeLifecycle, archiveGroup, usesNativeWorktree: Boolean(environment?.isWorktree) };
+      linked, binding, nativeLifecycle, usesNativeWorktree: Boolean(environment?.isWorktree) };
     if (!binding && (!environment?.isWorktree || (environment.status === 'destroyed' && !environment.path) ||
-        (archiveGroup.length > 0 && environment.managed))) {
+        (action === 'archive' && nativeCleanup))) {
       const pendingBranch = await resolvePendingBranch(history.getPendingBranchByThread(threadId));
       if (pendingBranch) {
         return {
@@ -341,8 +352,7 @@ export function registerCleanup(bb: BbPluginApi) {
     if (!defaultBranch || (binding && history.isRemoved(binding)) || environment.status !== 'ready') {
       throw new Error('У треда нет доступного Git worktree для очистки.');
     }
-    await verifyWorktreeUnused(hostId, path, threadId, linked, action === 'archive' ? archiveGroup : deletionGroup,
-      action === 'delete');
+    await verifyWorktreeUnused(hostId, path, threadId, linked, closingGroup, action === 'delete');
     const target = {
       path, defaultBranch, expected: binding && {
         gitDir: binding.gitDir, worktreeId: binding.worktreeId, branch: binding.branch,
@@ -425,12 +435,12 @@ export function registerCleanup(bb: BbPluginApi) {
     }
   }
 
-  async function prepareDeletionGroup(threadId: string, dependents: ListedThread[]) {
+  async function prepareGroup(threadId: string, action: CleanupAction, dependents: ListedThread[]) {
     const ids = [threadId, ...dependents.map(thread => thread.id)];
     await verifyWorktreeOwnersIdle(ids);
     const plans = [];
-    for (const id of ids) plans.push({ id, plan: await prepare(id, 'delete', ids) });
-    await verifyDeletionStorage(plans);
+    for (const id of ids) plans.push({ id, plan: await prepare(id, action, ids) });
+    if (action === 'delete') await verifyDeletionStorage(plans);
     const worktrees = new Map<string, { id: string; plan: PreparedThread; key: string }>();
     for (const { id, plan } of plans) {
       if (!plan.inspection || !plan.hostId) continue;
@@ -438,7 +448,7 @@ export function registerCleanup(bb: BbPluginApi) {
       const identity = bindingKey({ hostId: plan.hostId, gitDir, worktreeId });
       const entry = worktrees.get(identity);
       if (entry && entry.plan.inspection?.fingerprint !== plan.inspection.fingerprint) {
-        throw new Error('Состояние общего worktree различается. Откройте действие удаления заново.');
+        throw new Error('Состояние общего worktree различается. Откройте действие очистки заново.');
       }
       if (!entry || (plan.target?.managed && !entry.plan.target?.managed)) {
         worktrees.set(identity, { id, plan, key: JSON.stringify([plan.hostId, path]) });
@@ -577,17 +587,20 @@ export function registerCleanup(bb: BbPluginApi) {
     }
   }
 
-  async function deleteGroup(
-    input: { threadId: string; token: string; discardFiles: boolean; discardCommits: boolean; confirmDelete: boolean },
+  async function closeGroup(
+    input: { threadId: string; action: CleanupAction; token: string; discardFiles: boolean; discardCommits: boolean;
+      confirmDelete: boolean; confirmArchive?: boolean },
     dependents: ListedThread[],
   ) {
-    const { threadId } = input;
-    const { ids, plans, worktrees, token } = await prepareDeletionGroup(threadId, dependents);
+    const { threadId, action } = input;
+    const deleting = action === 'delete';
+    const { ids, plans, worktrees, token } = await prepareGroup(threadId, action, dependents);
     if (input.token !== token) throw new Error('Состояние изменилось. Откройте действие очистки заново.');
-    if (!input.confirmDelete || worktrees.some(({ plan }) =>
+    if ((deleting && !input.confirmDelete) || worktrees.some(({ plan }) =>
       (plan.inspection?.fileCount && !input.discardFiles) || (plan.inspection?.unmergedCount && !input.discardCommits))) {
       throw new Error('Требуется подтверждение удаления.');
     }
+    if (!deleting && !input.confirmArchive) throw new Error('Требуется подтверждение архивации.');
     const owners = new Set(ids.concat(worktrees.flatMap(({ plan }) => plan.checkoutKey ? history.owners(plan.checkoutKey) : [])));
     const environments = new Set(plans.flatMap(({ plan }) => plan.environmentId ? [plan.environmentId] : []));
     if ([...owners].some(id => busyThreads.has(id)) || [...environments].some(id => busyEnvironments.has(id)) ||
@@ -599,21 +612,23 @@ export function registerCleanup(bb: BbPluginApi) {
     for (const { key } of worktrees) busyWorktrees.add(key);
 
     const verifyGroup = async () => {
-      const current = await deletionDependents(threadId);
+      const current = await groupDependents(threadId, action);
       if (JSON.stringify(current.map(thread => thread.id)) !== JSON.stringify(ids.slice(1))) {
-        throw new Error('Состав группы изменился. Откройте действие удаления заново.');
+        throw new Error('Состав группы изменился. Откройте действие очистки заново.');
       }
       await verifyWorktreeOwnersIdle([...owners]);
       for (const { id, plan } of plans) {
         const latest = await bb.sdk.threads.get({ threadId: id });
         if (latest.environmentId !== plan.environmentId || latest.archivedAt !== plan.archivedAt ||
             (!plan.usesNativeWorktree && JSON.stringify(await readThreadBinding(id)) !== JSON.stringify(plan.binding))) {
-          throw new Error('Окружение или привязка worktree изменились. Откройте действие удаления заново.');
+          throw new Error('Окружение или привязка worktree изменились. Откройте действие очистки заново.');
         }
       }
     };
     const completed = [];
+    const removedCheckoutKeys = new Set<string>();
     let removed = 0;
+    let groupDeleted = false;
     try {
       for (const { id, plan } of worktrees) {
         const { inspection, hostId, target } = plan;
@@ -624,22 +639,33 @@ export function registerCleanup(bb: BbPluginApi) {
           if (plan.binding) history.linked(id, plan.title, scopes, plan.binding);
           else pendingKey = await rememberNative({ id, title: plan.title, environmentId: plan.environmentId }, scopes) ?? pendingKey;
           await verifyGroup();
-          await verifyWorktreeUnused(hostId, target.path, id, plan.linked, ids, true);
+          await verifyWorktreeUnused(hostId, target.path, id, plan.linked, ids, deleting);
           await removeThreadCheckout(id, hostId, target, inspection, pendingKey, input.discardFiles);
           removed++;
+          if (plan.checkoutKey) removedCheckoutKeys.add(plan.checkoutKey);
+          if (plan.checkoutKey && plan.checkoutKey !== pendingKey) history.markRemoved(plan.checkoutKey);
           if (pendingKey) history.markRemoved(pendingKey);
         }
         completed.push({ hostId, pendingKey, inspection });
       }
       for (const { id, plan } of plans) {
-        if (!plan.target && (await prepare(id, 'delete', ids)).token !== plan.token) {
-          throw new Error('Состояние worktree изменилось. Откройте действие удаления заново.');
+        if (!plan.target && (await prepare(id, action, ids)).token !== plan.token) {
+          throw new Error('Состояние worktree изменилось. Откройте действие очистки заново.');
         }
       }
-      await verifyDeletionStorage(plans);
+      if (deleting) await verifyDeletionStorage(plans);
       await verifyGroup();
-      const result = await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: true });
-      if (!result.ok) throw new Error('BB не подтвердил удаление группы.');
+      if (deleting) {
+        const result = await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: true });
+        if (!result.ok) throw new Error('BB не подтвердил удаление группы.');
+        groupDeleted = true;
+      } else {
+        const result = await bb.sdk.threads.archiveAll({ threadId });
+        const expected = plans.filter(({ plan }) => plan.archivedAt === null);
+        if (!expected.every(({ id }) => result.archivedThreadIds.includes(id))) {
+          throw new Error('BB не подтвердил архивацию всей группы.');
+        }
+      }
 
       const failedBranches: string[] = [];
       for (const { hostId, pendingKey, inspection } of completed) {
@@ -651,14 +677,22 @@ export function registerCleanup(bb: BbPluginApi) {
           failedBranches.push(`${inspection.branch}: ${errorText(error)}`);
         }
       }
+      const outcome = deleting ? 'Тред и связанные треды удалены.' : 'Тред и связанные треды архивированы.';
       if (failedBranches.length) {
-        return { state: 'failed' as const, message: `Треды удалены. Не удалось удалить ветки. ${failedBranches.join(' · ')}` };
+        return { state: 'failed' as const, message: `${outcome} Не удалось удалить ветки. ${failedBranches.join(' · ')}` };
       }
-      return { state: 'done' as const, message: 'Тред и связанные треды удалены.' };
+      return { state: 'done' as const, message: outcome };
     } catch (error) {
       const progress = removed ? `Удалено worktree: ${removed}. Ветки сохранены. ` : '';
-      return { state: 'failed' as const, message: `${progress}Удаление группы не подтверждено. ${errorText(error)}` };
+      return { state: 'failed' as const, message: `${progress}BB не подтвердил ${deleting ? 'удаление' : 'архивацию'} группы. ${errorText(error)}` };
     } finally {
+      if (!groupDeleted) {
+        for (const { id, plan } of plans) {
+          if (plan.binding && plan.checkoutKey && removedCheckoutKeys.has(plan.checkoutKey)) {
+            await clearRemovedBinding(id, plan.binding);
+          }
+        }
+      }
       for (const id of owners) busyThreads.delete(id);
       for (const id of environments) busyEnvironments.delete(id);
       for (const { key } of worktrees) busyWorktrees.delete(key);
@@ -681,17 +715,15 @@ export function registerCleanup(bb: BbPluginApi) {
         if (target) await verifyWorktreeUnused(entry.hostId, entry.path, undefined, true);
         return { path: entry.path, title: entry.repository ?? 'Worktree', inspection, nativeLifecycle: null, token };
       }
-      if (request.action === 'delete') {
-        const dependents = await deletionDependents(request.threadId);
-        if (dependents.length) {
-          const { token, plans, worktrees } = await prepareDeletionGroup(request.threadId, dependents);
-          return { path: null, title: plans[0].plan.title, inspection: null, nativeLifecycle: null, token,
-            group: {
-              relatedTitles: dependents.map(thread => thread.title ?? thread.id),
-              worktrees: worktrees.flatMap(({ plan }) => plan.inspection ? [plan.inspection] : []),
-              managedWorkspace: plans.some(({ plan }) => plan.nativeLifecycle !== null),
-            } };
-        }
+      const dependents = await groupDependents(request.threadId, request.action);
+      if (dependents.length) {
+        const { token, plans, worktrees } = await prepareGroup(request.threadId, request.action, dependents);
+        return { path: null, title: plans[0].plan.title, inspection: null, nativeLifecycle: null, token,
+          group: {
+            relatedTitles: dependents.map(thread => thread.title ?? thread.id),
+            worktrees: worktrees.flatMap(({ plan }) => plan.inspection ? [plan.inspection] : []),
+            managedWorkspace: plans.some(({ plan }) => plan.nativeLifecycle !== null),
+          } };
       }
       const { path, title, inspection, nativeLifecycle, token } = await prepare(request.threadId, request.action);
       return { path, title, inspection, nativeLifecycle, token };
@@ -756,10 +788,8 @@ export function registerCleanup(bb: BbPluginApi) {
         }
       }
       const { threadId, action } = input;
-      if (action === 'delete') {
-        const dependents = await deletionDependents(threadId);
-        if (dependents.length) return deleteGroup(input, dependents);
-      }
+      const dependents = await groupDependents(threadId, action);
+      if (dependents.length) return closeGroup(input, dependents);
       const thread = await bb.sdk.threads.get({ threadId });
       const environmentId = thread.environmentId;
       if (busyThreads.has(threadId)) throw new Error('Операция очистки уже выполняется.');
@@ -775,9 +805,9 @@ export function registerCleanup(bb: BbPluginApi) {
         if (environmentId !== current.environmentId || input.token !== current.token) {
           throw new Error('Состояние изменилось. Откройте действие очистки заново.');
         }
-        const { inspection, hostId, target, path, linked, archiveGroup } = current;
+        const { inspection, hostId, target, path, linked } = current;
         const checkoutOwners = current.checkoutKey ? history.owners(current.checkoutKey) : [];
-        const owners = [...new Set([...checkoutOwners, ...archiveGroup])].filter(id => id !== threadId);
+        const owners = [...new Set(checkoutOwners)].filter(id => id !== threadId);
         const key = path ? JSON.stringify([hostId, inspection?.path ?? path]) : undefined;
         if ((key && busyWorktrees.has(key)) || (!linked && environmentId && busyEnvironments.has(environmentId)) ||
             owners.some(id => busyThreads.has(id))) {
@@ -815,15 +845,8 @@ export function registerCleanup(bb: BbPluginApi) {
           }
         };
         const verifyCascade = async () => {
-          if (action === 'delete') {
-            if ((await deletionDependents(threadId)).length) {
-              throw new Error('Состав группы изменился. Откройте действие удаления заново.');
-            }
-            return;
-          }
-          const latest = await cascadeIds(threadId, action);
-          if (latest.length !== archiveGroup.length || latest.some((id, index) => id !== archiveGroup[index])) {
-            throw new Error('Состав группы изменился. Откройте действие архивации заново.');
+          if ((await groupDependents(threadId, action)).length) {
+            throw new Error('Состав группы изменился. Откройте действие очистки заново.');
           }
         };
         const branchKey = current.pendingBranchKey ?? current.checkoutKey;
@@ -835,7 +858,7 @@ export function registerCleanup(bb: BbPluginApi) {
             await verifyThreadState();
             await verifyWorktreeOwnersIdle([...new Set([threadId, ...checkoutOwners])]);
             await verifyCascade();
-            await verifyWorktreeUnused(hostId, target.path, threadId, linked, archiveGroup);
+            await verifyWorktreeUnused(hostId, target.path, threadId, linked);
             const pendingKey = nativeHistoryKey ?? branchKey;
             await removeThreadCheckout(threadId, hostId, target, inspection, pendingKey, input.discardFiles);
             removedBinding = current.binding;
@@ -849,16 +872,10 @@ export function registerCleanup(bb: BbPluginApi) {
           if (!inspection && (await prepare(threadId, action)).token !== current.token) {
             throw new Error('Состояние изменилось. Откройте действие очистки заново.');
           }
-          if (inspection || action === 'delete') await verifyCascade();
+          await verifyCascade();
           if (action === 'delete') {
             await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: false });
             deletedThread = true;
-          } else if (archiveGroup.length) {
-            const result = await bb.sdk.threads.archiveAll({ threadId });
-            const expected = current.archivedAt === null ? [threadId, ...archiveGroup] : archiveGroup;
-            if (!expected.every(id => result.archivedThreadIds.includes(id))) {
-              throw new Error('BB не подтвердил архивацию всей группы.');
-            }
           } else if (current.archivedAt === null) {
             const result = await bb.sdk.threads.archive({ threadId });
             if (!result.archivedThreadIds.includes(threadId)) throw new Error('BB не подтвердил архивацию треда.');
@@ -868,8 +885,7 @@ export function registerCleanup(bb: BbPluginApi) {
           return { state: 'failed' as const, message: `${state}Не удалось подтвердить закрытие треда. Проверьте его состояние в BB. ${errorText(error)}` };
         }
         const effectiveBranchKey = nativeHistoryKey ?? branchKey;
-        if (!inspection) return { state: 'done' as const, message: archiveGroup.length
-          ? 'Тред и связанные треды архивированы.' : action === 'archive' ? 'Тред архивирован.' : 'Тред удалён.' };
+        if (!inspection) return { state: 'done' as const, message: action === 'archive' ? 'Тред архивирован.' : 'Тред удалён.' };
         if (inspection.branch === null) {
           if (effectiveBranchKey) history.clearPendingBranch(effectiveBranchKey);
           return { state: 'done' as const, message: 'Worktree удалён.' };
@@ -883,15 +899,7 @@ export function registerCleanup(bb: BbPluginApi) {
         return { state: 'done' as const, message: target ? 'Worktree и локальная ветка удалены.' : 'Локальная ветка удалена.' };
       } finally {
         if (removedBinding && !deletedThread) {
-          try {
-            const currentBinding = readBinding((await bb.sdk.threads.getPluginMetadata({ threadId })).worktree);
-            if (JSON.stringify(currentBinding) === JSON.stringify(removedBinding)) {
-              await bb.sdk.threads.updatePluginMetadata({ threadId, remove: ['worktree'] });
-              bb.rpc.experimental_invalidate([worktreeTag(threadId)]);
-            }
-          } catch (error) {
-            bb.log.warn(`Не удалось убрать привязку удалённого worktree у треда ${threadId}: ${errorText(error)}`);
-          }
+          await clearRemovedBinding(threadId, removedBinding);
         }
         if (lockedEnvironment && environmentId) busyEnvironments.delete(environmentId);
         if (worktreeKey) busyWorktrees.delete(worktreeKey);

@@ -165,7 +165,7 @@ function fixture(t?: { after: (callback: () => void) => void }) {
     return { ...request, token, discardFiles: false, discardCommits: false, confirmDelete: action === 'delete' };
   }
   return {
-    steps, faults, thread, environment, peerEnvironment, approval, rpc, tags, diskBinding, inspection,
+    steps, faults, thread, environment, peerEnvironment, approval, rpc, tags, diskBinding, inspection, bindings,
     emitEvent: (name: string, payload: unknown) => eventHandlers.get(name)?.(payload),
     moveUnder: (parentId: string) => { parent = parentId; },
     beforeNextLinkSave: (callback: () => Promise<void>) => { beforeSave = callback; },
@@ -299,7 +299,8 @@ test('confirms and archives a group with a managed checkout through BB', async t
   child.title = 'Дочерняя задача';
   child.parentThreadId = thread.id;
   const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
-  assert.equal(preview.nativeLifecycle?.relatedThreadCount, 1);
+  assert.equal(preview.group?.relatedTitles.length, 1);
+  assert.equal(preview.group?.managedWorkspace, true);
   assert.equal(preview.inspection, null);
   const input = await approval('archive');
   await assert.rejects(async () => rpc.execute(input), /подтверждение архивации/i);
@@ -315,14 +316,49 @@ test('confirms and removes a shared external checkout when archiving its group',
   child.parentThreadId = thread.id;
   inspection.fileCount = 1;
   const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
-  assert.equal(preview.nativeLifecycle?.relatedThreadCount, 1);
-  assert.equal(preview.inspection?.fileCount, 1);
+  assert.equal(preview.group?.relatedTitles.length, 1);
+  assert.equal(preview.group?.worktrees.length, 1);
+  assert.equal(preview.group?.worktrees[0].fileCount, 1);
   const input = { ...await approval('archive'), confirmArchive: true };
   await assert.rejects(async () => rpc.execute(input), /подтверждение удаления/i);
   assert.deepEqual(steps, []);
   assert.equal((await rpc.execute({ ...input, discardFiles: true })).state, 'done');
   assert.equal(child.archivedAt, 1);
   assert.deepEqual(steps, ['removeCheckout', 'archiveAll', 'removeBranch']);
+});
+
+test('archives a group and cleans both independent worktrees while keeping thread history', async t => {
+  const { approval, enablePeer, peerEnvironment, rpc, thread, steps } = fixture(t);
+  const child = enablePeer();
+  child.parentThreadId = thread.id;
+  child.environmentId = peerEnvironment.id;
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
+  assert.deepEqual(preview.group?.worktrees.map(item => item.path), ['/worktree', '/other-worktree']);
+  const input = { ...await approval('archive'), confirmArchive: true };
+  assert.equal((await rpc.execute(input)).state, 'done');
+  assert.equal(child.archivedAt, 1);
+  assert.deepEqual(steps, ['removeCheckout', 'removeCheckout', 'archiveAll', 'removeBranch', 'removeBranch']);
+});
+
+test('includes a worktree belonging to an already archived subthread in the cleanup preview', async t => {
+  const { enablePeer, peerEnvironment, rpc, thread } = fixture(t);
+  const child = enablePeer();
+  child.parentThreadId = thread.id;
+  child.environmentId = peerEnvironment.id;
+  child.archivedAt = 1;
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
+  assert.deepEqual(preview.group?.worktrees.map(item => item.path), ['/worktree', '/other-worktree']);
+});
+
+test('clears the stored binding after archiving a group and removing its linked worktree', async t => {
+  const { approval, bindings, enablePeer, environment, link, rpc, thread, steps } = fixture(t);
+  environment.isWorktree = false;
+  await link();
+  enablePeer().parentThreadId = thread.id;
+  const input = { ...await approval('archive'), confirmArchive: true };
+  assert.equal((await rpc.execute(input)).state, 'done');
+  assert.deepEqual(steps, ['removeCheckout', 'archiveAll', 'removeBranch']);
+  assert.equal(bindings.has(thread.id), false);
 });
 
 test('stops archive before checkout removal if a cascading child appears after preview', async t => {
@@ -346,7 +382,7 @@ test('keeps the parent worktree if a working subthread shares the checkout', asy
   peer.status = 'active';
   await assert.rejects(
     async () => rpc.prepare({ threadId: thread.id, action: 'archive' }),
-    /используется другим активным тредом/i,
+    /Дождитесь окончания работы/i,
   );
   assert.deepEqual(steps, []);
 });
