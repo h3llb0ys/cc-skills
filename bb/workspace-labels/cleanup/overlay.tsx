@@ -76,8 +76,8 @@ function CleanupRequest({ current }: { current: Request }) {
       const result = await call('execute', {
         ...current,
         token: plan.token,
-        discardFiles: (plan.inspection?.fileCount ?? 0) > 0,
-        discardCommits: (plan.inspection?.unmergedCount ?? 0) > 0,
+        discardFiles: Boolean(plan.inspection?.fileCount || plan.group?.worktrees.some(item => item.fileCount)),
+        discardCommits: Boolean(plan.inspection?.unmergedCount || plan.group?.worktrees.some(item => item.unmergedCount)),
         confirmDelete: deleting,
         confirmArchive: current.action === 'archive' && Boolean(plan.nativeLifecycle),
       });
@@ -111,11 +111,13 @@ function CleanupRequest({ current }: { current: Request }) {
   }, [current, call, deleting]);
 
   if (!preview) return null;
-  const { inspection, nativeLifecycle } = preview;
-  const destructive = Boolean(inspection?.fileCount || inspection?.unmergedCount);
+  const { inspection, nativeLifecycle, group } = preview;
+  const destructive = Boolean(inspection?.fileCount || inspection?.unmergedCount ||
+    group?.worktrees.some(item => item.fileCount || item.unmergedCount));
+  const relatedThreadCount = nativeLifecycle?.relatedThreadCount ?? 0;
   const actionLabel = current.action === 'archive' && nativeLifecycle && !inspection
-    ? 'Архивировать тред'
-    : labels[current.action];
+    ? (relatedThreadCount ? 'Архивировать группу' : 'Архивировать тред')
+    : group ? 'Удалить группу и очистить' : labels[current.action];
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !busy) setRequest(null); }}>
       <Dialog.Portal>
@@ -129,7 +131,33 @@ function CleanupRequest({ current }: { current: Request }) {
             {preview.title}{inspection && ` · ${inspection.branch ?? inspection.head.slice(0, 8)}`}
           </Dialog.Description>
           {preview.path && <p className="workspace-cleanup-path">{preview.path}</p>}
-          {deleting && <p>История треда будет удалена без возможности восстановления.</p>}
+          {deleting && <p>{group ? 'История треда и сабтредов будет удалена без возможности восстановления.'
+            : 'История треда будет удалена без возможности восстановления.'}</p>}
+          {group && (
+            <>
+              <p>Связанные треды ({group.relatedTitles.length})</p>
+              <CleanupSample items={group.relatedTitles} total={group.relatedTitles.length} />
+              {group.managedWorkspace && <p>BB также может удалить управляемые окружения вместе с локальными файлами.</p>}
+              {group.worktrees.map(item => (
+                <div key={item.path + item.gitDir + item.worktreeId}>
+                  <p className="workspace-cleanup-path">{item.path}{item.branch && ` · ${item.branch}`}</p>
+                  {item.fileCount > 0 && (
+                    <>
+                      <p>Незакоммиченные и игнорируемые файлы ({item.fileCount})</p>
+                      <CleanupSample items={item.files} total={item.fileCount} />
+                    </>
+                  )}
+                  {item.unmergedCount > 0 && (
+                    <>
+                      <p>Невлитые коммиты ({item.unmergedCount})</p>
+                      <CleanupSample items={item.commits} total={item.unmergedCount} />
+                    </>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+          {relatedThreadCount > 0 && <p>BB архивирует связанные треды ({relatedThreadCount}).</p>}
           {nativeLifecycle && <p>BB может удалить управляемые окружения вместе с локальными файлами.</p>}
           {standalone && <p>Будут удалены worktree и его локальная ветка.</p>}
           {inspection && inspection.fileCount > 0 && (

@@ -120,6 +120,11 @@ const preview = z.object({
   title: z.string(),
   inspection: inspectionSchema.nullable(),
   nativeLifecycle: z.object({ relatedThreadCount: z.number().int().nonnegative() }).nullable(),
+  group: z.object({
+    relatedTitles: z.array(z.string()),
+    worktrees: z.array(inspectionSchema),
+    managedWorkspace: z.boolean(),
+  }).optional(),
   token: z.string(),
 });
 const outcome = z.object({

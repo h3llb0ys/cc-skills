@@ -17,8 +17,11 @@ function fixture(t?: { after: (callback: () => void) => void }) {
     id: 'thread', title: 'Подзадача', environmentId: 'env' as string | null, status: 'idle', archivedAt: null as number | null,
     activity: { activeBackgroundCommandCount: 0 },
   };
-  const peer = { ...thread, id: 'peer', parentThreadId: null as string | null };
+  const peer = { ...thread, id: 'peer', parentThreadId: null as string | null,
+    lifecycleOwnerThreadId: null as string | null, visibility: 'visible' };
+  const outside = { ...peer, id: 'outside', environmentId: 'peer-env' };
   let includePeer = false;
+  let includeOutside = false;
   const environment = {
     id: 'env', hostId: 'host', path: '/worktree', isWorktree: true, defaultBranch: 'main', status: 'ready', managed: false,
     environmentProviderId: 'git-worktree', createdAt: 1, branchName: 'feature/task',
@@ -69,7 +72,7 @@ function fixture(t?: { after: (callback: () => void) => void }) {
           if (faults.resume) thread.status = 'active';
           return input?.path ? {
             ...inspection, path: input.path, gitDir: input.expected?.gitDir ?? inspection.gitDir,
-            worktreeId: input.expected?.worktreeId ?? inspection.worktreeId,
+            worktreeId: input.expected?.worktreeId ?? (input.path === peerEnvironment.path ? 'second-worktree' : inspection.worktreeId),
           } : inspection;
         }
         if (method === 'inspectBranch') {
@@ -98,7 +101,8 @@ function fixture(t?: { after: (callback: () => void) => void }) {
         experimental_listCascade: async ({ threadIds, action }: { threadIds: string[]; action: 'archive' | 'delete' }) => ({
           threads: threadIds.map(threadId => {
             const cascadeThreadIds: string[] = [];
-            if (includePeer && peer.parentThreadId === threadId && (action === 'delete' || peer.archivedAt === null)) {
+            if (includePeer && peer.visibility !== 'hidden' && peer.parentThreadId === threadId &&
+                (action === 'delete' || peer.archivedAt === null)) {
               cascadeThreadIds.push(peer.id);
             }
             return { threadId, cascadeThreadIds };
@@ -119,7 +123,7 @@ function fixture(t?: { after: (callback: () => void) => void }) {
           }),
         }),
         list: async ({ threadIds, archived }: { threadIds?: string[]; archived?: boolean }) =>
-          (includePeer ? [thread, peer] : [thread]).filter(row =>
+          [thread, ...(includePeer ? [peer] : []), ...(includeOutside ? [outside] : [])].filter(row =>
             (!threadIds || threadIds.includes(row.id)) && (archived !== false || row.archivedAt === null)),
         archive: async () => {
           steps.push('archive');
@@ -134,13 +138,16 @@ function fixture(t?: { after: (callback: () => void) => void }) {
           peer.archivedAt = 1;
           return { ok: true, archivedThreadIds: [thread.id, peer.id] };
         },
-        delete: async () => {
+        delete: async ({ childThreadsConfirmed }: { childThreadsConfirmed: boolean }) => {
+          if (includePeer && peer.parentThreadId === thread.id) assert.equal(childThreadsConfirmed, true);
           steps.push('delete');
           if (faults.close) throw new Error('BB отказал');
+          return { ok: true };
         },
       },
       plugins: { list: async () => ({ plugins: faults.pluginInWorktree
         ? [{ source: 'path:/worktree/plugin', rootDir: '/worktree/plugin' }] : [] }) },
+      hosts: { get: async () => ({ threadStorageRootPath: '/thread-storage' }) },
       environments: {
         get: async ({ environmentId }: { environmentId: string }) => environmentId === peerEnvironment.id ? peerEnvironment : environment,
         list: async () => [environment, peerEnvironment],
@@ -164,6 +171,7 @@ function fixture(t?: { after: (callback: () => void) => void }) {
     beforeNextLinkSave: (callback: () => Promise<void>) => { beforeSave = callback; },
     link: (threadId = thread.id) => cli.run(['link', '/fraudcore', '/fraudcore/task', 'origin/main'], { threadId }),
     enablePeer: () => { includePeer = true; return peer; },
+    enableOutside: () => { includeOutside = true; return outside; },
     removeNative: () => {
       nativeState = 'removed';
       environment.status = 'destroyed';
@@ -223,28 +231,98 @@ for (const environmentKind of ['plain', 'none']) {
   });
 }
 
-test('explains that thread deletion would also delete an archived child', async t => {
-  const { enablePeer, rpc, thread, steps } = fixture(t);
+test('previews and deletes a group with an archived child and two attached worktrees', async t => {
+  const { approval, enablePeer, peerEnvironment, rpc, thread, steps } = fixture(t);
   const child = enablePeer();
   child.title = 'Ревью плана';
   child.parentThreadId = thread.id;
   child.archivedAt = 1;
-  await assert.rejects(async () => rpc.prepare({ threadId: thread.id, action: 'delete' }),
-    /Удаление затронет.*Ревью плана.*в архиве.*штатное действие BB/);
+  child.environmentId = peerEnvironment.id;
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'delete' });
+  assert.deepEqual(preview.group?.relatedTitles, ['Ревью плана']);
+  assert.deepEqual(preview.group?.worktrees.map(entry => entry.path), ['/worktree', '/other-worktree']);
+  const input = await approval('delete');
+  await assert.rejects(async () => rpc.execute({ ...input, confirmDelete: false }), /подтверждение удаления/i);
+  assert.deepEqual(steps, []);
+  assert.equal((await rpc.execute(input)).state, 'done');
+  assert.deepEqual(steps, ['removeCheckout', 'removeCheckout', 'delete', 'removeBranch', 'removeBranch']);
+});
+
+test('previews a hidden lifecycle child and removes a shared checkout only once', async t => {
+  const { approval, enablePeer, faults, rpc, thread, steps } = fixture(t);
+  const child = enablePeer();
+  child.lifecycleOwnerThreadId = thread.id;
+  child.visibility = 'hidden';
+  faults.checkPathsInUse = true;
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'delete' });
+  assert.equal(preview.group?.relatedTitles.length, 1);
+  assert.equal(preview.group?.worktrees.length, 1);
+  assert.equal((await rpc.execute(await approval('delete'))).state, 'done');
+  assert.deepEqual(steps, ['removeCheckout', 'delete', 'removeBranch']);
+});
+
+test('keeps the group and branch if BB rejects the group deletion after cleanup', async t => {
+  const { approval, enablePeer, faults, rpc, thread, steps } = fixture(t);
+  enablePeer().parentThreadId = thread.id;
+  const input = await approval('delete');
+  faults.close = true;
+  const outcome = await rpc.execute(input);
+  assert.equal(outcome.state, 'failed');
+  assert.match(outcome.message, /Ветки сохранены/);
+  assert.deepEqual(steps, ['removeCheckout', 'delete']);
+});
+
+test('rejects stale confirmation when a separate subthread joins before deletion', async t => {
+  const { approval, enablePeer, peerEnvironment, rpc, thread, steps } = fixture(t);
+  const input = await approval('delete');
+  const child = enablePeer();
+  child.parentThreadId = thread.id;
+  child.environmentId = peerEnvironment.id;
+  await assert.rejects(async () => rpc.execute(input), /Состояние изменилось/);
   assert.deepEqual(steps, []);
 });
 
-test('refuses combined archive when cascade includes related threads and directs to native BB archive', async t => {
-  const { enablePeer, environment, rpc, thread, steps } = fixture(t);
+test('protects another thread checkout from native group storage deletion', async t => {
+  const { enableOutside, enablePeer, faults, peerEnvironment, rpc, thread, steps } = fixture(t);
+  enablePeer().parentThreadId = thread.id;
+  enableOutside();
+  faults.checkPathsInUse = true;
+  peerEnvironment.path = '/thread-storage/thread/checkout';
+  await assert.rejects(async () => rpc.prepare({ threadId: thread.id, action: 'delete' }), /Хранилище.*другого треда/);
+  assert.deepEqual(steps, []);
+});
+
+test('confirms and archives a group with a managed checkout through BB', async t => {
+  const { approval, enablePeer, environment, rpc, thread, steps } = fixture(t);
   environment.managed = true;
   const child = enablePeer();
   child.title = 'Дочерняя задача';
   child.parentThreadId = thread.id;
-  await assert.rejects(
-    async () => rpc.prepare({ threadId: thread.id, action: 'archive' }),
-    /Архивация затронет.*Дочерняя задача.*штатное действие BB «Архивировать»/,
-  );
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
+  assert.equal(preview.nativeLifecycle?.relatedThreadCount, 1);
+  assert.equal(preview.inspection, null);
+  const input = await approval('archive');
+  await assert.rejects(async () => rpc.execute(input), /подтверждение архивации/i);
   assert.deepEqual(steps, []);
+  assert.equal((await rpc.execute({ ...input, confirmArchive: true })).state, 'done');
+  assert.deepEqual(steps, ['archiveAll']);
+});
+
+test('confirms and removes a shared external checkout when archiving its group', async t => {
+  const { approval, enablePeer, faults, inspection, rpc, thread, steps } = fixture(t);
+  faults.checkPathsInUse = true;
+  const child = enablePeer();
+  child.parentThreadId = thread.id;
+  inspection.fileCount = 1;
+  const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
+  assert.equal(preview.nativeLifecycle?.relatedThreadCount, 1);
+  assert.equal(preview.inspection?.fileCount, 1);
+  const input = { ...await approval('archive'), confirmArchive: true };
+  await assert.rejects(async () => rpc.execute(input), /подтверждение удаления/i);
+  assert.deepEqual(steps, []);
+  assert.equal((await rpc.execute({ ...input, discardFiles: true })).state, 'done');
+  assert.equal(child.archivedAt, 1);
+  assert.deepEqual(steps, ['removeCheckout', 'archiveAll', 'removeBranch']);
 });
 
 test('stops archive before checkout removal if a cascading child appears after preview', async t => {
@@ -255,15 +333,16 @@ test('stops archive before checkout removal if a cascading child appears after p
   child.parentThreadId = thread.id;
   await assert.rejects(
     async () => rpc.execute(input),
-    /Архивация затронет.*Новый дочерний.*штатное действие BB/,
+    /Состояние изменилось/,
   );
   assert.deepEqual(steps, []);
 });
 
-test('keeps the parent worktree if another active thread shares the checkout', async t => {
+test('keeps the parent worktree if a working subthread shares the checkout', async t => {
   const { enablePeer, faults, rpc, thread, steps } = fixture(t);
   faults.checkPathsInUse = true;
   const peer = enablePeer();
+  peer.parentThreadId = thread.id;
   peer.status = 'active';
   await assert.rejects(
     async () => rpc.prepare({ threadId: thread.id, action: 'archive' }),
@@ -272,10 +351,11 @@ test('keeps the parent worktree if another active thread shares the checkout', a
   assert.deepEqual(steps, []);
 });
 
-test('protects a nested checkout used by another thread inside the worktree', async t => {
+test('protects a nested checkout used by a subthread inside the worktree', async t => {
   const { enablePeer, faults, peerEnvironment, rpc, thread, steps } = fixture(t);
   faults.checkPathsInUse = true;
   const peer = enablePeer();
+  peer.parentThreadId = thread.id;
   peer.environmentId = peerEnvironment.id;
   peerEnvironment.path = '/worktree/nested';
   await assert.rejects(
