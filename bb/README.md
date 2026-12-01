@@ -12,6 +12,7 @@
 | [Mattermost](mattermost/README.md) | `0.50.1` | `bb/mattermost` | `mattermost` |
 | [Message Forward](message-forward/README.md) | `0.50.1` | `bb/message-forward` | `message-forward` |
 | [MR cycle](mr-cycle/README.md) | `0.49` | `bb/mr-cycle` | `mr-cycle` |
+| [Open in Workspace](open-in-workspace/README.md) | `0.50.1` | `bb/open-in-workspace` | `open-in-workspace` |
 | [Provider Limits](provider-limits/README.md) | `0.49` | `bb/provider-limits` | `provider-limits` |
 | [Section Style](section-style/README.md) | `0.49` | `bb/section-style` | `section-style` |
 | [Workspace Tools](workspace-labels/README.md) | `0.49` | `bb/workspace-labels` | `workspace-labels` |
