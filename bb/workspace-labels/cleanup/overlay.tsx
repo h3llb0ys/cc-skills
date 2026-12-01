@@ -6,10 +6,11 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
-import { cleanupRpc, type CleanupAction, type CleanupRequestInput, type Preview } from './contract';
+import { cleanupRpc, type CleanupRequestInput, type Preview } from './contract';
 
-const labels = { archive: 'Архивировать и очистить', delete: 'Удалить и очистить', worktree: 'Архивировать worktree' };
-type Request = CleanupRequestInput;
+const cleanupLabel = 'Архивировать и очистить';
+const cleanupIcon = 'workspace-labels/archive-cleanup';
+type Request = CleanupRequestInput & { action: 'delete' | 'worktree' };
 let request: Request | null = null;
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -21,21 +22,17 @@ function setRequest(next: Request | null) {
   for (const listener of listeners) listener();
 }
 
-export function cleanupAction(action: CleanupAction): PluginThreadActionRegistration<undefined> {
-  const label = labels[action];
-  const icon = action === 'archive' ? 'FolderMinus' : 'Trash2';
-  return {
-    id: action + '-and-cleanup',
-    title: label,
-    icon,
-    group: experimental_THREAD_ACTION_GROUPS.lifecycle,
-    item({ thread }) {
-      return { label, icon, run: () => {
-        if (!request) setRequest({ threadId: thread.id, action });
-      } };
-    },
-  };
-}
+export const cleanupAction: PluginThreadActionRegistration<undefined> = {
+  id: 'archive-and-cleanup',
+  title: cleanupLabel,
+  icon: cleanupIcon,
+  group: experimental_THREAD_ACTION_GROUPS.lifecycle,
+  item({ thread }) {
+    return { label: cleanupLabel, icon: cleanupIcon, run: () => {
+      if (!request) setRequest({ threadId: thread.id, action: 'delete' });
+    } };
+  },
+};
 
 export function archiveWorktree(threadId: string, worktreeKey: string) {
   if (!request) setRequest({ threadId, action: 'worktree', worktreeKey });
@@ -69,8 +66,7 @@ function CleanupRequest({ current }: { current: Request }) {
   const standalone = current.action === 'worktree';
 
   async function execute(plan: Preview) {
-    const toastId = toast.loading(current.action === 'archive' && plan.nativeLifecycle && !plan.inspection
-      ? 'Архивация…' : standalone ? 'Очистка worktree…' : 'Очистка рабочего окружения…');
+    const toastId = toast.loading(standalone ? 'Очистка worktree…' : 'Удаление треда и очистка…');
     setBusy(true);
     try {
       const result = await call('execute', {
@@ -79,7 +75,6 @@ function CleanupRequest({ current }: { current: Request }) {
         discardFiles: Boolean(plan.inspection?.fileCount || plan.group?.worktrees.some(item => item.fileCount)),
         discardCommits: Boolean(plan.inspection?.unmergedCount || plan.group?.worktrees.some(item => item.unmergedCount)),
         confirmDelete: deleting,
-        confirmArchive: current.action === 'archive' && Boolean(plan.nativeLifecycle || plan.group),
       });
       if (result.state === 'done') {
         toast.success(result.message, { id: toastId });
@@ -114,10 +109,7 @@ function CleanupRequest({ current }: { current: Request }) {
   const { inspection, nativeLifecycle, group } = preview;
   const destructive = Boolean(inspection?.fileCount || inspection?.unmergedCount ||
     group?.worktrees.some(item => item.fileCount || item.unmergedCount));
-  const relatedThreadCount = nativeLifecycle?.relatedThreadCount ?? 0;
-  const actionLabel = current.action === 'archive' && nativeLifecycle && !inspection
-    ? (relatedThreadCount ? 'Архивировать группу' : 'Архивировать тред')
-    : group ? (deleting ? 'Удалить группу и очистить' : 'Архивировать группу и очистить') : labels[current.action];
+  const actionLabel = deleting ? cleanupLabel : 'Архивировать worktree';
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !busy) setRequest(null); }}>
       <Dialog.Portal>
@@ -129,10 +121,14 @@ function CleanupRequest({ current }: { current: Request }) {
           <Dialog.Title>{actionLabel}</Dialog.Title>
           <Dialog.Description>
             {preview.title}{inspection && ` · ${inspection.branch ?? inspection.head.slice(0, 8)}`}
+            {deleting && (
+              <span className="workspace-cleanup-consequence">
+                {group ? 'История треда и сабтредов будет удалена без возможности восстановления.'
+                  : 'История треда будет удалена без возможности восстановления.'}
+              </span>
+            )}
           </Dialog.Description>
           {preview.path && <p className="workspace-cleanup-path">{preview.path}</p>}
-          {deleting && <p>{group ? 'История треда и сабтредов будет удалена без возможности восстановления.'
-            : 'История треда будет удалена без возможности восстановления.'}</p>}
           {group && (
             <>
               <p>Связанные треды ({group.relatedTitles.length})</p>
@@ -157,7 +153,6 @@ function CleanupRequest({ current }: { current: Request }) {
               ))}
             </>
           )}
-          {relatedThreadCount > 0 && <p>BB архивирует связанные треды ({relatedThreadCount}).</p>}
           {nativeLifecycle && <p>BB может удалить управляемые окружения вместе с локальными файлами.</p>}
           {standalone && <p>Будут удалены worktree и его локальная ветка.</p>}
           {inspection && inspection.fileCount > 0 && (
@@ -179,7 +174,8 @@ function CleanupRequest({ current }: { current: Request }) {
             <button type="button" className="workspace-cleanup-danger"
               disabled={busy}
               onClick={() => void execute(preview)}>
-              {destructive && current.action !== 'archive' ? 'Удалить принудительно' : actionLabel}
+              {deleting ? (group ? 'Удалить тред и сабтреды' : 'Удалить тред')
+                : destructive ? 'Удалить принудительно' : actionLabel}
             </button>
           </footer>
         </Dialog.Content>

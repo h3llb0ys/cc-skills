@@ -57,8 +57,7 @@ function SettingsPreview() {
   )}/>;
 }
 export default definePluginApp(app => {
-  app.slots.experimental_threadAction(cleanupAction('archive'));
-  app.slots.experimental_threadAction(cleanupAction('delete'));
+  app.slots.experimental_threadAction(cleanupAction);
   app.slots.experimental_appOverlay({ id: 'workspace-cleanup', component: CleanupOverlay });
   app.slots.experimental_threadContextCardSection({
     id: 'worktrees', title: 'Worktrees', group: '2_changes_jira', order: 60, component: WorktreeCardSection,

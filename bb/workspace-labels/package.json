@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-workspace-labels",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "type": "module",
   "engines": {
     "bb": ">=0.49",
@@ -10,7 +10,8 @@
     "name": "Workspace Tools",
     "description": "Branch and worktree labels and verified workspace cleanup from thread actions.",
     "branding": {
-      "icon": "FolderGit"
+      "icon": "FolderGit",
+      "experimental_icons": { "archive-cleanup": "./icons/archive-cleanup.svg" }
     },
     "server": "./server.ts",
     "app": "./app.tsx",

@@ -40,6 +40,8 @@
 .workspace-preview-measure .workspace-preview-title-line { flex: none; }
 .workspace-preview-measure .workspace-preview-title { flex: none; overflow: visible; }
 
+[role="menuitem"]:has([data-icon="workspace-labels/archive-cleanup"]),
+[role="menuitem"] [data-icon="workspace-labels/archive-cleanup"],
 [data-sidebar-thread-trailing] button[data-thread-action="workspace-labels/archive-and-cleanup"] [data-icon-root] {
   color: light-dark(#a74615, #ff9c55);
 }
@@ -72,6 +74,7 @@
 }
 .workspace-cleanup-dialog h2 { margin: 0; font-size: 1.05rem; font-weight: 600; }
 .workspace-cleanup-dialog p { margin: 0; }
+.workspace-cleanup-consequence { display: block; margin-block-start: .75rem; }
 .workspace-cleanup-path { color: var(--muted-foreground); font-family: monospace; }
 .workspace-cleanup-list {
   margin: 0;
