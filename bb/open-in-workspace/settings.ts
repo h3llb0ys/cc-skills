@@ -28,6 +28,6 @@ export function menuChoices(values: Record<string, unknown> | undefined) {
     const id = setting.options.find(option => option === values[slot]) ?? setting.default;
     if (id === 'hidden') return [];
 
-    return [{ id, label: slot === 'editor' ? setting.label : applications[id].label }];
+    return [{ id, label: applications[id].label }];
   });
 }
