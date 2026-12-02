@@ -43,6 +43,9 @@ function Editor({ target, initial, onClose, onSaved }: {
   const rpc = useRpc<typeof rpcContract>();
   const ref = useRef<HTMLDialogElement>(null);
   const [value, setValue] = useState(initial);
+  const [name, setName] = useState(target.name);
+  const [savedName, setSavedName] = useState(target.name);
+  const isSection = target.key.startsWith('section:');
   const [defaultSize] = useState(() => getHeadingDefaultFontSize(document, target.key) ?? fontSizeDefault);
   const defaultSliderSize = Math.min(fontSizeMax, Math.max(fontSizeMin, Math.round(defaultSize)));
   const [pending, setPending] = useState(false);
@@ -65,18 +68,40 @@ function Editor({ target, initial, onClose, onSaved }: {
       setError(parsed.error.issues[0].message);
       return;
     }
+    if (!reset && isSection && !name.trim()) {
+      setError('Введите название секции.');
+      return;
+    }
     setPending(true);
     setError('');
+    let renamed = false;
     try {
-      await rpc.call('save', {
-        target: target.key,
-        appearance: reset ? null : parsed.data!,
-        ...(reset ? {} : { base: initial }),
-      });
+      if (!reset && isSection && name.trim() !== savedName) {
+        const result = await rpc.call('renameSection', {
+          target: target.key,
+          name: name.trim(),
+          expectedName: savedName,
+        });
+        setSavedName(result.name);
+        setName(result.name);
+        renamed = true;
+      }
+      const appearanceChanged = value.color !== initial.color
+        || value.icon !== initial.icon || value.emoji !== initial.emoji
+        || (value.fontSize ?? null) !== (initial.fontSize ?? null);
+      if (reset || appearanceChanged) {
+        await rpc.call('save', {
+          target: target.key,
+          appearance: reset ? null : parsed.data!,
+          ...(reset ? {} : { base: initial }),
+        });
+      }
       onSaved();
       onClose();
     } catch (cause) {
-      setError(`Не удалось сохранить: ${String(cause)}`);
+      setError(renamed
+        ? `Название сохранено. Не удалось сохранить оформление: ${String(cause)}`
+        : `Не удалось сохранить: ${String(cause)}`);
       setPending(false);
     }
   }
@@ -98,14 +123,25 @@ function Editor({ target, initial, onClose, onSaved }: {
     >
       <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <h2 id="section-style-heading">Оформление</h2>
-        <p className="section-style-name">{target.name}</p>
+        <p className="section-style-name">{savedName}</p>
         <div className="section-style-editor-body">
           <fieldset disabled={pending}>
             <legend className="sr-only">Значок и цвет заголовка</legend>
+            {isSection && (
+              <label className="section-style-section-name">
+                Название секции
+                <input
+                  value={name}
+                  onChange={event => setName(event.target.value)}
+                  aria-invalid={!name.trim()}
+                  placeholder="Название секции"
+                />
+              </label>
+            )}
             <div className="section-style-preview" style={{ color: value.color ?? 'var(--foreground)' }}>
               <span className="section-style-avatar">{value.emoji || (value.icon && <Glyph name={value.icon} />)}</span>
               <span className="section-style-preview-title" style={{ fontSize: value.fontSize ?? defaultSize }}>
-                {target.name}
+                {name}
               </span>
             </div>
             <p className="section-style-label">Цвет заголовка и значка</p>

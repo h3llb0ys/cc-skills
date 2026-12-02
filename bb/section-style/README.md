@@ -8,6 +8,11 @@ new grouping, sorting, folders, or automatic thread moves.
 
 Open a heading's actions menu → **Оформление…**. Pick one of 80 outline icons, search by Russian or English name, and choose a preset or custom color. **Сохранить** applies it;
 **Отмена** leaves it unchanged; **Сбросить** removes this heading's override.
+Sections also have a **Название секции** field. Its draft appears in the preview;
+**Сохранить** renames the section through BB and applies its appearance.
+**Отмена** discards unsaved edits; **Сбросить** resets appearance only.
+If renaming succeeds but saving appearance fails, the dialog reports the partial
+result and retry keeps the saved name.
 The same editor is available under Settings → Plugins → Section Style.
 The editor loads saved choices before allowing changes; a failed load offers Retry.
 
@@ -18,7 +23,7 @@ Existing saved choices keep BB’s original font size until you adjust the slide
 Colors affect only the label and its icon. An icon reserves 20 px inside the label;
 row heights, outer padding, vertical gaps, controls, and thread indentation stay
 as supplied by BB. With no icon, the label retains its original width. The plugin
-does not rename projects or sections. Settings follow stable IDs through renames
+does not rename projects; section names are changed only by saving the editor. Settings follow stable IDs through renames
 and sync across BB clients via plugin storage and realtime updates.
 
 ## Collapse controls

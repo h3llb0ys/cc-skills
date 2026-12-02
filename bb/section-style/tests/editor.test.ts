@@ -17,7 +17,7 @@ Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLEle
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});
 dom.window.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
 dom.window.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
-async function mount(handlers: {list:()=>unknown;save:(input:unknown)=>unknown},onClose=()=>{}) {
+async function mount(handlers: {list:()=>unknown;save:(input:unknown)=>unknown;renameSection?:(input:unknown)=>unknown},onClose=()=>{}) {
  const {createElement}=await import('react');
  const {definePluginApp}=await import('@get-bb/plugin-sdk/app');
  const {loadPluginApp,renderSlot}=await import('@get-bb/plugin-sdk/testing/app');
@@ -29,8 +29,8 @@ async function mount(handlers: {list:()=>unknown;save:(input:unknown)=>unknown},
 }
 test('editor cannot save before settings load and preserves the saved choice',async()=>{
  const {act,fireEvent,waitFor}=await import('@testing-library/react');
- let resolve!:(value:unknown)=>void;const edits:unknown[]=[];
- const slot=await mount({list:()=>new Promise(done=>{resolve=done;}),save:input=>{edits.push(input);return null;}});
+ let resolve!:(value:unknown)=>void;const edits:unknown[]=[];let closed=0;
+ const slot=await mount({list:()=>new Promise(done=>{resolve=done;}),save:input=>{edits.push(input);return null;}},()=>{closed++;});
  try {
   await slot.findByRole('status');
   assert.equal(slot.queryByRole('button',{name:'Сохранить'}),null);
@@ -38,12 +38,8 @@ test('editor cannot save before settings load and preserves the saved choice',as
   const icon=await slot.findByRole('button',{name:'rocket'});
   assert.equal(icon.getAttribute('aria-pressed'),'true');
   fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
-  await waitFor(()=>assert.equal(edits.length,1));
-  assert.deepEqual(edits[0],{
-    target:'section:sec_a',
-    appearance:{color:'#ec4899',icon:'rocket',emoji:null},
-    base:{color:'#ec4899',icon:'rocket',emoji:null},
-  });
+  await waitFor(()=>assert.equal(closed,1));
+  assert.equal(edits.length,0);
  } finally {slot.lifecycle.unmount();}
 });
 test('failed load requires retry, and no-icon preview contains no fallback icon',async()=>{
@@ -127,5 +123,66 @@ test('Enter in icon search does not submit the editor',async()=>{
   assert.equal(fireEvent.keyDown(search,{key:'Enter',code:'Enter'}),false);
   assert.equal(edits,0);
   assert.ok(slot.getByRole('button',{name:'Сохранить'}));
+ } finally {slot.lifecycle.unmount();}
+});
+test('section name previews without writes and rename-only Save does not write appearance',async()=>{
+ const {fireEvent,waitFor}=await import('@testing-library/react');
+ const calls:unknown[]=[];
+ const slot=await mount({list:()=>({}),renameSection:input=>{calls.push(input);return {name:'New section'};},save:()=>{calls.push('appearance');return null;}});
+ try {
+  const name=await slot.findByRole('textbox',{name:'Название секции'});
+  assert.equal((name as HTMLInputElement).value,'Section');
+  fireEvent.change(name,{target:{value:'  New section  '}});
+  assert.match(slot.container.querySelector('.section-style-preview-title')?.textContent??'',/New section/);
+  assert.equal(calls.length,0);
+  fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
+  await waitFor(()=>assert.equal(calls.length,1));
+  assert.deepEqual(calls,[{target:'section:sec_a',name:'New section',expectedName:'Section'}]);
+ } finally {slot.lifecycle.unmount();}
+});
+test('blank name and rename failure prevent saving appearance; cancel never renames',async()=>{
+ const {fireEvent}=await import('@testing-library/react');
+ let renames=0;let saves=0;
+ const slot=await mount({list:()=>({}),renameSection:()=>{renames++;throw new Error('Name already exists');},save:()=>{saves++;return null;}});
+ try {
+  const name=await slot.findByRole('textbox',{name:'Название секции'});
+  fireEvent.change(name,{target:{value:'   '}});
+  fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
+  assert.match((await slot.findByRole('alert')).textContent??'',/Введите название/);
+  assert.equal(renames,0);assert.equal(saves,0);
+  fireEvent.change(name,{target:{value:'Duplicate'}});
+  fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
+  await slot.findByText(/Name already exists/);
+  assert.equal(renames,1);assert.equal(saves,0);
+  fireEvent.click(slot.getByRole('button',{name:'Отмена'}));
+  assert.equal(renames,1);assert.equal(saves,0);
+ } finally {slot.lifecycle.unmount();}
+});
+test('partial save explains that name was saved and retry does not rename again',async()=>{
+ const {fireEvent,waitFor}=await import('@testing-library/react');
+ let renames=0;let saves=0;
+ const slot=await mount({list:()=>({}),renameSection:()=>{renames++;return {name:'New section'};},save:()=>{if(++saves===1)throw new Error('offline');return null;}});
+ try {
+  const name=await slot.findByRole('textbox',{name:'Название секции'});
+  fireEvent.change(name,{target:{value:'New section'}});
+  fireEvent.click(slot.getByRole('button',{name:'server'}));
+  fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
+  assert.match((await slot.findByRole('alert')).textContent??'',/Название сохранено/);
+  fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
+  await waitFor(()=>assert.equal(saves,2));
+  assert.equal(renames,1);
+ } finally {slot.lifecycle.unmount();}
+});
+test('reset affects appearance only, even with a draft section name',async()=>{
+ const {fireEvent,waitFor}=await import('@testing-library/react');
+ const saves:unknown[]=[];let renames=0;
+ const slot=await mount({list:()=>({}),renameSection:()=>{renames++;return {name:'Draft'};},save:input=>{saves.push(input);return null;}});
+ try {
+  const name=await slot.findByRole('textbox',{name:'Название секции'});
+  fireEvent.change(name,{target:{value:'Draft'}});
+  fireEvent.click(slot.getByRole('button',{name:'Сбросить'}));
+  await waitFor(()=>assert.equal(saves.length,1));
+  assert.deepEqual(saves[0],{target:'section:sec_a',appearance:null});
+  assert.equal(renames,0);
  } finally {slot.lifecycle.unmount();}
 });

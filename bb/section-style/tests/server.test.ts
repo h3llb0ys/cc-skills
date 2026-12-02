@@ -128,3 +128,56 @@ test('merges concurrent edits to different fields and rejects conflicting edits 
     );
   } finally { await harness.lifecycle.dispose(); }
 });
+test('renames sections via BB, preserves appearance and refuses stale or invalid names',async()=>{
+ let name='Original';
+ const {bb,harness}=createFakePluginHost({pluginId:'section-style',sdk:{threadSections:{
+  list:async()=>[{id:'sec_a',name,createdAt:1,updatedAt:1}],
+  update:async(input)=>{name=input.name;return {id:input.id,name,updatedThreadCount:0};},
+ }}});
+ plugin(bb);
+ try {
+  await harness.behavior.callRpc('save',{target:'section:sec_a',appearance});
+  assert.deepEqual(await harness.behavior.callRpc('renameSection',{target:'section:sec_a',name:' New ',expectedName:'Original'}),{name:'New'});
+  assert.deepEqual(await harness.behavior.callRpc('list',null),{'section:sec_a':appearance});
+  await harness.behavior.callRpc('renameSection',{target:'section:sec_a',name:'New',expectedName:'Original'});
+  assert.equal(harness.inspection.sdk.callsTo('threadSections.update').length,1);
+  await assert.rejects(()=>harness.behavior.callRpc('renameSection',{target:'section:sec_a',name:'Other',expectedName:'Original'}),/другом окне/);
+  await assert.rejects(()=>harness.behavior.callRpc('renameSection',{target:'section:missing',name:'Other',expectedName:'Original'}),/не существует/);
+  await assert.rejects(()=>harness.behavior.callRpc('renameSection',{target:'section:sec_a',name:'  ',expectedName:'New'}));
+  await assert.rejects(()=>harness.behavior.callRpc('renameSection',{target:'project:proj_a',name:'New',expectedName:'Original'}));
+  assert.equal(harness.inspection.sdk.callsTo('threadSections.update').length,1);
+ } finally {await harness.lifecycle.dispose();}
+});
+test('concurrent renames cannot both replace the same section name',async()=>{
+ let name='Original';
+ const {bb,harness}=createFakePluginHost({pluginId:'section-style',sdk:{threadSections:{
+  list:async()=>[{id:'sec_a',name,createdAt:1,updatedAt:1}],
+  update:async(input)=>{name=input.name;return {id:input.id,name,updatedThreadCount:0};},
+ }}});
+ plugin(bb);
+ try {
+  const results=await Promise.allSettled(['First','Second'].map(next=>harness.behavior.callRpc('renameSection',{target:'section:sec_a',name:next,expectedName:'Original'})));
+  assert.equal(results.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(results.filter(result=>result.status==='rejected').length,1);
+  assert.equal(name,'First');
+  assert.equal(harness.inspection.sdk.callsTo('threadSections.update').length,1);
+ } finally {await harness.lifecycle.dispose();}
+});
+test('failed BB rename does not change appearance and does not poison the operation queue',async()=>{
+ let fail=true;let name='Original';
+ const {bb,harness}=createFakePluginHost({pluginId:'section-style',sdk:{threadSections:{
+  list:async()=>[{id:'sec_a',name,createdAt:1,updatedAt:1}],
+  update:async(input)=>{if(fail)throw new Error('Name already exists');name=input.name;return {id:input.id,name,updatedThreadCount:0};},
+ }}});
+ plugin(bb);
+ try {
+  await harness.behavior.callRpc('save',{target:'section:sec_a',appearance});
+  const input={target:'section:sec_a',name:'New',expectedName:'Original'};
+  await assert.rejects(()=>harness.behavior.callRpc('renameSection',input),/already exists/);
+  assert.deepEqual(await harness.behavior.callRpc('list',null),{'section:sec_a':appearance});
+  assert.equal(name,'Original');
+  fail=false;
+  await harness.behavior.callRpc('renameSection',input);
+  assert.equal(name,'New');
+ } finally {await harness.lifecycle.dispose();}
+});

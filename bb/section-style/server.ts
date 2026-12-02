@@ -11,6 +11,14 @@ const appearancesSchema = z.record(targetSchema, appearanceSchema).refine(
 
 export const rpcContract = defineRpcContract({
   list: { input: z.null(), output: appearancesSchema, tags: () => [appearancesTag] },
+  renameSection: {
+    input: z.object({
+      target: targetSchema.refine(key => key.startsWith('section:'), 'Выберите секцию'),
+      name: z.string().trim().min(1, 'Введите название секции'),
+      expectedName: z.string(),
+    }),
+    output: z.object({ name: z.string() }),
+  },
   save: {
     input: z.object({
       target: targetSchema,
@@ -85,6 +93,12 @@ export default function plugin(bb: BbPluginApi) {
 
   let queue: Promise<unknown> = Promise.resolve();
 
+  function serialize<T>(work: () => Promise<T>): Promise<T> {
+    const job = queue.then(work);
+    queue = job.catch(() => {});
+    return job;
+  }
+
   async function read(): Promise<Record<string, Appearance>> {
     const stored = await bb.storage.kv.get('appearances');
     if (stored !== undefined && stored !== null) return decodeAppearances(stored);
@@ -108,25 +122,33 @@ export default function plugin(bb: BbPluginApi) {
       await queue;
       return read();
     },
-    save: input => {
-      const job = queue.then(async () => {
-        const rows = await read();
-        if (input.appearance) {
-          rows[input.target] = input.base !== undefined
-            ? mergeAppearance(rows[input.target] ?? emptyAppearance, input.base ?? emptyAppearance, input.appearance)
-            : input.appearance;
-        } else {
-          delete rows[input.target];
-        }
-        const next = appearancesSchema.parse(rows);
-        // A single KV write keeps additions, resets and their index atomic.
-        await bb.storage.kv.set('appearances', next);
-        bb.rpc.experimental_invalidate([appearancesTag]);
-        bb.realtime.publish('appearance-changed', {});
-        return null;
-      });
-      queue = job.catch(() => {});
-      return job;
-    },
+    renameSection: input => serialize(async () => {
+      const { target, name, expectedName } = input;
+      const id = target.slice('section:'.length);
+      const section = (await bb.sdk.threadSections.list()).find(section => section.id === id);
+      if (!section) throw new Error('Секция больше не существует.');
+      if (section.name === name) return { name: section.name };
+      if (section.name !== expectedName) {
+        throw new Error('Название изменилось в другом окне. Откройте редактор заново.');
+      }
+      const renamed = await bb.sdk.threadSections.update({ id, name });
+      return { name: renamed.name };
+    }),
+    save: input => serialize(async () => {
+      const rows = await read();
+      if (input.appearance) {
+        rows[input.target] = input.base !== undefined
+          ? mergeAppearance(rows[input.target] ?? emptyAppearance, input.base ?? emptyAppearance, input.appearance)
+          : input.appearance;
+      } else {
+        delete rows[input.target];
+      }
+      const next = appearancesSchema.parse(rows);
+      // A single KV write keeps additions, resets and their index atomic.
+      await bb.storage.kv.set('appearances', next);
+      bb.rpc.experimental_invalidate([appearancesTag]);
+      bb.realtime.publish('appearance-changed', {});
+      return null;
+    }),
   });
 }

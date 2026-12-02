@@ -268,3 +268,7 @@
 .section-style-compact-preview [data-section-style-compact-title] { display:flex; }
 .section-style-compact-preview .section-style-compact-badge[data-kind="jira"] { color:#6b9dec; }
 .section-style-compact-preview .section-style-compact-badge[data-kind="mr"] { color:var(--success); }
+
+.section-style-section-name { display:flex; flex-direction:column; gap:8px; margin-bottom:16px; font-weight:600; }
+.section-style-section-name input { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--border); border-radius:7px; padding:8px 10px; background:var(--background); color:var(--foreground); font:inherit; font-weight:400; }
+.section-style-section-name input:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }

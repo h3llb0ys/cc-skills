@@ -8,7 +8,9 @@ section heading menu → Оформление…; also available in the plugin's
 Choose from 80 outline icons with Russian/English search, pick a title color,
 and set a heading font size from 10 to 18 px. Save, cancel or reset.
 Размер по умолчанию resets only the font size.
-It does not manage thread order, grouping, indentation, names, or directories.
+Название секции edits a section name with a live preview and applies on Save.
+Reset clears appearance only; Cancel does not rename. Projects are not renamed.
+It does not manage thread order, grouping, indentation, or directories.
 It uses a content script because BB has no heading-decoration slot. For another
 sidebar provider, use that provider's own appearance controls.
 
