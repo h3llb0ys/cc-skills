@@ -7,4 +7,5 @@ export const defaults = {
   delay: delayOptions[1],
   placement: placementOptions[0],
   lineNumbers: true,
+  syntaxHighlighting: true,
 };

@@ -46,6 +46,11 @@ export default function diffPreview(bb: BbPluginApi) {
       options: [...placementOptions],
       default: defaults.placement,
     },
+    syntaxHighlighting: {
+      type: "boolean",
+      label: "Syntax highlighting in chat previews",
+      default: defaults.syntaxHighlighting,
+    },
     lineNumbers: {
       type: "boolean",
       label: "Show line numbers",

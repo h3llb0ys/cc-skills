@@ -1,13 +1,15 @@
 import { experimental_usePluginId, useSdk } from "@get-bb/plugin-sdk/app";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { filePreviewResultSchema } from "../contract";
 import type { fileExcerpt } from "../file-link";
 import { usePreviewPosition, type Anchor } from "../hooks/hover";
+import { highlightExcerpt } from "../syntax";
 
-export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
+export function FileLinkPreview({ anchor, lineNumbers, syntaxHighlighting, dismiss }: {
   anchor: Extract<Anchor, { kind: "link" }>;
   lineNumbers: boolean;
+  syntaxHighlighting: boolean;
   dismiss: () => void;
 }) {
   const sdk = useSdk();
@@ -56,6 +58,10 @@ export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
     };
   }, [sdk, pluginId, threadId, path, start, end, dismiss, visible]);
 
+  const tokens = useMemo(
+    () => syntaxHighlighting && typeof result !== "string" ? highlightExcerpt(path, result) : undefined,
+    [syntaxHighlighting, result, path],
+  );
   if (!position) return null;
   const title = start === null ? path : `${path}:${start}${end !== start ? `–${end}` : ""}`;
   return (
@@ -64,10 +70,18 @@ export function FileLinkPreview({ anchor, lineNumbers, dismiss }: {
       <div className="bb-diff-preview-content">
         {typeof result === "string"
           ? <div className="bb-diff-preview-notice" role="status">{result}</div>
-          : <pre className="bb-file-preview-lines">{result.map(line => (
+          : <pre className="bb-file-preview-lines bb-code-highlight">{result.map((line, index) => (
               <span key={line.number} className="bb-file-preview-line" data-highlighted={line.highlighted || undefined}>
                 {lineNumbers && <span className="bb-file-preview-number">{line.number}</span>}
-                {line.text}
+                {tokens?.[index]?.map((token, tokenIndex) => (
+                  <span
+                    key={tokenIndex}
+                    className={`sh__token--${token.type}`}
+                    style={token.type === "identifier" ? undefined : { color: `var(--sh-${token.type}, inherit)` }}
+                  >
+                    {token.value}
+                  </span>
+                )) ?? line.text}
               </span>
             ))}</pre>}
       </div>

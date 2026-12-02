@@ -3,7 +3,7 @@ import { definePluginApp, useBbContext, useSettings, useSidebarSplitLayout } fro
 import { FileLinkPreview } from "./components/file-link-preview";
 import { Preview } from "./components/preview";
 import { useHoveredFile } from "./hooks/hover";
-import { delayOptions, placementOptions } from "./settings";
+import { defaults, delayOptions, placementOptions } from "./settings";
 import "./app.css";
 
 function DiffPreviewOverlay() {
@@ -18,6 +18,7 @@ function DiffPreviewOverlay() {
   if (anchor.kind === "link") return <FileLinkPreview
     key={JSON.stringify([anchor.threadId, anchor.href])}
     anchor={anchor}
+    syntaxHighlighting={(values?.syntaxHighlighting ?? defaults.syntaxHighlighting) === true}
     lineNumbers={values?.lineNumbers !== false}
     dismiss={dismiss}
   />;

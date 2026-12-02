@@ -15,10 +15,11 @@ bb plugin config diff-preview set fileLinks true
 bb plugin config diff-preview set delay "500 ms"
 bb plugin config diff-preview set placement "Over the list"
 bb plugin config diff-preview set lineNumbers true
+bb plugin config diff-preview set syntaxHighlighting true
 ```
 
 The other delays are `250 ms` and `800 ms`. The other placement is `Above the list`.
 
 The preview reads patches from the bundled Git plugin for the current workspace or branch comparison. Check that Git is enabled and **Show Git changes above the composer** is on if the list is missing. Use the normal file action or the **Diff** tab for large or unavailable patches.
 
-File links in chat use the current text file on the thread’s host. A line link highlights the target in an excerpt of up to 15 lines.
+File links in chat use the current text file on the thread’s host. A line link highlights the target in an excerpt of up to 15 lines. Disable `syntaxHighlighting` to show plain text in chat previews.
