@@ -230,7 +230,7 @@ def watch_id(base, source, platform, owner, chat):
     return hashlib.sha256(identity.encode()).hexdigest()[:20]
 
 
-def resolve_channel_id(client, state):
+def resolve_channel_id(client, state, *, recent_only=False):
     if not state.get("channel_id"):
         def candidates():
             try:
@@ -238,7 +238,8 @@ def resolve_channel_id(client, state):
             except ApiError as error:
                 if error.status not in (403, 404):
                     raise
-            for post_id in state.get("seen", {}):
+            seen = state.get("seen", {})
+            for post_id in list(seen)[-3:] if recent_only else seen:
                 try:
                     yield client.api("posts/" + post_id)["channel_id"]
                 except ApiError as error:
@@ -706,12 +707,42 @@ def send_pending_push_locked(db, watch_id):
     db.commit()
 
 
+def preview(state, root, before, channel_cursor):
+    client = Client(timeout=8)
+    if state.get("kind") == "channel":
+        team, _ = client.link(state["url"], "channels")
+        channel = resolve_channel_id(client, state, recent_only=True)
+        if root:
+            candidate = client.api("posts/" + mmid(root))
+            if candidate.get("channel_id") != channel or candidate.get("root_id"):
+                raise ValueError("Сообщение не принадлежит этому каналу")
+        else:
+            if before:
+                raise ValueError("Ожидается страница канала")
+            rows, next_page = client.channel_page(channel, channel_cursor or {}, 30, collapsed=True)
+            posts = ordered(p for p in rows if p["channel_id"] == channel and not p.get("root_id") and not p.get("delete_at"))
+            return {"root": None, "posts": client.render(team, posts, preview=True), "before": None,
+                    "channel_cursor": next_page}
+    else:
+        if root:
+            raise ValueError("Выбрана подписка на ветку")
+        team, selected = client.link(state["url"], "pl")
+        anchor = client.api("posts/" + mmid(selected))
+        root = anchor.get("root_id") or anchor["id"]
+    if channel_cursor:
+        raise ValueError("Ожидается страница ветки")
+    original, posts, more = client.thread_preview(root, before)
+    rows = client.render(team, [original, *posts], preview=True)
+    return {"root": rows[0], "posts": rows[1:], "channel_cursor": None,
+            "before": {"id": posts[0]["id"], "at": posts[0]["create_at"]} if more and posts else None}
+
+
 def handle(args):
     serialized = args.action in ("pause", "resume", "enable", "finish-setup", "unwatch", "resolve", "edit")
     with ExitStack() as stack:
         if serialized:
             stack.enter_context(named_lock("watch", args.id))
-        db = stack.enter_context(closing(connect(readonly=args.action == "review")))
+        db = stack.enter_context(closing(connect(readonly=args.action in ("review", "preview"))))
         stack.enter_context(db)
         if args.action == "watch" and args.url == "list":
             rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened, last.draft, d.thread, d.seq, a.alias,
@@ -747,6 +778,13 @@ def handle(args):
                         watch["latest_summary"].update(thread=thread, seq=seq)
                 watches.append(watch)
             return watches
+        if args.action == "preview":
+            row = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
+            state = json.loads(row[0]) if row else None
+            if not state or state["platform"] != "bb" or state["chat"] != args.chat:
+                raise ValueError("Подписка не найдена в этом треде BB")
+            return preview(state, args.root, {"id": args.before, "at": args.at} if args.before else None,
+                           args.channel_cursor)
         if args.action == "find-watches":
             client = Client(timeout=10)
             if urlsplit(args.url).path.rstrip("/").split("/")[-2:-1] == ["channels"]:

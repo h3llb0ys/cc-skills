@@ -136,6 +136,12 @@ export default function mattermost(bb: BbPluginApi) {
     ),
     findWatches: ({ url }, context) => cli(["find-watches", url],
       { cancellable: true, signal: context?.experimental_signal }),
+    preview: ({ id, chat, root, before, channel_cursor }, context) => cli(
+      ["preview", id, "--chat=" + chat, ...(root ? ["--root", root] : []),
+        ...(before ? ["--before", before.id, "--at", String(before.at)] : []),
+        ...(channel_cursor ? ["--channel-cursor=" + JSON.stringify(channel_cursor)] : [])],
+      { cancellable: true, signal: context?.experimental_signal },
+    ),
     renameWatch: async ({ id, alias }) => {
       await cli(["rename-watch", id, "--alias=" + alias]);
       bb.realtime.publish("changed", {});
@@ -214,6 +220,7 @@ export default function mattermost(bb: BbPluginApi) {
     ),
     saveConnection: async input => {
       const saved = await cli(["connection", "save"], { input });
+      bb.realtime.publish("connection-changed", {});
       bb.rpc.experimental_invalidate(["connection"]);
       bb.realtime.publish("changed", {});
       return saved;

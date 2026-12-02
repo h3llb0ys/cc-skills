@@ -64,6 +64,16 @@ const card = z.object({ id: cursor, revision: cursor, headline: z.string(), body
 export type BoardCard = z.infer<typeof card>;
 const offset = z.number().int().nonnegative();
 const section = z.object({ total: z.number().int().nonnegative(), rows: z.array(card) });
+const postId = z.string().regex(/^[a-z0-9]{26}$/);
+const previewCursor = z.object({ id: postId, at: cursor });
+const channelCursor = z.object({ before: postId.nullable(), page: offset.max(1000000), last_ids: z.array(postId).max(30) });
+const previewPost = z.object({
+  id: postId, author: z.string(), message: z.string(), time: z.iso.datetime({ offset: true }), url,
+  replies: z.number().int().nonnegative().nullish(), edited: z.boolean(), reactions: z.record(z.string(), z.number().int().positive()),
+  files: z.array(z.object({ id: postId, name: z.string().nullish() })),
+});
+export type PreviewPost = z.infer<typeof previewPost>;
+export type PreviewPage = { before: z.infer<typeof previewCursor> | null; channel_cursor: z.infer<typeof channelCursor> | null };
 export const contract = defineRpcContract({
   widgetLayout: { input: z.null(), output: z.enum(widgetLayouts), tags: () => ["widget-layout"] },
   setWidgetLayout: { input: z.enum(widgetLayouts), output: z.null() },
@@ -75,6 +85,9 @@ export const contract = defineRpcContract({
   findWatches: { input: z.object({ url, revision: offset }), output: z.array(z.object({
     id, chat: thread, interval: z.number(), draft: z.boolean(), suspended: z.boolean(), setup_pending: z.boolean().optional(), ended: z.boolean().optional(),
   })) },
+  preview: { input: z.object({ id, chat: thread, root: postId.optional(), before: previewCursor.nullish(), channel_cursor: channelCursor.nullish(), revision: offset }),
+    output: z.object({ root: previewPost.nullable(), posts: z.array(previewPost).max(30), before: previewCursor.nullable(), channel_cursor: channelCursor.nullable() }),
+    tags: () => ["connection"] },
   renameWatch: { input: z.object({ id, alias: z.string().trim().max(80) }), output: z.null() },
   setHandled: { input: z.object({ id: cursor, revision: cursor, handled: z.boolean() }), output: z.null() },
   readCard: { input: z.object({ id: cursor, revision: cursor }), output: z.null() },

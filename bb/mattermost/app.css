@@ -191,3 +191,19 @@
 .mm-ui .mm-thread-target > button { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:30px; border:1px solid var(--input) }
 .mm-thread-target > button > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .mm-thread-target > button > svg { flex:none; width:14px; height:14px }
+
+.mm-reader-header button { display:inline-flex; align-items:center; gap:4px }
+.mm-reader-header [aria-disabled=true] { opacity:.45; cursor:default }
+.mm-context-item:has(.mm-context-compact) { display:grid; grid-template-columns:minmax(0, 1fr) fit-content(42%); align-items:center; column-gap:6px }
+.mm-context-compact { justify-content:flex-end }
+.mm-context-item:has(.mm-context-compact) > :nth-child(n+3) { grid-column:1/-1 }
+.mm-reader { margin:5px 0 5px 14px; padding-left:8px; border-left:1px solid var(--border); min-width:0; overflow-wrap:anywhere }
+.mm-reader-scroll { max-height:260px; overflow:auto; overscroll-behavior:contain; overflow-anchor:none }
+.mm-reader-post { padding:5px 6px }
+.mm-reader-post[data-original=true] { background:var(--muted); border-radius:5px; max-height:160px; overflow:auto }
+.mm-reader-post header { justify-content:flex-start; flex-wrap:wrap; padding:0 }
+.mm-reader-post time,.mm-reader-file { color:var(--muted-foreground) }
+.mm-reader-text { white-space:pre-wrap }
+.mm-reader-file { display:block }
+.mm-reader-reactions { display:flex; gap:4px; flex-wrap:wrap }
+.mm-reader-reactions small { background:var(--muted); border:1px solid var(--border); padding:0 4px; border-radius:4px }

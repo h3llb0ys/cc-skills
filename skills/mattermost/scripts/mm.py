@@ -25,6 +25,23 @@ def positive(value):
     return count
 
 
+def channel_cursor(value):
+    try:
+        cursor = json.loads(value)
+        if not isinstance(cursor, dict) or set(cursor) != {"before", "page", "last_ids"}:
+            raise ValueError
+        if cursor["before"] is not None:
+            mmid(cursor["before"])
+        page, ids = cursor["page"], cursor["last_ids"]
+        if type(page) is not int or not 0 <= page <= 1_000_000 or not isinstance(ids, list) or len(ids) > 30:
+            raise ValueError
+        for post_id in ids:
+            mmid(post_id)
+    except (ValueError, TypeError) as error:
+        raise argparse.ArgumentTypeError("expected a channel cursor from preview output") from error
+    return cursor
+
+
 def instant(value):
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
@@ -84,6 +101,13 @@ def parser():
     p.add_argument("--timezone", type=zone)
     p.add_argument("--until", type=instant, help="end time in ISO 8601 with offset")
     p.add_argument("--destination", choices=["chat", "shared"])
+    p = commands.add_parser("preview", help="read a page of posts for a BB subscription")
+    p.add_argument("id")
+    p.add_argument("--chat", required=True)
+    p.add_argument("--root", type=mmid)
+    p.add_argument("--before", type=mmid)
+    p.add_argument("--at", type=positive)
+    p.add_argument("--channel-cursor", type=channel_cursor)
     p = commands.add_parser("find-watches")
     p.add_argument("url")
     p = commands.add_parser("rename-watch")
@@ -142,10 +166,13 @@ def parser():
 
 def main():
     os.umask(0o077)
-    args = parser().parse_args()
+    cli = parser()
+    args = cli.parse_args()
+    if args.action == "preview" and bool(args.before) != bool(args.at):
+        cli.error("--before and --at must be used together")
     if args.action == "connection":
         result = connection(args.operation, json.load(sys.stdin) if args.operation in ("test", "save") else None)
-    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "summary-link", "board", "read-card", "set-handled", "rename-watch", "find-watches"):
+    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "summary-link", "board", "read-card", "set-handled", "rename-watch", "find-watches", "preview"):
         result = watches.handle(args)
         if args.action == "tick":
             return result

@@ -222,6 +222,19 @@ class Client:
             raise IncompletePage("Mattermost returned an incomplete thread")
         return team, root, ordered(posts.values())
 
+    def thread_preview(self, root, before):
+        params = {"perPage": 31, "direction": "up"}
+        if before:
+            params.update(fromPost=before["id"], fromCreateAt=before["at"])
+        page = self.api(f"posts/{mmid(root)}/thread", params=params)
+        original = page["posts"].get(root)
+        if not original or original.get("root_id") or original.get("delete_at"):
+            raise IncompletePage("Не удалось получить исходное сообщение ветки")
+        replies = ordered(p for p in page["posts"].values()
+                          if p.get("root_id") == root and not p.get("delete_at")
+                          and (not before or (p["create_at"], p["id"]) < (before["at"], before["id"])))
+        return original, replies[-30:], len(replies) > 30 or bool(page.get("has_next"))
+
     def channel_posts(self, url, since, limit):
         team, channel = self.channel(url)
         posts, truncated = self.posts_by_channel_id(channel["id"], since, limit)
@@ -239,8 +252,11 @@ class Client:
         posts = ordered(found.values())
         return posts[-limit:] if limit else posts, limit is not None and len(posts) > limit
 
-    def channel_page(self, channel_id, cursor, size=200):
+    def channel_page(self, channel_id, cursor, size=200, *, collapsed=False):
         params = {"per_page": size, "skipFetchThreads": "true"}
+        if collapsed:
+            params["collapsedThreads"] = "true"
+            params["collapsedThreadsExtended"] = "true"
         if cursor.get("before"):
             params["before"] = cursor["before"]
         if cursor.get("page"):
@@ -294,7 +310,7 @@ class Client:
             body["page"] += 1
         return team, list(posts.values())[:limit], len(posts) > limit
 
-    def render(self, team, posts):
+    def render(self, team, posts, *, preview=False):
         names = {}
         users = list(dict.fromkeys(p["user_id"] for p in posts if p.get("user_id")))
         if self.headers.get("X-CSRF-Token"):
@@ -307,16 +323,33 @@ class Client:
                     if error.status != 403:
                         raise
                     break
-                names.update((u["id"], u["username"]) for u in profiles)
+                names.update((u["id"], self.author_name(u, preview)) for u in profiles)
         for key in users:
             if key in names:
                 continue
             try:
-                names[key] = self.api("users/" + mmid(key))["username"]
+                names[key] = self.author_name(self.api("users/" + mmid(key)), preview)
             except ApiError as error:
                 if error.status not in (403, 404):
                     raise
-        return self.render_posts(team, posts, names, fetch_files=True)
+        rows = self.render_posts(team, posts, names, fetch_files=not preview)
+        if preview:
+            for row, post in zip(rows, posts):
+                reactions = {}
+                for reaction in (post.get("metadata") or {}).get("reactions") or []:
+                    emoji = reaction.get("emoji_name")
+                    if emoji:
+                        reactions[emoji] = reactions.get(emoji, 0) + 1
+                row.update(edited=bool(post.get("edit_at")), reactions=reactions)
+        return rows
+
+    @staticmethod
+    def author_name(profile, full):
+        if full:
+            name = " ".join(filter(None, (profile.get("first_name"), profile.get("last_name"))))
+            if name:
+                return name
+        return profile["username"]
 
     def render_posts(self, team, posts, names, *, fetch_files=False):
         files = {}

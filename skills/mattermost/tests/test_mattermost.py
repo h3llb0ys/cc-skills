@@ -34,6 +34,38 @@ class ApiTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.api = client.Client()
 
+    def test_preview_channel_cursor_rejects_bad_shapes(self):
+        for raw in ("1", "{}", '{"before":null,"page":-1,"last_ids":[]}',
+                    '{"before":null,"page":0,"last_ids":[null]}'):
+            with self.subTest(raw=raw), self.assertRaises(mm.argparse.ArgumentTypeError):
+                mm.channel_cursor(raw)
+        cursor = {"before": ROOT, "page": 1, "last_ids": [ROOT, REPLY]}
+        self.assertEqual(mm.channel_cursor(json.dumps(cursor)), cursor)
+
+    def test_preview_thread_paginates_older_replies_with_stable_tiebreak(self):
+        replies = [post(f"{i:026d}", 2000, ROOT) for i in range(33)]
+        initial = {p["id"]: p for p in [post(ROOT, 1000), *replies[2:]]}
+        older = {p["id"]: p for p in [post(ROOT, 1000), *replies[:4]]}
+        with patch.object(self.api, "api", side_effect=[{"posts": initial}, {"posts": older}]) as request:
+            root, rows, more = self.api.thread_preview(ROOT, None)
+            self.assertEqual((root["id"], len(rows), rows[0]["id"], more), (ROOT, 30, replies[3]["id"], True))
+            cursor = {"id": rows[0]["id"], "at": rows[0]["create_at"]}
+            _, rows, more = self.api.thread_preview(ROOT, cursor)
+            self.assertEqual(rows, replies[:3])
+            self.assertFalse(more)
+            self.assertEqual(request.call_args.kwargs["params"],
+                             {"perPage": 31, "direction": "up", "fromPost": cursor["id"], "fromCreateAt": 2000})
+
+    def test_preview_metadata_preserves_regular_render_author(self):
+        msg = post(ROOT, 1000)
+        msg.update(edit_at=2000, metadata={"reactions": [{"emoji_name": "wave"}, {"emoji_name": "wave"}]})
+        profile = {"id": OTHER, "username": "author", "first_name": "First", "last_name": "Last"}
+        with patch.object(self.api, "api", return_value=[profile]) as request:
+            data = self.api.render("team", [msg], preview=True)[0]
+            self.assertEqual((data["author"], data["edited"], data["reactions"]), ("First Last", True, {"wave": 2}))
+            self.assertEqual(self.api.render("team", [msg])[0]["author"], "author")
+            self.assertEqual([call.args for call in request.call_args_list], [("users/ids",), ("users/ids",)])
+
     def test_cookie_origin_and_csrf(self):
         with patch.object(self.api.opener, "open", return_value=io.BytesIO(b"{}")) as send:
             with self.assertRaises(ValueError):
@@ -243,6 +275,37 @@ class WatchTests(unittest.TestCase):
 
     def invoke(self, *args):
         return watches.handle(self.parser.parse_args(args))
+
+    def test_preview_checks_current_binding_before_network_and_does_not_touch_watch(self):
+        def record():
+            with closing(watches.connect(readonly=True)) as db:
+                return db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0]
+
+        before = record()
+        with self.assertRaisesRegex(ValueError, "не найдена в этом треде"):
+            self.invoke("preview", self.key, "--chat=other")
+        self.client.link.assert_not_called()
+        self.client.link.return_value = ("team", ROOT)
+        self.client.api.return_value = post(ROOT, 1)
+        self.client.thread_preview.return_value = (post(ROOT, 1), [post(REPLY, 2, ROOT)], True)
+        self.client.render.side_effect = lambda team, rows, **kwargs: rows
+        data = self.invoke("preview", self.key, "--chat=target")
+        self.assertEqual((data["root"]["id"], data["posts"][0]["id"], data["before"]), (ROOT, REPLY, {"id": REPLY, "at": 2}))
+        self.client.thread_preview.assert_called_once_with(ROOT, None)
+        self.assertEqual(record(), before)
+
+    def test_preview_channel_only_expands_roots_of_same_channel(self):
+        state = {"kind": "channel", "channel_id": CHANNEL, "url": "https://mm.example/team/channels/promo"}
+        self.client.link.return_value = ("team", "promo")
+        self.client.render.side_effect = lambda team, rows, **kwargs: rows
+        self.client.channel_page.return_value = ([post(ROOT, 1), post(REPLY, 2, ROOT)], {"before": ROOT})
+        page = watches.preview(state, None, None, None)
+        self.assertEqual(([p["id"] for p in page["posts"]], page["channel_cursor"]), ([ROOT], {"before": ROOT}))
+        self.client.channel_page.assert_called_once_with(CHANNEL, {}, 30, collapsed=True)
+        self.client.api.return_value = post(ROOT, 1, channel=OTHER)
+        with self.assertRaisesRegex(ValueError, "не принадлежит"):
+            watches.preview(state, ROOT, None, None)
+        self.client.thread_preview.assert_not_called()
 
     def test_find_thread_subscriptions_by_reply_and_rename(self):
         self.client.link.return_value = ("team", REPLY)
