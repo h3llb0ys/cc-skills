@@ -12,6 +12,7 @@ function watchOptions(input: WatchSettings) {
   if (input.destination) args.push("--destination", input.destination);
   if (input.push) args.push("--push=" + input.push);
   if (input.draft) args.push("--draft");
+  if (input.accent !== undefined) args.push("--accent=" + (input.accent ?? ""));
   if (input.until !== null) args.push("--until", new Date(input.until * 1000).toISOString());
   return args;
 }
@@ -142,6 +143,11 @@ export default function mattermost(bb: BbPluginApi) {
         ...(channel_cursor ? ["--channel-cursor=" + JSON.stringify(channel_cursor)] : [])],
       { cancellable: true, signal: context?.experimental_signal },
     ),
+    setWatchAccent: async ({ id, accent }) => {
+      await cli(["set-watch-accent", id, "--accent=" + (accent ?? "")]);
+      bb.realtime.publish("changed", {});
+      return null;
+    },
     renameWatch: async ({ id, alias }) => {
       await cli(["rename-watch", id, "--alias=" + alias]);
       bb.realtime.publish("changed", {});

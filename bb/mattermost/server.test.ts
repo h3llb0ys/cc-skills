@@ -22,6 +22,7 @@ db.execute("insert into watches values (?,?)",(row["id"],json.dumps(row)))
 db.commit()`;
   type Handlers = {
     list(): Promise<unknown>;
+    setWatchAccent(input: { id: string; accent: string | null }): Promise<null>;
     summaryLink(input: { id: number; chat: string }): Promise<unknown>;
     finishSetup(input: {id:string; chat:string}): Promise<null>;
     board(input: {answer:number; attention:number; resolved:number}): Promise<unknown>;
@@ -60,6 +61,10 @@ db.commit()`;
     await expect(handlers.testConnection({ url: "https://other.example", cookie: "" })).rejects.toThrow("Введите cookie");
     const read = async () => contract.list.output.parse(await handlers.list()).watches;
     expect(await read()).toMatchObject([{id,status:"answer",interval:5}]);
+    await handlers.setWatchAccent({ id, accent: "#a6a0d6" });
+    expect(await read()).toMatchObject([{ id, accent: "#a6a0d6", status: "answer", interval: 5 }]);
+    await handlers.setWatchAccent({ id, accent: null });
+    expect((await read())[0]?.accent).toBeUndefined();
     const offsets = { answer: 0, attention: 0, resolved: 0 };
     const cards = async () => contract.board.output.parse(await handlers.board(offsets)).answer.rows;
     const [card] = await cards();

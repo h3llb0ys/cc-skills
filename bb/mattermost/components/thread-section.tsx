@@ -46,8 +46,10 @@ function ThreadSubscriptions({ threadId, info }: { threadId: string; info?: bool
     {!collapsed && rows.map(w => {
       const title = watchTitle(w);
       const open = expanded.has(w.id);
+      const accent = info ? w.accent : null;
       const issue = w.paused ? "Наблюдение завершено" : watchProblem(w) || (!w.schedule ? "Без расписания" : "");
-      return <div key={w.id} className="mm-context-item" data-suspended={!!w.suspended && !w.paused}>
+      return <div key={w.id} className={info ? "mm-context-item mm-watch-accent" : "mm-context-item"}
+        style={{ borderInlineStartColor: accent ?? undefined }} data-suspended={!!w.suspended && !w.paused}>
         <div className="mm-context-title">
           {info && <button type="button" aria-expanded={open} aria-label={(open ? "Свернуть: " : "Показать переписку: ") + title}
             title={open ? "Свернуть переписку" : "Показать переписку"} onClick={() => setExpanded(active => {

@@ -25,6 +25,12 @@ def positive(value):
     return count
 
 
+def accent_color(value):
+    if value and not re.fullmatch(r"#[a-fA-F0-9]{6}", value):
+        raise argparse.ArgumentTypeError("expected a hex color #RRGGBB or an empty value")
+    return value.lower()
+
+
 def channel_cursor(value):
     try:
         cursor = json.loads(value)
@@ -101,6 +107,7 @@ def parser():
     p.add_argument("--timezone", type=zone)
     p.add_argument("--until", type=instant, help="end time in ISO 8601 with offset")
     p.add_argument("--destination", choices=["chat", "shared"])
+    p.add_argument("--accent", type=accent_color)
     p = commands.add_parser("preview", help="read a page of posts for a BB subscription")
     p.add_argument("id")
     p.add_argument("--chat", required=True)
@@ -113,6 +120,9 @@ def parser():
     p = commands.add_parser("rename-watch")
     p.add_argument("id")
     p.add_argument("--alias", required=True)
+    p = commands.add_parser("set-watch-accent")
+    p.add_argument("id")
+    p.add_argument("--accent", type=accent_color, required=True)
     p = commands.add_parser("board")
     p.add_argument("--chat", help="show actionable posts bound to this BB thread")
     for status in ("answer", "attention", "resolved"):
@@ -142,6 +152,7 @@ def parser():
         if name in ("unwatch", "pause", "resume", "check", "edit", "enable"):
             p.add_argument("--platform", choices=["bb", "orca"])
         if name == "edit":
+            p.add_argument("--accent", type=accent_color)
             p.add_argument("--destination", choices=["chat", "shared"])
             p.add_argument("--interval", type=positive, required=True)
             p.add_argument("--rule", required=True)
@@ -172,7 +183,7 @@ def main():
         cli.error("--before and --at must be used together")
     if args.action == "connection":
         result = connection(args.operation, json.load(sys.stdin) if args.operation in ("test", "save") else None)
-    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "summary-link", "board", "read-card", "set-handled", "rename-watch", "find-watches", "preview"):
+    elif args.action in ("watch", "unwatch", "enable", "pause", "resume", "finish-setup", "check", "tick", "review", "resolve", "edit", "inbox", "open-summary", "summary-link", "board", "read-card", "set-handled", "rename-watch", "set-watch-accent", "find-watches", "preview"):
         result = watches.handle(args)
         if args.action == "tick":
             return result

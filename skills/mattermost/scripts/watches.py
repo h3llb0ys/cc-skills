@@ -23,12 +23,12 @@ class ChannelUnavailable(ValueError):
     pass
 
 
-CORE_TABLES = {"watches", "channel_scan_posts", "board_cards", "board_sources", "watch_aliases"}
+CORE_TABLES = {"watches", "channel_scan_posts", "board_cards", "board_sources", "watch_aliases", "watch_accents"}
 
 
 def schema_ready(db):
     tables = {row[0] for row in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('watches', 'channel_scan_posts', 'board_cards', 'board_sources', 'watch_aliases')"
+        "SELECT name FROM sqlite_master WHERE type='table'"
     )}
     return CORE_TABLES.issubset(tables) and inbox.is_initialized(db) and board.is_initialized(db)
 
@@ -69,6 +69,7 @@ def connect(readonly=False):
         db.execute("""CREATE TABLE IF NOT EXISTS channel_scan_posts (
             watch TEXT NOT NULL, post TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(watch,post))""")
         db.execute("CREATE TABLE IF NOT EXISTS watch_aliases (watch TEXT PRIMARY KEY, alias TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS watch_accents (watch TEXT PRIMARY KEY, color TEXT NOT NULL)")
         db.commit()
     except BaseException:
         if db.in_transaction:
@@ -100,6 +101,13 @@ def initial_review_pending(state):
     # processing timestamp (or reviewed_at on older builds).
     return state.get("initial_review_pending",
                      not state.get("last_processed_at") and (not state.get("reviewed_at") or state.get("auth_notified", False)))
+
+
+def set_watch_accent(db, watch_id, accent):
+    if accent:
+        db.execute("INSERT OR REPLACE INTO watch_accents VALUES (?,?)", (watch_id, accent))
+    elif accent is not None:
+        db.execute("DELETE FROM watch_accents WHERE watch=?", (watch_id,))
 
 
 def public(state):
@@ -745,12 +753,13 @@ def handle(args):
         db = stack.enter_context(closing(connect(readonly=args.action in ("review", "preview"))))
         stack.enter_context(db)
         if args.action == "watch" and args.url == "list":
-            rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened, last.draft, d.thread, d.seq, a.alias,
+            rows = db.execute("""SELECT w.data, s.child, last.id, last.created, last.opened, last.draft, d.thread, d.seq, a.alias, c.color,
                 EXISTS(SELECT 1 FROM summary_sources older JOIN summaries h ON h.id=older.summary
                   WHERE older.watch=w.id AND h.chat=json_extract(w.data,'$.chat') AND h.platform=json_extract(w.data,'$.platform')
                     AND h.id<last.id AND h.draft!='')
                 FROM watches w
                 LEFT JOIN watch_aliases a ON a.watch=w.id
+                LEFT JOIN watch_accents c ON c.watch=w.id
                 LEFT JOIN summaries last ON last.id=(
                     SELECT ss.summary FROM summary_sources ss JOIN summaries h ON h.id=ss.summary
                     WHERE ss.watch=w.id AND h.chat=json_extract(w.data,'$.chat')
@@ -762,7 +771,7 @@ def handle(args):
                 WHERE ? IS NULL OR json_extract(w.data, '$.platform') = ?""", (args.platform, args.platform))
             watches = []
             now = time.time()
-            for data, child, summary_id, created, opened, draft, thread, seq, alias, older_drafts in rows:
+            for data, child, summary_id, created, opened, draft, thread, seq, alias, accent, older_drafts in rows:
                 watch = public(json.loads(data))
                 if ended(watch, now):
                     watch.update(paused=True, processing_pending=False)
@@ -770,6 +779,8 @@ def handle(args):
                     watch["older_drafts"] = True
                 if alias:
                     watch["alias"] = alias
+                if accent:
+                    watch["accent"] = accent
                 if child:
                     watch["summary_thread"] = child
                 if summary_id:
@@ -842,6 +853,8 @@ def handle(args):
                 raise ValueError("watch needs --platform --owner --chat --interval --rule --timezone")
             if args.platform == "bb" and not args.environment:
                 raise ValueError("Specify the BB environment on the scheduler host")
+            if args.accent is not None and args.platform != "bb":
+                raise ValueError("Цвет подписки доступен в BB")
             if args.platform == "orca" and args.destination == "shared":
                 raise ValueError("Shared summary threads require BB")
             if args.platform == "orca" and args.push:
@@ -886,6 +899,7 @@ def handle(args):
                         expected["first_review"] = args.first_review
                     if any(state.get(k, "open" if k == "first_review" else None) != v for k, v in expected.items()):
                         raise ValueError("Подписка уже создана с другими условиями. Проверь её в списке подписок.")
+                    set_watch_accent(db, state["id"], args.accent)
                     return public(state)
             else:
                 # A moved watch may still own the original ID used by its scheduler.
@@ -914,6 +928,7 @@ def handle(args):
                 state["pending_push"] = False
                 state.pop("push_problem", None)
             save(db, state["id"], state)
+            set_watch_accent(db, state["id"], args.accent if row else args.accent or "")
             return public(state)
         row = db.execute("SELECT data FROM watches WHERE id=?", (args.id,)).fetchone()
         if not row:
@@ -1041,7 +1056,14 @@ def handle(args):
             else:
                 db.execute("DELETE FROM watch_aliases WHERE watch=?", (args.id,))
             return dict(public(state), alias=alias) if alias else public(state)
+        elif args.action == "set-watch-accent":
+            if state["platform"] != "bb":
+                raise ValueError("Цвет подписки доступен в BB")
+            set_watch_accent(db, args.id, args.accent)
+            return {"accent": args.accent or None}
         elif args.action == "edit":
+            if args.accent is not None and state["platform"] != "bb":
+                raise ValueError("Цвет подписки доступен в BB")
             if ended(state, now):
                 raise ValueError("Наблюдение завершено")
             if state["platform"] == "orca":
@@ -1066,6 +1088,7 @@ def handle(args):
             restart_batch(state)
             state.update(interval=args.interval, rule=args.rule, push=args.push, draft=args.draft,
                          until=args.until, next=now, recheck=now)
+            set_watch_accent(db, args.id, args.accent)
             if not args.push:
                 state["pending_push"] = False
                 state.pop("push_problem", None)
@@ -1116,6 +1139,7 @@ def handle(args):
             db.execute("BEGIN IMMEDIATE")
             board.discard(db, args.id)
             db.execute("DELETE FROM watch_aliases WHERE watch=?", (args.id,))
+            db.execute("DELETE FROM watch_accents WHERE watch=?", (args.id,))
             db.execute("DELETE FROM channel_scan_posts WHERE watch=?", (args.id,))
             db.execute("DELETE FROM watches WHERE id=?", (args.id,))
             return {"stopped": args.id, "removed_schedule": snapshot["schedule"]}

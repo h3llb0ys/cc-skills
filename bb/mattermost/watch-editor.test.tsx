@@ -48,3 +48,29 @@ it("keeps the bound destination during loading and the user selection across sid
     await waitFor(() => expect(sdk.call).toHaveBeenLastCalledWith("edit", expect.objectContaining({ chat: "another" })));
   } finally { view.unmount(); }
 });
+
+
+it("previews and saves a subscription accent, then allows clearing it", async () => {
+  sdk.call.mockClear();
+  const watch: Watch = { id: "a".repeat(20), chat: "bound", owner: "p", url: "https://mm.example/t/pl/a",
+    interval: 5, rule: "QA", push: "blocker ", until: 1893456045, draft: false, schedule: null, timezone: "UTC",
+    kind: "thread", status: "normal", paused: false };
+  const color = "#a6a0d6";
+  const editor = (value: Watch) => <WatchEditor watch={value} close={() => {}} />;
+  const view = render(editor(watch));
+  try {
+    fireEvent.click(view.getByRole("button", { name: color }));
+    const sample = view.getByLabelText("Предпросмотр цвета подписки");
+    expect((sample.firstElementChild as HTMLElement).style.borderInlineStartColor).toBe("rgb(166, 160, 214)");
+    expect(sdk.call).not.toHaveBeenCalled();
+    view.rerender(editor({ ...watch, interval: 30, rule: "Блокеры и решения", until: null }));
+    expect((view.getByLabelText("Интервал, минуты") as HTMLInputElement).value).toBe("5");
+    fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(sdk.call).toHaveBeenLastCalledWith("setWatchAccent", { id: watch.id, accent: color }));
+    view.rerender(editor({ ...watch, accent: color }));
+    fireEvent.click(view.getByRole("button", { name: "Без цвета" }));
+    expect((sample.firstElementChild as HTMLElement).style.borderInlineStartColor).toBe("");
+    fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await waitFor(() => expect(sdk.call).toHaveBeenLastCalledWith("setWatchAccent", { id: watch.id, accent: null }));
+  } finally { view.unmount(); }
+});

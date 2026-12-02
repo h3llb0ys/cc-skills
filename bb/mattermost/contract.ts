@@ -15,6 +15,7 @@ const settings = z.object({
   interval: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   rule: z.string().trim().min(1), push: z.string().nullable(), draft: z.boolean().default(false),
   destination: z.enum(["chat", "shared"]).optional(),
+  accent: color.nullish(),
   until: z.number().int().min(0).max(253402300799).nullable(),
 });
 export type WatchSettings = z.infer<typeof settings>;
@@ -88,6 +89,7 @@ export const contract = defineRpcContract({
   preview: { input: z.object({ id, chat: thread, root: postId.optional(), before: previewCursor.nullish(), channel_cursor: channelCursor.nullish(), revision: offset }),
     output: z.object({ root: previewPost.nullable(), posts: z.array(previewPost).max(30), before: previewCursor.nullable(), channel_cursor: channelCursor.nullable() }),
     tags: () => ["connection"] },
+  setWatchAccent: { input: z.object({ id, accent: color.nullable() }), output: z.null() },
   renameWatch: { input: z.object({ id, alias: z.string().trim().max(80) }), output: z.null() },
   setHandled: { input: z.object({ id: cursor, revision: cursor, handled: z.boolean() }), output: z.null() },
   readCard: { input: z.object({ id: cursor, revision: cursor }), output: z.null() },

@@ -1,11 +1,15 @@
 import React from 'react';
 
-const swatches = ['#808080', '#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#8b5cf6', '#ec4899'];
+const swatches = [
+  '#808080', '#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#8b5cf6', '#ec4899',
+  '#a6a0d6', '#7faa9d', '#87aecb', '#c99cb1',
+];
 
 type Props = {
   color: string | null;
   onChange: (color: string | null) => void;
   customColorLabel?: string;
+  resetLabel?: string;
   commitCustomColor?: boolean;
 };
 
@@ -44,12 +48,13 @@ export function ColorPalette({
   onChange,
   customColorLabel = 'Произвольный цвет',
   commitCustomColor = false,
+  resetLabel = 'По умолчанию',
 }: Props) {
   const pickerColor = color ?? swatches[0];
 
   return <div className="cc-color-palette">
     <button className="cc-color-palette-default" type="button" aria-pressed={color === null}
-      onClick={() => onChange(null)}>По умолчанию</button>
+      onClick={() => onChange(null)}>{resetLabel}</button>
     {swatches.map(swatch => (
       <button key={swatch} className="cc-color-palette-swatch" type="button" aria-label={swatch}
         aria-pressed={color?.toLowerCase() === swatch} style={{ backgroundColor: swatch }}

@@ -99,10 +99,10 @@ it("filters only active subscriptions waiting for the owner and displays aliases
 it("lazily reads multiple subscriptions and can compact each row or the entire block", async () => {
   const app = await loadPluginApp(() => import("./app"));
   const threadId = "target";
-  const watch: Watch = { id: "a".repeat(20), chat: threadId, owner: "p", title: "Ветка A",
+  const watch: Watch = { id: "a".repeat(20), chat: threadId, owner: "p", title: "Ветка A", accent: "#a6a0d6",
     kind: "thread", url: "https://mm.example/team/pl/" + "a".repeat(26), interval: 5, rule: "QA",
     draft: false, timezone: "UTC", status: "normal", until: null, push: null, schedule: null, paused: false };
-  const second = { ...watch, id: "b".repeat(20), title: "Ветка B" };
+  const second = { ...watch, id: "b".repeat(20), title: "Ветка B", accent: null };
   const original = { id: "a".repeat(26), author: "Виктория", time: "2026-12-02T17:20:00Z",
     message: "Исходный пост", url: watch.url, edited: false, files: [], reactions: {} };
   const reply = { ...original, id: "b".repeat(26), message: "Последний ответ", edited: true, reactions: { wave: 1 } };
@@ -122,8 +122,13 @@ it("lazily reads multiple subscriptions and can compact each row or the entire b
   try {
     const first = await view.findByRole("button", { name: "Показать переписку: Ветка A" });
     expect(view.inspection.rpcCalls.some(call => call.method === "preview")).toBe(false);
+    const row = first.closest(".mm-context-item");
+    expect(row?.classList.contains("mm-watch-accent")).toBe(true);
+    expect((row as HTMLElement).style.borderInlineStartColor).toBe("rgb(166, 160, 214)");
+    expect(Array.from(view.container.querySelectorAll<HTMLElement>(".mm-watch-accent"), item => item.style.borderInlineStartColor))
+      .toEqual(["rgb(166, 160, 214)", ""]);
     fireEvent.click(first);
-    await view.findByText("Исходный пост");
+    expect(row?.contains(await view.findByText("Исходный пост"))).toBe(true);
     fireEvent.click(view.getByRole("button", { name: "Загрузить предыдущие" }));
     await view.findByText("Ранний ответ");
     expect(view.getByText("Изменено")).toBeTruthy();

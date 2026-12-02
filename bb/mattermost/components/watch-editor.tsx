@@ -1,9 +1,10 @@
+import { ColorPalette } from "../../shared-ui/color-palette";
 import { ThreadPicker } from "../../shared-ui/thread-picker";
 import { threadIdentity, type PickerThread } from "../../shared-ui/thread-tree";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { experimental_Icon as Icon, experimental_useRpcQuery, experimental_useSidebarThreads, useBbNavigate, useSdk, useBbContext, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { activeSummaryThread } from "./watch-action";
-import { contract, type Watch, type WatchSettings } from "../contract";
+import { contract, watchTitle, type Watch, type WatchSettings } from "../contract";
 
 function canReceive(thread: PickerThread) {
   return !thread.isArchived && !thread.isHidden && !!thread.environment?.id;
@@ -32,12 +33,13 @@ function SharedDestination({ chat, title }: { chat: string; title: string }) {
 }
 
 export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadId?: string; close(): void }) {
+  const initial = useRef(watch).current;
   const rpc = useRpc<typeof contract>();
   const nav = useBbNavigate();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const { projects = [], status, threads } = experimental_useSidebarThreads();
-  const currentChat = watch?.chat || threadId;
+  const currentChat = initial?.chat || threadId;
   const context = useBbContext();
   const targets = threads.filter(canReceive);
   const [choosingThread, setChoosingThread] = useState(false);
@@ -60,6 +62,8 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
   const duplicate = existing.some(item => item.chat === chat && (item.ended || !item.setup_pending));
   const [until, setUntil] = useState(localDate(watch?.until ?? null));
   const [push, setPush] = useState(watch?.push ?? "");
+  const [accentDraft, setAccent] = useState<string | null>();
+  const accent = accentDraft === undefined ? watch?.accent ?? null : accentDraft;
   useEffect(() => {
     const url = source.trim();
     const timer = window.setTimeout(() => setLookupUrl(/^https:\/\//i.test(url) && URL.canParse(url) ? url : ""), 350);
@@ -75,10 +79,15 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
     setSaving(true);
     try {
       const settings: WatchSettings = { interval: Number(data.get("interval")), rule: String(data.get("rule")),
-        destination,
-        push: String(data.get("push")).trim() || null, draft: data.has("draft"),
-        until: end ? Math.floor(new Date(end).getTime() / 1000) : null };
-      if (watch) await rpc.call("edit", { ...settings, id: watch.id, ...(chat !== watch.chat && { chat }) });
+        destination, ...(accentDraft !== undefined && { accent: accentDraft }),
+        push: initial && push === (initial.push ?? "") ? initial.push : push.trim() || null, draft: data.has("draft"),
+        until: initial && end === localDate(initial.until) ? initial.until : end ? Math.floor(new Date(end).getTime() / 1000) : null };
+      const colorOnly = initial && accentDraft !== undefined && chat === initial.chat
+        && destination === (initial.destination ?? "chat") && settings.interval === initial.interval
+        && settings.rule === initial.rule && settings.draft === initial.draft
+        && push === (initial.push ?? "") && end === localDate(initial.until);
+      if (watch && colorOnly) await rpc.call("setWatchAccent", { id: watch.id, accent: accentDraft });
+      else if (watch) await rpc.call("edit", { ...settings, id: watch.id, ...(chat !== initial?.chat && { chat }) });
       else await rpc.call("create", { ...settings, url: String(data.get("url")).trim(),
         chat, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
       close();
@@ -96,7 +105,7 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
         </div>)}
         {duplicate && <small>Выбери другой тред BB, чтобы добавить получателя.</small>}
       </section>}
-      <label>Интервал, минуты<input name="interval" type="number" min="1" required defaultValue={watch?.interval ?? 10} /></label>
+      <label>Интервал, минуты<input name="interval" type="number" min="1" required defaultValue={initial?.interval ?? 10} /></label>
       <div className="wide mm-thread-target">
         <span id={targetLabel}>Куда присылать</span>
         <button type="button" aria-labelledby={targetLabel} aria-describedby={targetLabel + "-value"} aria-haspopup="dialog" aria-expanded={choosingThread}
@@ -122,7 +131,16 @@ export function WatchEditor({ watch, threadId, close }: { watch?: Watch; threadI
       </select></label>
       {presets.includes(rule) ? <input type="hidden" name="rule" value={rule} /> :
         <label className="wide">Полное правило<textarea required name="rule" value={rule} onChange={e => setRule(e.target.value)} /></label>}
-      <label className="mm-check wide"><input type="checkbox" name="draft" defaultChecked={watch?.draft} />Готовить черновик ответа</label>
+      <label className="mm-check wide"><input type="checkbox" name="draft" defaultChecked={initial?.draft} />Готовить черновик ответа</label>
+      <div className="wide mm-accent-field" role="group" aria-label="Цвет подписки">
+        <span>Цвет подписки</span>
+        <ColorPalette color={accent} onChange={setAccent} resetLabel="Без цвета" />
+        <div className="mm-accent-preview" aria-label="Предпросмотр цвета подписки">
+          <div className="mm-watch-accent" style={{ borderInlineStartColor: accent ?? undefined }}>
+            {watch?.kind === "channel" ? "#" : "↳"} {watch ? watchTitle(watch) : "Новая подписка"}
+          </div>
+        </div>
+      </div>
       <details className="wide mm-advanced">
         <summary>Дополнительно <small>· {until ? "До " + until.replace("T", " ") : "Без срока"} · {push.trim() ? "Push: " + push.trim() : "Push выключен"}</small></summary>
         <label>Следить до (местное время)<input type="datetime-local" name="until" value={until} onChange={e => setUntil(e.target.value)} /></label>

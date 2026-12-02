@@ -307,6 +307,30 @@ class WatchTests(unittest.TestCase):
             watches.preview(state, ROOT, None, None)
         self.client.thread_preview.assert_not_called()
 
+    def test_watch_accent_is_cosmetic_and_explicitly_resettable(self):
+        def record():
+            with closing(watches.connect(readonly=True)) as db:
+                return db.execute("SELECT data FROM watches WHERE id=?", (self.key,)).fetchone()[0]
+
+        before = record()
+        self.invoke("set-watch-accent", self.key, "--accent=#A6A0D6")
+        self.assertEqual(self.invoke("watch", "list")[0]["accent"], "#a6a0d6")
+        self.assertEqual(record(), before)
+        self.calls.assert_not_called()
+
+        self.invoke("edit", self.key, "--interval=7", "--rule=wait for QA", "--push=blocker")
+        self.assertEqual(self.invoke("watch", "list")[0]["accent"], "#a6a0d6")
+        after = record()
+        self.invoke("set-watch-accent", self.key, "--accent=")
+        self.assertNotIn("accent", self.invoke("watch", "list")[0])
+        self.assertEqual(record(), after)
+
+    def test_watch_can_be_created_with_an_accent(self):
+        result = self.invoke(*self.options, "--chat=another", "--new", "--accent=#7faa9d")
+        row = next(row for row in self.invoke("watch", "list") if row["id"] == result["id"])
+        self.assertEqual(row["accent"], "#7faa9d")
+        self.assertNotIn("accent", next(row for row in self.invoke("watch", "list") if row["id"] == self.key))
+
     def test_find_thread_subscriptions_by_reply_and_rename(self):
         self.client.link.return_value = ("team", REPLY)
         self.client.api.return_value = {"id": REPLY, "root_id": ROOT}

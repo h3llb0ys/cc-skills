@@ -207,3 +207,8 @@
 .mm-reader-file { display:block }
 .mm-reader-reactions { display:flex; gap:4px; flex-wrap:wrap }
 .mm-reader-reactions small { background:var(--muted); border:1px solid var(--border); padding:0 4px; border-radius:4px }
+
+.mm-watch-accent { border-inline-start:2px solid transparent; padding-inline-start:8px }
+.mm-accent-field { display:grid; gap:5px; font-size:12px }
+.mm-accent-preview { min-width:0; padding:5px; border-radius:5px; background:var(--muted) }
+.mm-accent-preview > div { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
