@@ -8,7 +8,7 @@ new grouping, sorting, folders, or automatic thread moves.
 
 Open a heading's actions menu → **Оформление…**. Pick one of 80 outline icons, search by Russian or English name, and choose a preset or custom color. **Сохранить** applies it;
 **Отмена** leaves it unchanged; **Сбросить** removes this heading's override.
-Sections also have a **Название секции** field. Its draft appears in the preview;
+The colored section name beside its icon is editable directly in the preview;
 **Сохранить** renames the section through BB and applies its appearance.
 **Отмена** discards unsaved edits; **Сбросить** resets appearance only.
 If renaming succeeds but saving appearance fails, the dialog reports the partial

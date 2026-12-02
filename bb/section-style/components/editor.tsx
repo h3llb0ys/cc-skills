@@ -123,26 +123,26 @@ function Editor({ target, initial, onClose, onSaved }: {
     >
       <form onSubmit={event => { event.preventDefault(); void save(); }}>
         <h2 id="section-style-heading">Оформление</h2>
-        <p className="section-style-name">{savedName}</p>
         <div className="section-style-editor-body">
           <fieldset disabled={pending}>
             <legend className="sr-only">Значок и цвет заголовка</legend>
-            {isSection && (
-              <label className="section-style-section-name">
-                Название секции
-                <input
-                  value={name}
-                  onChange={event => setName(event.target.value)}
-                  aria-invalid={!name.trim()}
-                  placeholder="Название секции"
-                />
-              </label>
-            )}
             <div className="section-style-preview" style={{ color: value.color ?? 'var(--foreground)' }}>
               <span className="section-style-avatar">{value.emoji || (value.icon && <Glyph name={value.icon} />)}</span>
-              <span className="section-style-preview-title" style={{ fontSize: value.fontSize ?? defaultSize }}>
-                {name}
-              </span>
+              {isSection ? (
+                <input
+                  className="section-style-preview-title section-style-title-input"
+                  style={{ fontSize: value.fontSize ?? defaultSize }}
+                  aria-label="Название секции"
+                  aria-invalid={!name.trim()}
+                  placeholder="Название секции"
+                  value={name}
+                  onChange={event => setName(event.target.value)}
+                />
+              ) : (
+                <span className="section-style-preview-title" style={{ fontSize: value.fontSize ?? defaultSize }}>
+                  {name}
+                </span>
+              )}
             </div>
             <p className="section-style-label">Цвет заголовка и значка</p>
             <ColorPalette color={value.color} onChange={color => setValue(current => ({ ...current, color }))} />

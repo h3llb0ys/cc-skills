@@ -133,7 +133,11 @@ test('section name previews without writes and rename-only Save does not write a
   const name=await slot.findByRole('textbox',{name:'Название секции'});
   assert.equal((name as HTMLInputElement).value,'Section');
   fireEvent.change(name,{target:{value:'  New section  '}});
-  assert.match(slot.container.querySelector('.section-style-preview-title')?.textContent??'',/New section/);
+  assert.equal(slot.container.querySelector('.section-style-preview-title'),name);
+  assert.match((name as HTMLInputElement).value,/New section/);
+  assert.equal(slot.queryAllByRole('textbox',{name:'Название секции'}).length,1);
+  assert.equal(slot.container.querySelector('.section-style-section-name'),null);
+  assert.equal(slot.container.querySelector('.section-style-name'),null);
   assert.equal(calls.length,0);
   fireEvent.click(slot.getByRole('button',{name:'Сохранить'}));
   await waitFor(()=>assert.equal(calls.length,1));
