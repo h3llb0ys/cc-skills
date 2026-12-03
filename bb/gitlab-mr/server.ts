@@ -1,5 +1,6 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   hostname,
@@ -110,7 +111,7 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   async function save(threadId: string, current: Snapshot, previous: Snapshot) {
-    if (JSON.stringify(current) === JSON.stringify(previous)) return;
+    if (isDeepStrictEqual(current, previous)) return;
     await bb.sdk.threads.updatePluginMetadata({ threadId, set: { mergeRequests: current } });
     bb.rpc.experimental_invalidate([snapshotTag(threadId)]);
   }
@@ -213,10 +214,9 @@ export default function plugin(bb: BbPluginApi) {
       signal.throwIfAborted();
       const current = await read(threadId);
       const next: Snapshot = {
-        ...current,
-        active: discovered.active,
+        links: current.links,
         candidates: [],
-        candidatesCheckout: undefined,
+        active: discovered.active,
         notice: discovered.notice,
       };
       if (discovered.candidates.length === 1) {
@@ -229,7 +229,7 @@ export default function plugin(bb: BbPluginApi) {
           const known = current.links.find(link => mrKey(link) === mrKey(candidate));
           next.links = [
             ...current.links.filter(link => mrKey(link) !== mrKey(candidate)),
-            { ...(known ?? candidate), hostId: candidate.hostId, stale: false },
+            { ...(known ?? { ...candidate, stale: false }), hostId: candidate.hostId },
           ];
         } else {
           next.active = null;
@@ -319,12 +319,8 @@ export default function plugin(bb: BbPluginApi) {
           ...current.links.filter(link => mrKey(link) !== mrKey(details)),
           { ...details, hostId, stale: false },
         ];
-        await save(threadId, {
-          ...current,
-          candidates: [],
-          candidatesCheckout: undefined,
-          links: nextLinks,
-        }, current);
+        const { active, notice } = current;
+        await save(threadId, { links: nextLinks, candidates: [], active, notice }, current);
         return true;
       });
     },

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { z } from 'zod';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { mrKey, mrUrl, rpc, type MergeRequest, type Snapshot } from '../contract';
 import { presentation } from '../presentation';
 import plugin from '../server';
 
+const metadataSchema = z.record(z.string(), z.json());
 const threadId = 'thr_test';
 const repo = { hostname: 'gitlab.example.com', project: 'group/repo', projectId: 42 };
 const first: MergeRequest = {
@@ -18,6 +20,7 @@ const second: MergeRequest = {
 
 function fixture() {
   let value: Snapshot | undefined;
+  let metadataWrites = 0;
   let discoveryReads = 0;
   let detailReads = 0;
   let readSnapshots!: (input: { keys: string[] }) => Promise<Record<string, Snapshot>>;
@@ -36,6 +39,7 @@ function fixture() {
     onDetails: undefined as (() => Promise<void> | void) | undefined,
     details,
     current: () => value,
+    metadataWrites: () => metadataWrites,
     snapshot: (keys: string[]) => readSnapshots({ keys }),
     batches,
     requests: () => [discoveryReads, detailReads],
@@ -84,7 +88,11 @@ function fixture() {
           return { threads };
         },
         getPluginMetadata: async () => ({ mergeRequests: value }),
-        updatePluginMetadata: async ({ set }: { set: { mergeRequests: Snapshot } }) => { value = set.mergeRequests; },
+        updatePluginMetadata: async ({ set }: { set: { mergeRequests: Snapshot } }) => {
+          metadataSchema.parse(set);
+          metadataWrites++;
+          value = set.mergeRequests;
+        },
         get: async () => ({ environmentId: 'env_test' }),
       },
       environments: { get: async () => ({ hostId: 'host_test', path: '/checkout' }) },
@@ -133,6 +141,30 @@ test('links the new branch and retains the prior merged MR', async () => {
   }
 });
 
+test('keeps a saved link stale until current GitLab details arrive', async () => {
+  const env = fixture();
+  let leave = env.enter();
+  try {
+    await eventually(() => assert.equal(env.current()?.links[0]?.stale, false));
+    await leave();
+
+    env.details.delete(mrKey(first));
+    leave = env.enter();
+    await eventually(() => assert.equal(env.current()?.links[0]?.stale, true));
+    await leave();
+
+    let staleBeforeDetails: boolean | undefined;
+    env.onDetails = () => { staleBeforeDetails = env.current()?.links[0]?.stale; };
+    env.details.set(mrKey(first), { ...first, pipeline: 'passed' });
+    leave = env.enter();
+    await eventually(() => assert.equal(env.current()?.links[0]?.pipeline, 'passed'));
+    assert.equal(staleBeforeDetails, true);
+    assert.equal(env.current()?.links[0]?.stale, false);
+  } finally {
+    await leave();
+  }
+});
+
 test('requires a choice when the current branch has multiple open MRs', async () => {
   const env = fixture();
   const alternative = { ...second, branch: first.branch, target: 'release' };
@@ -145,6 +177,23 @@ test('requires a choice when the current branch has multiple open MRs', async ()
     assert.equal(await env.choose(alternative), true);
     assert.deepEqual(env.current()?.links.map(mr => mr.iid), [13]);
     assert.deepEqual(env.current()?.candidates, []);
+    assert.ok(!Object.hasOwn(env.current()!, 'candidatesCheckout'));
+  } finally {
+    await leave();
+  }
+});
+
+test('does not rewrite unchanged candidates on the next refresh', async () => {
+  const env = fixture();
+  env.candidates = [first, { ...second, branch: first.branch }];
+  let leave = env.enter();
+  try {
+    await eventually(() => assert.equal(env.current()?.candidates.length, 2));
+    await leave();
+
+    leave = env.enter();
+    await eventually(() => assert.equal(env.requests()[0], 2));
+    assert.equal(env.metadataWrites(), 1);
   } finally {
     await leave();
   }
