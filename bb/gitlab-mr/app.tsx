@@ -9,6 +9,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import { mrKey, mrUrl, rpc } from './contract';
 import { orderedLinks, presentation } from './presentation';
+import { Pipeline } from './pipeline';
 import { SidebarBadges } from './sidebar';
 import './app.css';
 
@@ -47,13 +48,17 @@ function MergeRequests({ threadId }: { threadId: string }) {
     <ul className="gitlab-mr-list">
       {links.map(link => {
         const status = presentation(link);
-        return <li key={mrKey(link)} className="gitlab-mr-row">
-          <Icon name="GitPullRequest" className="gitlab-mr-glyph" />
-          <UrlLink href={mrUrl(link)} className="gitlab-mr-link" title={`${link.title} · ${link.branch} → ${link.target}`}>
-            <span className="gitlab-mr-number">!{link.iid}</span>
-            <span className="gitlab-mr-title">{link.title}</span>
-          </UrlLink>
-          <span className={`gitlab-mr-status gitlab-mr-${status.color}`} title={status.detail}>{status.label}</span>
+        return <li key={mrKey(link)}>
+          <div className="gitlab-mr-row">
+            <Icon name="GitPullRequest" className="gitlab-mr-glyph" />
+            <UrlLink href={mrUrl(link)} className="gitlab-mr-link" title={`${link.title} · ${link.branch} → ${link.target}`}>
+              <span className="gitlab-mr-number">!{link.iid}</span>
+              <span className="gitlab-mr-title">{link.title}</span>
+            </UrlLink>
+            <span className={`gitlab-mr-status gitlab-mr-${status.color}`} title={status.detail}>{status.label}</span>
+          </div>
+          {link.headPipeline && !link.stale && <Pipeline key={link.headPipeline.id}
+            threadId={threadId} mr={link} pipeline={link.headPipeline} />}
         </li>;
       })}
     </ul>

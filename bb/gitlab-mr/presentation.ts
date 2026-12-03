@@ -1,6 +1,6 @@
 import type { MergeRequest, Snapshot } from './contract';
 
-const pipelineStatus = {
+export const pipelineStatus = {
   passed: { color: 'green', label: 'Passed', detail: 'Пайплайн прошёл.' },
   warning: { color: 'orange', label: 'Warning', detail: 'Пайплайн прошёл с предупреждениями.' },
   failed: { color: 'red', label: 'Failed', detail: 'Пайплайн упал.' },

@@ -1,10 +1,12 @@
-import type { BbPluginApi } from '@get-bb/plugin-sdk';
+import { experimental_PluginRpcRefusal, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   hostname,
   mrKey,
+  pipelineTag,
+  type PipelineRequest,
   rpc,
   snapshot,
   snapshotTag,
@@ -283,6 +285,20 @@ export default function plugin(bb: BbPluginApi) {
       });
       await save(threadId, { ...current, links: mergedLinks }, current);
     });
+    if (linksToRefresh.some(link => link.headPipeline)) bb.rpc.experimental_invalidate([pipelineTag(threadId)]);
+  }
+
+  async function resolvePipeline({ threadId, key, pipelineId }: PipelineRequest, rpcSignal: AbortSignal) {
+    const signal = AbortSignal.any([rpcSignal, hostsChanged.signal]);
+    const current = await read(threadId);
+    const link = current.links.find(item => mrKey(item) === key);
+    if (!link || link.stale || link.headPipeline?.id !== pipelineId ||
+        !hostList((await settings.get()).gitlabHosts).includes(link.hostname)) {
+      throw new experimental_PluginRpcRefusal({ code: 'not_found', message: 'Пайплайн MR недоступен.' });
+    }
+    const { hostname, project, projectId, iid, hostId, headPipeline } = link;
+    signal.throwIfAborted();
+    return { args: { mr: { hostname, project, projectId, iid }, pipeline: headPipeline }, options: { hostId, signal } };
   }
 
   bb.rpc.register(rpc, {
@@ -300,6 +316,18 @@ export default function plugin(bb: BbPluginApi) {
       return Object.fromEntries(keys.map(threadId => [threadId, byThread.get(threadId) ?? empty()]));
     },
     watch: ({ keys }) => Object.fromEntries(keys.map(threadId => [threadId, true as const])),
+    async pipelineStages(input, { experimental_signal: signal }) {
+      const { args, options } = await resolvePipeline(input, signal);
+      return host.call('pipelineStages', args, options);
+    },
+    async pipelineJobs(input, { experimental_signal: signal }) {
+      const { args, options } = await resolvePipeline(input, signal);
+      return host.call('pipelineJobs', args, options);
+    },
+    async jobTrace(input, { experimental_signal: signal }) {
+      const { args, options } = await resolvePipeline(input, signal);
+      return host.call('jobTrace', { ...args, jobId: input.jobId }, options);
+    },
     choose: async ({ threadId, key }, { experimental_signal: signal }) => {
       const initial = await read(threadId);
       const selected = initial.candidates.find(candidate => mrKey(candidate) === key);
