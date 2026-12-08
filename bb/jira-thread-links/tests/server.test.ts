@@ -2,6 +2,138 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server';
+
+test('Jira issue status reaches the cached left links, right binding view and fallback catalog', async () => {
+ const instance = 'https://jira.example/jira';
+ const workflowStatus = { id:'900', name:'Awaiting product', category:'indeterminate' };
+ const issue = { key:'AFT-1', summary:'Task', url:`${instance}/browse/AFT-1` };
+ const {bb,harness} = createFakePluginHost({
+   pluginId:'jira-thread-links',
+   sdk:{
+     threads:{get:async ({threadId})=>makeThreadResponse({id:threadId})},
+     plugins:{
+       getSettings:async()=>({values:{baseUrl:instance}}),
+       callRpc:async ({method})=>{
+         if (method !== 'issue') throw new Error('RPC missing on installed Jira Boards');
+         return {
+           issue:{...issue,status:workflowStatus.name,statusId:workflowStatus.id},
+           fields:{status:{statusCategory:{key:workflowStatus.category}}},
+         };
+       },
+     },
+   },
+ });
+ plugin(bb);
+ try {
+   await bb.storage.kv.set('binding:thr_test',{keys:['AFT-1'],revision:1,reason:'test',updatedAt:1,instance});
+   await bb.storage.kv.set(`issue:${instance}:AFT-1`,{issue,checkedAt:Date.now(),instance});
+   const list = await harness.behavior.callRpc('list',{threadIds:['thr_test']}) as Record<string,{issues:unknown[]}>;
+   assert.deepEqual(list.thr_test.issues,[{...issue,workflowStatus}]);
+   assert.deepEqual(await harness.behavior.callRpc('sidebarLinks',{threadIds:['thr_test']}),{thr_test:[{...issue,workflowStatus}]});
+   assert.deepEqual(await harness.behavior.callRpc('workflowStatuses',null),{instance,statuses:[workflowStatus],complete:false});
+ } finally { await harness.lifecycle.dispose(); }
+});
+
+test('left sidebar returns cached links before refreshing a shared status in the background', async () => {
+ const instance = 'https://jira.example';
+ const issue = {key:'AFT-1',summary:'Task',url:`${instance}/browse/AFT-1`};
+ let calls = 0;
+ let release!: () => void;
+ const response = new Promise<void>(resolve => { release = resolve; });
+ const {bb,harness} = createFakePluginHost({
+   pluginId:'jira-thread-links',
+   sdk:{plugins:{
+     getSettings:async()=>({values:{baseUrl:instance}}),
+     callRpc:async ()=>{
+       calls++;
+       await response;
+       return {issue:{...issue,status:'Shipped',statusId:'8'}};
+     },
+   }},
+ });
+ plugin(bb);
+ try {
+   const binding = {keys:['AFT-1'],revision:1,reason:'test',updatedAt:1,instance};
+   await bb.storage.kv.set('binding:thr_one',binding);
+   await bb.storage.kv.set('binding:thr_two',binding);
+   await bb.storage.kv.set(`issue:${instance}:AFT-1`,{issue,checkedAt:Date.now(),instance});
+   const read = () => harness.behavior.callRpc('sidebarLinks',{threadIds:['thr_one','thr_two'],refreshStatuses:true});
+   assert.deepEqual(await read(),{thr_one:[issue],thr_two:[issue]});
+   await read();
+   release();
+   const updated = {...issue,workflowStatus:{id:'8',name:'Shipped'}};
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.deepEqual(await read(),{thr_one:[updated],thr_two:[updated]});
+   assert.equal(calls, 1);
+ } finally { release(); await harness.lifecycle.dispose(); }
+});
+
+test('manual refresh updates shared badges even if another issue fails', async () => {
+ const instance = 'https://jira.example';
+ const {bb,harness} = createFakePluginHost({
+   pluginId:'jira-thread-links',
+   sdk:{threads:{get:async ({threadId})=>makeThreadResponse({id:threadId})},plugins:{
+     getSettings:async()=>({values:{baseUrl:instance}}),
+     callRpc:async ({input})=>{
+       const {key} = input as {key:string};
+       if (key === 'AFT-2') throw new Error('Jira issue unavailable');
+       return {issue:{key,summary:'Task',url:`${instance}/browse/${key}`,status:'Shipped',statusId:'8'}};
+     },
+   }},
+ });
+ plugin(bb);
+ try {
+   const binding = {revision:1,reason:'test',updatedAt:1,instance};
+   await bb.storage.kv.set('binding:thr_one',{...binding,keys:['AFT-1','AFT-2']});
+   await bb.storage.kv.set('binding:thr_two',{...binding,keys:['AFT-1']});
+   const refreshed = await harness.behavior.callRpc('refresh',{threadId:'thr_one'}) as { refreshError:string; issues:unknown[] };
+   assert.match(refreshed.refreshError,/Jira issue unavailable/);
+   assert.equal(refreshed.issues.length,1);
+   assert.deepEqual(harness.inspection.realtimeSignals,[{channel:'sidebar-status-refreshed',payload:{}}]);
+   const links = await harness.behavior.callRpc('sidebarLinks',{threadIds:['thr_two']});
+   assert.deepEqual(links,{thr_two:[{
+     key:'AFT-1',summary:'Task',url:`${instance}/browse/AFT-1`,workflowStatus:{id:'8',name:'Shipped'},
+   }]});
+ } finally { await harness.lifecycle.dispose(); }
+});
+
+test('background sidebar refresh drains every scheduled key with at most three Jira requests at once', async () => {
+ const instance = 'https://jira.example';
+ const threads = Array.from({length:101}, (_, index) => ({id:`thr_${index}`, key:`AFT-${index+1}`}));
+ let active = 0;
+ let peak = 0;
+ let calls = 0;
+ const {bb,harness} = createFakePluginHost({
+   pluginId:'jira-thread-links',
+   sdk:{plugins:{
+     getSettings:async()=>({values:{baseUrl:instance}}),
+     callRpc:async ({input})=>{
+       const {key} = input as {key:string};
+       calls++;
+       peak = Math.max(peak, ++active);
+       await new Promise(resolve=>setImmediate(resolve));
+       active--;
+       return {issue:{key,summary:'Task',url:`${instance}/browse/${key}`,status:'Shipped',statusId:'8'}};
+     },
+   }},
+ });
+ plugin(bb);
+ try {
+   for (const {id,key} of threads) {
+     await bb.storage.kv.set(`binding:${id}`,{keys:[key],revision:1,reason:'test',updatedAt:1,instance});
+   }
+   const threadIds = threads.map(thread=>thread.id);
+   await harness.behavior.callRpc('sidebarLinks',{threadIds,refreshStatuses:true});
+   for (let turns = 0; turns < threads.length && !harness.inspection.realtimeSignals.length; turns++) {
+     await new Promise(resolve=>setImmediate(resolve));
+   }
+   const links = await harness.behavior.callRpc('sidebarLinks',{threadIds}) as Record<string,unknown[]>;
+   assert.equal(Object.values(links).filter(issues=>issues.length === 1).length, threads.length);
+   assert.equal(calls, threads.length);
+   assert.equal(peak, 3);
+   assert.equal(harness.inspection.realtimeSignals.length, 1);
+ } finally { await harness.lifecycle.dispose(); }
+});
 test('wire edit validates Jira, caches details, scopes tool and refuses stale writes', async () => {
  let calls=0;
  const {bb,harness} = createFakePluginHost({pluginId:'jira-thread-links', settings:{projectPrefixes:'{"proj_test":"AFT"}'}, sdk:{threads:{get:async ({threadId})=>makeThreadResponse({id:threadId,projectId:'proj_test'})}, plugins:{getSettings:async()=>({values:{baseUrl:'https://jira.example'}}), callRpc:async ({input})=>{calls++;const key=(input as {key:string}).key;if(key==='AFT-404')throw new Error('not found');return {issue:{key,summary:'Task',url:`https://jira.example/browse/${key}`}};}}}});

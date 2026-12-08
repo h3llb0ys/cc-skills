@@ -1,4 +1,5 @@
 import '../shared-ui/color-palette.css';
+import './app.css';
 import { definePluginApp } from '@get-bb/plugin-sdk/app';
 import { editThreadTasks, TaskCardSection, TaskInfoSection, taskSectionTitle } from './components/thread-tasks';
 import { SidebarColorSettings } from './components/sidebar-settings';
@@ -6,7 +7,7 @@ import { mountSidebarBadges, SidebarBadgesOverlay } from './hooks/sidebar-badges
 import { TaskEditor } from './components/task-editor';
 
 export default definePluginApp(app => {
-  app.slots.settingsSection({ id: 'sidebar-color', title: 'Цвет задач в сайдбаре', component: SidebarColorSettings });
+  app.slots.settingsSection({ id: 'sidebar-color', title: 'Цвета задач Jira', component: SidebarColorSettings });
   app.slots.experimental_threadContextCardSection({
     id: 'jira-task-links', group: '2_changes_jira', title: taskSectionTitle, component: TaskCardSection,
   });

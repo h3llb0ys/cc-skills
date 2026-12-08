@@ -3,14 +3,15 @@ import { experimental_useSidebarThreads, useRealtime, useRpc, useRealtimeConnect
 import { useSidebarAppearance } from '../components/sidebar-settings';
 import type { rpcContract } from '../server';
 import { decorateRows, type TaskLink } from '../lib/rows';
+import type { SidebarAppearance } from '../lib/sidebar-appearance';
 
 let decorator: ReturnType<typeof decorateRows> | undefined;
 let latest: Record<string, TaskLink[]> = {};
-let sidebarColor: string | null = null;
+let sidebarAppearance: SidebarAppearance = { color: null };
 
 export function mountSidebarBadges() {
   decorator = decorateRows(document);
-  decorator.setColor(sidebarColor);
+  decorator.setAppearance(sidebarAppearance);
   decorator.update(latest);
   return () => {
     decorator?.dispose();
@@ -22,8 +23,8 @@ export function useSidebarBadges() {
   const { data: appearance } = useSidebarAppearance();
   useEffect(() => {
     if (appearance) {
-      sidebarColor = appearance.color;
-      decorator?.setColor(sidebarColor);
+      sidebarAppearance = appearance;
+      decorator?.setAppearance(sidebarAppearance);
     }
   }, [appearance]);
 
@@ -35,33 +36,46 @@ export function useSidebarBadges() {
   const listGeneration = useRef(0);
   const versions = useRef(new Map<string, number>());
   const mounted = useRef(true);
+  const readingAll = useRef(false);
+  const sidebarStatusChanged = useRef(false);
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async function refreshAll(refreshStatuses = false): Promise<void> {
     const myListGen = ++listGeneration.current;
     const requestSeq = ++seq.current;
     const all = JSON.parse(ids) as string[];
     const fetched: Record<string, TaskLink[]> = {};
-    for (let i = 0; i < all.length; i += 200) {
+    readingAll.current = true;
+    try {
+      for (let i = 0; i < all.length; i += 200) {
+        if (!mounted.current || myListGen !== listGeneration.current) return;
+        try {
+          const rows = await rpc.call('sidebarLinks', { threadIds: all.slice(i, i + 200), refreshStatuses });
+          for (const [id, issues] of Object.entries(rows)) fetched[id] = issues;
+        } catch (cause) {
+          console.warn('Jira task badges could not refresh', cause);
+        }
+      }
       if (!mounted.current || myListGen !== listGeneration.current) return;
-      try {
-        const rows = await rpc.call('sidebarLinks', { threadIds: all.slice(i, i + 200) });
-        for (const [id, issues] of Object.entries(rows)) fetched[id] = issues;
-      } catch (cause) {
-        console.warn('Jira task badges could not refresh', cause);
+      const next: Record<string, TaskLink[]> = {};
+      for (const id of all) {
+        if (Object.hasOwn(fetched, id) && (versions.current.get(id) ?? 0) < requestSeq) {
+          versions.current.set(id, requestSeq);
+          next[id] = fetched[id];
+        } else {
+          next[id] = latest[id] ?? [];
+        }
+      }
+      latest = next;
+      decorator?.update(next);
+    } finally {
+      if (myListGen === listGeneration.current) {
+        readingAll.current = false;
+        if (sidebarStatusChanged.current && mounted.current) {
+          sidebarStatusChanged.current = false;
+          void refreshAll();
+        }
       }
     }
-    if (!mounted.current || myListGen !== listGeneration.current) return;
-    const next: Record<string, TaskLink[]> = {};
-    for (const id of all) {
-      if (Object.hasOwn(fetched, id) && (versions.current.get(id) ?? 0) < requestSeq) {
-        versions.current.set(id, requestSeq);
-        next[id] = fetched[id];
-      } else {
-        next[id] = latest[id] ?? [];
-      }
-    }
-    latest = next;
-    decorator?.update(next);
   }, [rpc, ids]);
 
   const refreshOne = useCallback(async (threadId: string) => {
@@ -83,10 +97,10 @@ export function useSidebarBadges() {
 
   useEffect(() => {
     mounted.current = true;
-    void refreshAll();
-    const onFocus = () => { void refreshAll(); };
+    void refreshAll(true);
+    const onFocus = () => { void refreshAll(true); };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') void refreshAll();
+      if (document.visibilityState === 'visible') void refreshAll(true);
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
@@ -104,6 +118,10 @@ export function useSidebarBadges() {
       ? (payload as { threadId: string }).threadId
       : null;
     if (threadId) void refreshOne(threadId);
+    else void refreshAll();
+  });
+  useRealtime('sidebar-status-refreshed', () => {
+    if (readingAll.current) sidebarStatusChanged.current = true;
     else void refreshAll();
   });
 
