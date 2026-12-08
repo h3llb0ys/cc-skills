@@ -32,12 +32,30 @@ export const editSchema = z.object({
 
 export const sidebarAppearanceTag = 'sidebar-appearance';
 
+export const jiraBoardSchema = z.object({ id: z.number().int().positive(), name: z.string() });
+export const jiraProjectSchema = z.object({ key: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,99}$/), name: z.string() });
+const workflowScopeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('board'), boardId: jiraBoardSchema.shape.id }),
+  z.object({ kind: z.literal('project'), projectKey: jiraProjectSchema.shape.key }),
+]);
+const workflowScopesSchema = z.object({
+  instance: z.string().nullable(),
+  boards: z.array(jiraBoardSchema).nullable(),
+  projects: z.array(jiraProjectSchema).nullable(),
+  activeBoardId: jiraBoardSchema.shape.id.nullable(),
+});
+const workflowCatalogSchema = z.object({ instance: z.string().nullable(), statuses: z.array(jiraStatusSchema), complete: z.boolean() });
+export type WorkflowScope = z.infer<typeof workflowScopeSchema>;
+export type WorkflowScopes = z.infer<typeof workflowScopesSchema>;
+export type WorkflowCatalog = z.infer<typeof workflowCatalogSchema>;
+
 export const rpcContract = defineRpcContract({
   sidebarAppearance: { input: z.null(), output: sidebarAppearanceSchema, tags: () => [sidebarAppearanceTag] },
   saveSidebarAppearance: { input: sidebarAppearanceInputSchema, output: sidebarAppearanceSchema },
+  workflowScopes: { input: z.null(), output: workflowScopesSchema },
   workflowStatuses: {
-    input: z.null(),
-    output: z.object({ instance: z.string().nullable(), statuses: z.array(jiraStatusSchema), complete: z.boolean() }),
+    input: z.object({ instance: z.string(), scope: workflowScopeSchema }).nullable(),
+    output: workflowCatalogSchema,
   },
   saveStatusColor: {
     input: z.object({ instance: z.string(), statusId: statusIdSchema, color: hexColorSchema.nullable() }),

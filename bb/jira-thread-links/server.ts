@@ -7,6 +7,8 @@ import { BindingStore, type Binding } from './lib/store';
 import {
   editSchema,
   issueSchema,
+  jiraBoardSchema,
+  jiraProjectSchema,
   rpcContract,
   sidebarAppearanceTag,
   type Issue,
@@ -442,6 +444,26 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   let appearanceSaveQueue: Promise<unknown> = Promise.resolve();
+  const jiraStatusesSchema = z.array(jiraStatusSchema);
+  const jiraBoardPageSchema = z.object({
+    boards: z.array(jiraBoardSchema), next: z.number().int().nonnegative().nullable(),
+  });
+  const jiraBoardColumnsSchema = z.array(z.object({ statusIds: z.array(z.string()) }));
+  const jiraBoardViewSchema = z.object({ boardId: jiraBoardSchema.shape.id.nullable() }).nullable();
+
+  async function workflowBoards() {
+    const boards = new Map<number, z.infer<typeof jiraBoardSchema>>();
+    for (let startAt = 0; ; ) {
+      const page = await bb.sdk.plugins.callRpc({
+        pluginId: 'jira-boards', method: 'boards', input: { startAt }, outputSchema: jiraBoardPageSchema,
+      });
+      for (const board of page.boards) boards.set(board.id, board);
+      if (page.next === null) return [...boards.values()].sort((a, b) => a.name.localeCompare(b.name));
+      if (page.next <= startAt) throw new Error('Jira не смогла загрузить следующую страницу досок.');
+      startAt = page.next;
+    }
+  }
+
   function saveAppearance(update: (current: StoredAppearance, instance: string | null) => StoredAppearance) {
     const job = appearanceSaveQueue.then(async () => {
       const instance = await jiraInstance();
@@ -473,14 +495,46 @@ export default function plugin(bb: BbPluginApi) {
         statusColorsByInstance: { ...current.statusColorsByInstance, [instance]: Object.fromEntries(entries) },
       };
     }),
-    workflowStatuses: async () => {
+    workflowScopes: async () => {
       const instance = await jiraInstance();
+      if (!instance) return { instance, boards: [], projects: [], activeBoardId: null };
+      const [boards, projects, saved] = await Promise.all([
+        workflowBoards().catch(() => null),
+        bb.sdk.plugins.callRpc({
+          pluginId: 'jira-boards', method: 'projects', input: null, outputSchema: z.array(jiraProjectSchema),
+        }).catch(() => null),
+        bb.sdk.plugins.callRpc({
+          pluginId: 'jira-boards', method: 'view_state', input: null, outputSchema: jiraBoardViewSchema,
+        }).catch(() => null),
+      ]);
+      if (await jiraInstance() !== instance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+      return {
+        instance, boards,
+        projects: projects?.sort((a, b) => a.key.localeCompare(b.key)) ?? null,
+        activeBoardId: saved?.boardId ?? null,
+      };
+    },
+    workflowStatuses: async input => {
+      const instance = await jiraInstance();
+      if (input && input.instance !== instance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
       if (!instance) return { instance, statuses: [], complete: false };
+      if (input?.scope.kind === 'project') {
+        const projectStatuses = await bb.sdk.plugins.callRpc({
+          pluginId: 'jira-boards', method: 'project_workflow_statuses',
+          input: { projectKey: input.scope.projectKey }, outputSchema: jiraStatusesSchema,
+        });
+        if (await jiraInstance() !== instance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+        return { instance, statuses: projectStatuses.sort((a, b) => a.name.localeCompare(b.name)), complete: true };
+      }
+      const columns = input?.scope.kind === 'board' ? await bb.sdk.plugins.callRpc({
+        pluginId: 'jira-boards', method: 'columns', input: { boardId: input.scope.boardId },
+        outputSchema: jiraBoardColumnsSchema,
+      }) : null;
       let statuses: JiraStatus[];
       let complete = false;
       try {
         const catalog = await bb.sdk.plugins.callRpc({
-          pluginId: 'jira-boards', method: 'workflow_statuses', input: null, outputSchema: z.array(jiraStatusSchema),
+          pluginId: 'jira-boards', method: 'workflow_statuses', input: null, outputSchema: jiraStatusesSchema,
         });
         statuses = [...new Map(catalog.map(status => [status.id, status])).values()];
         complete = true;
@@ -501,6 +555,11 @@ export default function plugin(bb: BbPluginApi) {
         statuses = Array.from(newest.values(), entry => entry.status);
       }
       if (await jiraInstance() !== instance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+      if (columns) {
+        const ids = new Set(columns.flatMap(column => column.statusIds));
+        statuses = statuses.filter(status => ids.has(status.id));
+        complete = statuses.length === ids.size;
+      }
       return { instance, statuses: statuses.sort((a, b) => a.name.localeCompare(b.name)), complete };
     },
     cancelCandidates: async ({ scanId }) => {

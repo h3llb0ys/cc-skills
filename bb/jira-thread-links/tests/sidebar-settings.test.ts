@@ -11,7 +11,11 @@ async function mount(rpc: Record<string, (...args:any[])=>any>) {
  const {loadPluginApp,renderSlot}=await import('@get-bb/plugin-sdk/testing/app');
  const app=await loadPluginApp(()=>import('../app'));
  const section=app.settingsSections.find(s=>s.id==='sidebar-color');assert.ok(section);
- const slot=renderSlot(section,{}, {rpc:{workflowStatuses:()=>({instance:null,statuses:[],complete:false}), ...rpc}});
+ const slot=renderSlot(section,{}, {rpc:{
+   workflowScopes:()=>({instance:null,boards:[],projects:[],activeBoardId:null}),
+   workflowStatuses:()=>({instance:null,statuses:[],complete:false}),
+   ...rpc,
+ }});
  await slot.findByRole('button',{name:'#8b5cf6'});
  return slot;
 }
@@ -184,4 +188,60 @@ test('switching Jira instances clears old statuses even when the new catalog fai
     assert.equal(Boolean(slot.queryByRole('button',{name:/Shipped/})),false);
     assert.match(slot.getByRole('alert').textContent!,/offline/);
   } finally { slot.lifecycle.unmount(); }
+});
+
+test('the active board is the default and switching scopes preserves a status color', async () => {
+  const { act, fireEvent } = await import('@testing-library/react');
+  const instance = 'https://scoped-jira.example';
+  const requests: unknown[] = [];
+  let activeBoardId: number | null = 2;
+  let projectsUnavailable = false;
+  let finishAll!: () => void;
+  const allPending = new Promise<void>(resolve => { finishAll = resolve; });
+  const review = {id:'8',name:'On review',category:'indeterminate'};
+  const release = {id:'9',name:'Ready to ship',category:'done'};
+  const arch = {id:'10',name:'Archived',category:'done'};
+  const rpc = {
+    sidebarAppearance: () => ({color:null, revision:1,instance,statusColors:{'8':'#8B5CF6'}}),
+    workflowScopes: () => ({
+      instance,activeBoardId,boards:[{id:2,name:'Launch'}],projects:projectsUnavailable ? null : [{key:'APP',name:'Apps'}],
+    }),
+    workflowStatuses: async input => {
+      requests.push(input);
+      if (!input) await allPending;
+      const statuses = input?.scope.kind === 'board' ? [review] : [review,release];
+      return {instance,complete:true,statuses:input ? statuses : [...statuses,arch]};
+    },
+  };
+  let slot = await mount(rpc);
+  try {
+    const select = await slot.findByRole('combobox',{name:'Показать статусы'}) as HTMLSelectElement;
+    assert.equal(select.value,'board:2');
+    assert.match((await slot.findByRole('button',{name:/On review/})).textContent!,/#8B5CF6/);
+    assert.equal(slot.queryByRole('button',{name:/Ready to ship/}),null);
+    fireEvent.change(select,{target:{value:'all'}});
+    fireEvent.change(select,{target:{value:'project:APP'}});
+    await slot.findByRole('button',{name:/Ready to ship/});
+    assert.match(slot.getByRole('button',{name:/On review/}).textContent!,/#8B5CF6/);
+    await act(async () => { finishAll(); });
+    assert.equal(select.value,'project:APP');
+    assert.equal(Boolean(slot.queryByRole('button',{name:/Archived/})),false);
+    assert.deepEqual(requests,[
+      {instance,scope:{kind:'board',boardId:2}}, null, {instance,scope:{kind:'project',projectKey:'APP'}},
+    ]);
+    projectsUnavailable = true;
+    fireEvent.click(slot.getByRole('button',{name:'Обновить статусы'}));
+    await slot.findByRole('button',{name:/Ready to ship/});
+    assert.equal(select.value,'project:APP');
+    assert.deepEqual(requests.at(-1),{instance,scope:{kind:'project',projectKey:'APP'}});
+    slot.lifecycle.unmount();
+    activeBoardId = null;
+    projectsUnavailable = false;
+    slot = await mount(rpc);
+    await slot.findByRole('button',{name:/Ready to ship/});
+    assert.equal((slot.getByRole('combobox',{name:'Показать статусы'}) as HTMLSelectElement).value,'project:APP');
+  } finally {
+    slot.lifecycle.unmount();
+    dom.window.localStorage.removeItem(`jira-thread-links:workflow-scope:${instance}`);
+  }
 });
