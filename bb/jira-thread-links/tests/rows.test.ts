@@ -59,17 +59,36 @@ test('moving a reused thread row restores its layout in the new host container',
    assert.equal(newRow.querySelectorAll('[data-jira-task-link]').length, 2);
  } finally { decorate.dispose(); }
 });
+
+test('colored status chips show the actual status and apply scoped overrides in place', () => {
+  const { doc } = setup();
+  const decorator = decorateRows(doc);
+  try {
+    decorator.update({thr_a:[{
+      ...issue('AFT-1'),
+      url:'https://jira.example/browse/AFT-1/?source=bb#activity',
+      workflowStatus:{id:'8',name:'Product review',category:'in-flight'},
+    }]});
+    const link = doc.querySelector<HTMLAnchorElement>('[data-jira-task-link]')!;
+    assert.match(link.title,/Product review/);
+    assert.equal(link.style.getPropertyValue('--jira-status-color'),'#579AFF');
+    decorator.setAppearance({color:null,instance:'https://jira.example',statusColors:{'8':'#8B5CF6'}});
+    assert.equal(link.style.getPropertyValue('--jira-status-color'),'#8B5CF6');
+    decorator.setAppearance({color:null,instance:'https://other-jira.example',statusColors:{'8':'#45B886'}});
+    assert.equal(link.style.getPropertyValue('--jira-status-color'),'#579AFF');
+  } finally { decorator.dispose(); }
+});
 test('sidebar color updates existing and new badges, resets, and never styles the widget',()=>{
  const {doc}=setup(); const decorate=decorateRows(doc);
  const widget=doc.createElement('a'); widget.textContent='AFT-1'; doc.body.append(widget);
  try {
   decorate.update({thr_a:[issue('AFT-1')]});
-  decorate.setColor('#8b5cf6');
+  decorate.setAppearance({ color: '#8b5cf6' });
   assert.equal((doc.querySelector('[data-jira-task-links]') as HTMLElement).style.getPropertyValue('--jira-task-color'),'#8b5cf6');
   assert.equal(widget.style.length,0);
   decorate.update({thr_a:[issue('AFT-1'),issue('AFT-2')]});
   assert.equal((doc.querySelector('[data-jira-task-links]') as HTMLElement).style.getPropertyValue('--jira-task-color'),'#8b5cf6');
-  decorate.setColor(null);
+  decorate.setAppearance({ color: null });
   assert.equal((doc.querySelector('[data-jira-task-links]') as HTMLElement).style.getPropertyValue('--jira-task-color'),'');
  }finally{decorate.dispose();}
 });

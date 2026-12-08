@@ -30,18 +30,20 @@ test('Jira sections show the current thread’s links and open its editor', asyn
       const props = { threadId: 'thr_one', projectId: 'proj_one', environment: null };
       let keys: string[] = [];
       let color: string | null = '#8b5cf6';
+      let statusColors: Record<string, string> = {};
       let openedThread: string | undefined;
       const onEdit = (event: Event) => { openedThread = (event as CustomEvent<string>).detail; };
       window.addEventListener('jira-thread-links:edit', onEdit);
       const slot = renderSlot(section, props, {
         rpc: {
-          sidebarAppearance: () => ({ color }),
+          sidebarAppearance: () => ({ color, instance: 'https://jira.example', statusColors }),
           list: ({ threadIds }: { threadIds: string[] }) => Object.fromEntries(threadIds.map(id => [
             id,
             { keys: id === props.threadId ? keys : [], issues: id === props.threadId ? keys.filter(key => key !== 'AFT-404').map(key => ({
               key,
               summary: `Task ${key}`,
               url: `https://jira.example/browse/${key}`,
+              ...(key === 'AFT-1233' ? { workflowStatus: { id: '8', name: 'Product review', category: 'indeterminate' } } : {}),
             })) : [] },
           ])),
         },
@@ -66,8 +68,13 @@ test('Jira sections show the current thread’s links and open its editor', asyn
 
         keys.push('AFT-1233');
         await slot.behavior.emitRealtime('bindings-changed', { threadId: 'thr_one' });
-        await slot.findByRole('link', { name: 'AFT-1233 · Task AFT-1233' });
+        await slot.findByRole('link', { name: 'AFT-1233 · Task AFT-1233 · Product review' });
         assert.equal(slot.getAllByRole('link').length, 2);
+        const status = slot.getByText('Product review');
+        assert.equal(status.style.getPropertyValue('--jira-status-color'), '#579AFF');
+        statusColors = { '8': '#8B5CF6' };
+        await slot.behavior.emitRealtime('sidebar-appearance-changed', {});
+        assert.equal(status.style.getPropertyValue('--jira-status-color'), '#8B5CF6');
 
         keys = ['AFT-404'];
         color = '#22c55e';

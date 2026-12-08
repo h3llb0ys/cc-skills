@@ -1,6 +1,6 @@
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { sidebarAppearanceSchema } from './lib/sidebar-appearance';
+import { issueInstance, jiraStatusSchema, sidebarAppearanceInputSchema, statusColorsSchema, type JiraStatus } from './lib/sidebar-appearance';
 import { collectCandidates, type Candidate } from './lib/candidates';
 import { normalizeKeys, changeKeys } from './lib/bindings';
 import { BindingStore, type Binding } from './lib/store';
@@ -27,8 +27,17 @@ const cachedIssueSchema = z.object({
   issue: issueSchema,
   checkedAt: z.number(),
   instance: z.string().optional(),
+  statusChecked: z.boolean().optional(),
 });
 type CachedIssue = z.infer<typeof cachedIssueSchema>;
+type SidebarRefresh = { key: string; instance: string; before: Issue | null };
+const jiraIssueResponseSchema = z.object({
+  issue: issueSchema.extend({ status: z.string().optional(), statusId: z.string().optional() }),
+  fields: z.object({ status: z.unknown().optional() }).optional(),
+});
+const jiraStatusFieldSchema = z.object({
+  statusCategory: z.object({ key: z.string().optional() }).nullish(),
+});
 
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const ERROR_COOLDOWN_MS = 5 * 60 * 1000;
@@ -49,14 +58,14 @@ function normalizeJiraBaseUrl(raw: unknown): string | null {
 }
 
 function issueMatchesInstance(issue: Issue, instance: string | null): boolean {
-  if (!instance) return false;
-  try {
-    const url = new URL(issue.url);
-    const normalized = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
-    return normalized === `${instance}/browse/${issue.key}`;
-  } catch {
-    return false;
-  }
+  return instance !== null && issueInstance(issue.url, issue.key) === instance;
+}
+
+function issueMetadataChanged(before: Issue | null, after: Issue): boolean {
+  return before === null || before.url !== after.url || before.summary !== after.summary ||
+    before.workflowStatus?.id !== after.workflowStatus?.id ||
+    before.workflowStatus?.name !== after.workflowStatus?.name ||
+    before.workflowStatus?.category !== after.workflowStatus?.category;
 }
 
 export default function plugin(bb: BbPluginApi) {
@@ -80,6 +89,9 @@ export default function plugin(bb: BbPluginApi) {
   const store = new BindingStore(bb.storage.kv);
   const loadingIssues = new Map<string, Promise<CachedIssue>>();
   const errorCooldown = new Map<string, number>();
+  const sidebarRefreshQueue = new Map<string, SidebarRefresh>();
+  const issueRequests = new AbortController();
+  let refreshingSidebar = false;
   const deletedThreads = new Set<string>();
   const MAX_DELETED_THREADS = 500;
   const activeCandidateScans = new Map<string, AbortController>();
@@ -123,6 +135,8 @@ export default function plugin(bb: BbPluginApi) {
     }
     if (!disposed && lastSeenInstance !== undefined && lastSeenInstance !== resolved) {
       bb.realtime.publish('bindings-changed', {});
+      bb.realtime.publish('sidebar-appearance-changed', {});
+      bb.realtime.publish('jira-instance-changed', {});
     }
     lastSeenInstance = resolved;
     return resolved;
@@ -134,7 +148,9 @@ export default function plugin(bb: BbPluginApi) {
   if (typeof instanceWatchdog === 'object' && 'unref' in instanceWatchdog) instanceWatchdog.unref();
   bb.onDispose(() => {
     disposed = true;
+    issueRequests.abort();
     clearInterval(instanceWatchdog);
+    sidebarRefreshQueue.clear();
   });
 
   function cacheKeyFor(key: string, instance: string | null) {
@@ -148,7 +164,7 @@ export default function plugin(bb: BbPluginApi) {
     if (!instance) return { fresh: null, fallback: null };
     const namespaced = cachedIssueSchema.safeParse(await bb.storage.kv.get(cacheKeyFor(key, instance))).data;
     if (namespaced && issueMatchesInstance(namespaced.issue, instance)) {
-      const fresh = Date.now() - namespaced.checkedAt < CACHE_TTL_MS ? namespaced.issue : null;
+      const fresh = namespaced.statusChecked && Date.now() - namespaced.checkedAt < CACHE_TTL_MS ? namespaced.issue : null;
       return { fresh, fallback: namespaced.issue };
     }
     const legacyRaw = await bb.storage.kv.get(`issue:${key}`);
@@ -178,23 +194,30 @@ export default function plugin(bb: BbPluginApi) {
       const detail = await bb.sdk.plugins.callRpc({
         pluginId: 'jira-boards',
         method: 'issue',
+        signal: issueRequests.signal,
         input: { key },
-        outputSchema: z.object({ issue: issueSchema }),
+        outputSchema: jiraIssueResponseSchema,
       });
       if (detail.issue.key !== key) throw new Error(`Jira returned a different key for ${key}; use ${detail.issue.key}.`);
       const currentInstance = await jiraInstance();
-      if (!currentInstance || currentInstance !== instance || !issueMatchesInstance(detail.issue, instance)) {
+      if (disposed || !currentInstance || currentInstance !== instance || !issueMatchesInstance(detail.issue, instance)) {
         throw new Error(`Jira issue URL does not match the requested Jira instance for ${key}.`);
       }
+      const rawStatus = jiraStatusFieldSchema.safeParse(detail.fields?.status).data;
+      const { status, statusId, ...issue } = detail.issue;
+      const workflowStatus = jiraStatusSchema.safeParse({
+        id: statusId,
+        name: status,
+        category: rawStatus?.statusCategory?.key,
+      }).data;
       const entry: CachedIssue = {
-        issue: detail.issue,
+        issue: { ...issue, ...(workflowStatus ? { workflowStatus } : {}) },
         checkedAt: Date.now(),
         instance,
+        statusChecked: true,
       };
-      const targetKey = cacheKeyFor(key, instance);
-      await bb.storage.kv.set(targetKey, entry);
+      await bb.storage.kv.set(flightKey, entry);
       errorCooldown.delete(flightKey);
-      errorCooldown.delete(targetKey);
       return entry;
     })();
     loadingIssues.set(flightKey, request);
@@ -256,6 +279,36 @@ export default function plugin(bb: BbPluginApi) {
     return fresh ?? fallback;
   }
 
+  async function refreshQueuedSidebarIssues() {
+    if (refreshingSidebar || disposed) return;
+    refreshingSidebar = true;
+    let changed = false;
+    try {
+      while (sidebarRefreshQueue.size && !disposed) {
+        const batch: Array<[string, SidebarRefresh]> = [];
+        for (const entry of sidebarRefreshQueue) {
+          batch.push(entry);
+          if (batch.length === 3) break;
+        }
+        const changes = await Promise.all(batch.map(async ([cacheKey, { key, instance, before }]) => {
+          try {
+            const issue = await lookup(key, { expectedInstance: instance });
+            return issueMetadataChanged(before, issue);
+          } catch {
+            if (!disposed) setCooldown(cacheKey, Date.now() + ERROR_COOLDOWN_MS);
+            return false;
+          } finally {
+            sidebarRefreshQueue.delete(cacheKey);
+          }
+        }));
+        changed ||= changes.some(Boolean);
+      }
+    } finally {
+      refreshingSidebar = false;
+    }
+    if (!disposed && changed) bb.realtime.publish('sidebar-status-refreshed', {});
+  }
+
   function isBindingAllowedForInstance(binding: Binding, instance: string | null): boolean {
     if (!binding.keys.length) return true;
     if (!instance) return false;
@@ -263,7 +316,7 @@ export default function plugin(bb: BbPluginApi) {
     return typeof binding.instance === 'string' && binding.instance === instance;
   }
 
-  async function view(threadId: string) {
+  async function view(threadId: string, cachedOnly = false) {
     const [binding, projectPrefix, instance] = await Promise.all([
       store.read(threadId),
       prefix(threadId),
@@ -273,17 +326,14 @@ export default function plugin(bb: BbPluginApi) {
       return { ...binding, issues: [], prefix: projectPrefix, currentInstance: instance };
     }
     const before = await Promise.all(binding.keys.map(key => cachedIssueOnly(key, instance)));
-    const loaded = await Promise.all(binding.keys.map(key => savedIssue(key, instance)));
+    const loaded = cachedOnly ? before : await Promise.all(binding.keys.map(key => savedIssue(key, instance)));
     const latestInstance = await jiraInstance();
     const allowedLatest = isBindingAllowedForInstance(binding, latestInstance);
     const issues = allowedLatest
       ? loaded.map(issue => (issue && issueMatchesInstance(issue, latestInstance) ? issue : null))
       : loaded.map(() => null);
-    const sidebarUpdated = issues.some((issue, index) => {
-      const prev = before[index];
-      return issue !== null && (prev === null || prev.url !== issue.url || prev.summary !== issue.summary);
-    });
-    if (sidebarUpdated) bb.realtime.publish('bindings-changed', { threadId });
+    const sidebarUpdated = issues.some((issue, index) => issue !== null && issueMetadataChanged(before[index], issue));
+    if (sidebarUpdated) bb.realtime.publish('sidebar-status-refreshed', {});
     return { ...binding, issues: issues.filter(issue => issue !== null), prefix: projectPrefix, currentInstance: latestInstance };
   }
 
@@ -376,26 +426,82 @@ export default function plugin(bb: BbPluginApi) {
     });
   });
 
+  const storedAppearanceSchema = sidebarAppearanceInputSchema.extend({
+    statusColorsByInstance: z.record(z.string(), statusColorsSchema).optional(),
+  });
+  type StoredAppearance = z.infer<typeof storedAppearanceSchema>;
+  async function readAppearance(): Promise<StoredAppearance> {
+    return storedAppearanceSchema.parse(await bb.storage.kv.get('sidebar-appearance') ?? { color: null, revision: 0 });
+  }
+
+  function visibleAppearance(value: StoredAppearance, instance: string | null) {
+    const { statusColorsByInstance, ...base } = value;
+    if (!instance) return base;
+    const statusColors = statusColorsByInstance?.[instance];
+    return statusColors ? { ...base, instance, statusColors } : base;
+  }
+
   let appearanceSaveQueue: Promise<unknown> = Promise.resolve();
+  function saveAppearance(update: (current: StoredAppearance, instance: string | null) => StoredAppearance) {
+    const job = appearanceSaveQueue.then(async () => {
+      const instance = await jiraInstance();
+      const current = await readAppearance();
+      const next = { ...update(current, instance), revision: (current.revision ?? 0) + 1 };
+      await bb.storage.kv.set('sidebar-appearance', next);
+      bb.rpc.experimental_invalidate([sidebarAppearanceTag]);
+      bb.realtime.publish('sidebar-appearance-changed', {});
+      return visibleAppearance(next, instance);
+    });
+    appearanceSaveQueue = job.catch(() => {});
+    return job;
+  }
+
   bb.rpc.register(rpcContract, {
     sidebarAppearance: async () => {
       await appearanceSaveQueue;
-      return sidebarAppearanceSchema.parse(await bb.storage.kv.get('sidebar-appearance') ?? { color: null, revision: 0 });
+      const instance = await jiraInstance();
+      return visibleAppearance(await readAppearance(), instance);
     },
-    saveSidebarAppearance: appearance => {
-      const job = appearanceSaveQueue.then(async () => {
-        const current = sidebarAppearanceSchema.safeParse(await bb.storage.kv.get('sidebar-appearance')).data;
-        const next = {
-          color: appearance.color,
-          revision: (current?.revision ?? 0) + 1,
-        };
-        await bb.storage.kv.set('sidebar-appearance', next);
-        bb.rpc.experimental_invalidate([sidebarAppearanceTag]);
-        bb.realtime.publish('sidebar-appearance-changed', {});
-        return next;
-      });
-      appearanceSaveQueue = job.catch(() => {});
-      return job;
+    saveSidebarAppearance: ({ color }) => saveAppearance(current => ({ ...current, color })),
+    saveStatusColor: ({ instance: expectedInstance, statusId, color }) => saveAppearance((current, instance) => {
+      if (!instance || instance !== expectedInstance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+      const entries = new Map(Object.entries(current.statusColorsByInstance?.[instance] ?? {}));
+      if (color === null) entries.delete(statusId);
+      else entries.set(statusId, color.toUpperCase());
+      return {
+        ...current,
+        statusColorsByInstance: { ...current.statusColorsByInstance, [instance]: Object.fromEntries(entries) },
+      };
+    }),
+    workflowStatuses: async () => {
+      const instance = await jiraInstance();
+      if (!instance) return { instance, statuses: [], complete: false };
+      let statuses: JiraStatus[];
+      let complete = false;
+      try {
+        const catalog = await bb.sdk.plugins.callRpc({
+          pluginId: 'jira-boards', method: 'workflow_statuses', input: null, outputSchema: z.array(jiraStatusSchema),
+        });
+        statuses = [...new Map(catalog.map(status => [status.id, status])).values()];
+        complete = true;
+      } catch {
+        const newest = new Map<string, { status: JiraStatus; checkedAt: number }>();
+        const keys = await bb.storage.kv.list(`issue:${instance}:`);
+        for (let offset = 0; offset < keys.length; offset += 50) {
+          const cached = await Promise.all(keys.slice(offset, offset + 50).map(key => bb.storage.kv.get(key)));
+          for (const value of cached) {
+            const entry = cachedIssueSchema.safeParse(value).data;
+            const status = entry?.issue.workflowStatus;
+            if (entry && status && issueMatchesInstance(entry.issue, instance) &&
+                entry.checkedAt >= (newest.get(status.id)?.checkedAt ?? 0)) {
+              newest.set(status.id, { status, checkedAt: entry.checkedAt });
+            }
+          }
+        }
+        statuses = Array.from(newest.values(), entry => entry.status);
+      }
+      if (await jiraInstance() !== instance) throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+      return { instance, statuses: statuses.sort((a, b) => a.name.localeCompare(b.name)), complete };
     },
     cancelCandidates: async ({ scanId }) => {
       const controller = activeCandidateScans.get(scanId);
@@ -461,18 +567,32 @@ export default function plugin(bb: BbPluginApi) {
         }
       }
     },
-    sidebarLinks: async ({ threadIds }) => {
+    sidebarLinks: async ({ threadIds, refreshStatuses }) => {
       const ids = [...new Set(threadIds)];
       const instance = await jiraInstance();
       const entries = await Promise.all(ids.map(async id => {
         const binding = await store.read(id);
-        if (!binding.keys.length || !isBindingAllowedForInstance(binding, instance)) {
+        if (!binding.keys.length || !instance || !isBindingAllowedForInstance(binding, instance)) {
           return [id, binding, [] as Issue[]] as const;
         }
-        const issues = await Promise.all(binding.keys.map(key => cachedIssueOnly(key, instance)));
+        const issues = await Promise.all(binding.keys.map(async key => {
+          const { fresh, fallback } = await readStoredIssue(key, instance);
+          if (refreshStatuses && !fresh && !disposed) {
+            const cacheKey = cacheKeyFor(key, instance);
+            if (!sidebarRefreshQueue.has(cacheKey) && (errorCooldown.get(cacheKey) ?? 0) <= Date.now()) {
+              sidebarRefreshQueue.set(cacheKey, { key, instance, before: fallback });
+            }
+          }
+          return fresh ?? fallback;
+        }));
         return [id, binding, issues.filter((issue): issue is Issue => issue !== null)] as const;
       }));
       const latestInstance = await jiraInstance();
+      if (refreshStatuses) {
+        void refreshQueuedSidebarIssues().catch(error => {
+          if (!disposed) bb.log.warn(`Could not refresh Jira sidebar statuses: ${String(error)}`);
+        });
+      }
       return Object.fromEntries(entries.map(([id, binding, issues]) => [
         id,
         isBindingAllowedForInstance(binding, latestInstance)
@@ -499,9 +619,15 @@ export default function plugin(bb: BbPluginApi) {
       if (binding.keys.length > 0 && (!instance || !isBindingAllowedForInstance(binding, instance))) {
         throw new Error('Привязка относится к другому инстансу Jira. Сохраните задачи заново для текущего инстанса.');
       }
-      await Promise.all(binding.keys.map(key => lookup(key, { force: true, expectedInstance: instance ?? undefined })));
-      bb.realtime.publish('bindings-changed', { threadId });
-      return view(threadId);
+      const results = await Promise.allSettled(
+        binding.keys.map(key => lookup(key, { force: true, expectedInstance: instance ?? undefined })),
+      );
+      const succeeded = results.some(result => result.status === 'fulfilled');
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure && !succeeded) throw failure.reason;
+      if (succeeded) bb.realtime.publish('sidebar-status-refreshed', {});
+      const current = await view(threadId, true);
+      return failure ? { ...current, refreshError: String(failure.reason) } : current;
     },
   });
 

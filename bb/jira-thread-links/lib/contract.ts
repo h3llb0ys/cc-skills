@@ -1,6 +1,6 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
-import { sidebarAppearanceSchema } from './sidebar-appearance';
+import { hexColorSchema, jiraStatusSchema, sidebarAppearanceInputSchema, sidebarAppearanceSchema, statusIdSchema } from './sidebar-appearance';
 import { bindingSchema } from './store';
 
 export const threadIdSchema = z.string().regex(/^thr_[a-z0-9]+(?:_[a-z0-9]+)*$/);
@@ -8,7 +8,8 @@ export const threadIdSchema = z.string().regex(/^thr_[a-z0-9]+(?:_[a-z0-9]+)*$/)
 export const issueSchema = z.object({
   key: z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/),
   summary: z.string().max(1000),
-  url: z.string().url().refine(url => new URL(url).protocol === 'https:'),
+  url: z.url({ protocol: /^https$/ }),
+  workflowStatus: jiraStatusSchema.optional(),
 });
 
 export type Issue = z.infer<typeof issueSchema>;
@@ -33,7 +34,15 @@ export const sidebarAppearanceTag = 'sidebar-appearance';
 
 export const rpcContract = defineRpcContract({
   sidebarAppearance: { input: z.null(), output: sidebarAppearanceSchema, tags: () => [sidebarAppearanceTag] },
-  saveSidebarAppearance: { input: sidebarAppearanceSchema, output: sidebarAppearanceSchema },
+  saveSidebarAppearance: { input: sidebarAppearanceInputSchema, output: sidebarAppearanceSchema },
+  workflowStatuses: {
+    input: z.null(),
+    output: z.object({ instance: z.string().nullable(), statuses: z.array(jiraStatusSchema), complete: z.boolean() }),
+  },
+  saveStatusColor: {
+    input: z.object({ instance: z.string(), statusId: statusIdSchema, color: hexColorSchema.nullable() }),
+    output: sidebarAppearanceSchema,
+  },
   candidates: {
     input: z.object({ threadId: threadIdSchema, scanId: z.string().min(1).max(100).optional() }),
     output: z.object({
@@ -46,10 +55,10 @@ export const rpcContract = defineRpcContract({
     output: z.object({ cancelled: z.boolean() }),
   },
   sidebarLinks: {
-    input: z.object({ threadIds: z.array(threadIdSchema).max(200) }),
+    input: z.object({ threadIds: z.array(threadIdSchema).max(200), refreshStatuses: z.boolean().optional() }),
     output: z.record(z.string(), z.array(issueSchema)),
   },
   list: { input: z.object({ threadIds: z.array(threadIdSchema).max(200) }), output: z.record(z.string(), viewSchema) },
   edit: { input: editSchema, output: viewSchema },
-  refresh: { input: z.object({ threadId: threadIdSchema }), output: viewSchema },
+  refresh: { input: z.object({ threadId: threadIdSchema }), output: viewSchema.extend({ refreshError: z.string().optional() }) },
 });

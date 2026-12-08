@@ -7,6 +7,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import type { rpcContract } from '../server';
 import type { TaskLink } from '../lib/rows';
+import { issueStatusColor } from '../lib/sidebar-appearance';
 import { useSidebarAppearance } from './sidebar-settings';
 
 export const taskSectionTitle = 'Задачи Jira';
@@ -45,6 +46,7 @@ function ThreadTasks({ threadId, inInfoTab }: ThreadTasksProps) {
       : undefined;
     if (!changed || changed === threadId) void refresh();
   });
+  useRealtime('sidebar-status-refreshed', () => { void refresh(); });
 
   if (!tasks.keys.length) return null;
 
@@ -59,13 +61,18 @@ function ThreadTasks({ threadId, inInfoTab }: ThreadTasksProps) {
       {tasks.keys.map(key => {
         const issue = tasks.issues.find(item => item.key === key);
         if (!issue) return <span key={key} className="px-1 py-1 text-xs text-muted-foreground" style={keyStyle}>{key}</span>;
-        const label = issue.summary ? `${key} · ${issue.summary}` : key;
+        const status = issue.workflowStatus;
+        const label = [key, issue.summary, status?.name].filter(Boolean).join(' · ');
         return (
           <a key={issue.key} href={issue.url} target="_blank" rel="noopener noreferrer"
             aria-label={label} title={label}
             className="flex min-w-0 items-baseline gap-2 rounded px-1 py-1 text-xs hover:bg-accent">
-            <span className="shrink-0 font-medium text-foreground" style={keyStyle}>{issue.key}</span>
-            <span className="truncate text-muted-foreground">{issue.summary}</span>
+            <span className="shrink-0 font-medium text-foreground" style={status ? undefined : keyStyle}>{issue.key}</span>
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">{issue.summary}</span>
+            {status && <span className="jira-status-badge jira-status-label"
+              style={{ '--jira-status-color': issueStatusColor(appearance, status, issue.url, key) } as React.CSSProperties}>
+              {status.name}
+            </span>}
           </a>
         );
       })}

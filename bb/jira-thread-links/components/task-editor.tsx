@@ -83,6 +83,7 @@ export function TaskEditor() {
       if (refreshJira) {
         const next = await rpc.call('refresh', { threadId: editing });
         setView(current => current && { ...current, issues: next.issues });
+        if (next.refreshError) setError(next.refreshError);
       } else {
         const next = (await rpc.call('list', { threadIds: [editing] }))[editing];
         setView(next);
