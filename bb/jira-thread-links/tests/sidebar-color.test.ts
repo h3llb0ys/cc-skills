@@ -59,3 +59,64 @@ test('catalog uses Jira status IDs and colors survive renames without crossing J
    });
  } finally {await harness.lifecycle.dispose();}
 });
+
+test('workflow scopes page through boards and resolve board and project statuses independently', async () => {
+ const instance = 'https://jira.example/jira';
+ const boardStatus = {id:'8',name:'Review',category:'indeterminate'};
+ const projectStatus = {id:'9',name:'Release ready',category:'done'};
+ const offsets: number[] = [];
+ let catalogAvailable = true;
+ const {bb,harness}=createFakePluginHost({
+   pluginId:'jira-thread-links',
+   sdk:{plugins:{
+     getSettings:async()=>({values:{baseUrl:instance}}),
+     callRpc:async ({method,input})=>{
+       switch (method) {
+         case 'boards': {
+           const {startAt} = input as {startAt:number};
+           offsets.push(startAt);
+           return startAt === 0
+             ? {boards:[{id:4,name:'Zebra'}],next:1}
+             : {boards:[{id:2,name:'Application'}],next:null};
+         }
+         case 'view_state': return {boardId:2};
+         case 'projects': return [{key:'APP',name:'Application'}];
+         case 'columns':
+           assert.deepEqual(input,{boardId:2});
+           return [{statusIds:['8','8']}];
+         case 'workflow_statuses':
+           if (!catalogAvailable) throw new Error('Jira catalog unavailable');
+           return [boardStatus,projectStatus];
+         case 'project_workflow_statuses':
+           assert.deepEqual(input,{projectKey:'APP'});
+           return [projectStatus];
+         default: throw new Error(method);
+       }
+     },
+   }},
+ });
+ plugin(bb);
+ try {
+   assert.deepEqual(await harness.behavior.callRpc('workflowScopes',null),{
+     instance,activeBoardId:2,boards:[{id:2,name:'Application'},{id:4,name:'Zebra'}],projects:[{key:'APP',name:'Application'}],
+   });
+   assert.deepEqual(offsets,[0,1]);
+   for (const [scope, status] of [
+     [{kind:'board',boardId:2},boardStatus], [{kind:'project',projectKey:'APP'},projectStatus],
+   ] as const) {
+     assert.deepEqual(await harness.behavior.callRpc('workflowStatuses',{instance,scope}),{
+       instance,complete:true,statuses:[status],
+     });
+   }
+   catalogAvailable = false;
+   await bb.storage.kv.set(`issue:${instance}:APP-1`,{
+     checkedAt:1,issue:{key:'APP-1',summary:'An issue',url:`${instance}/browse/APP-1`,workflowStatus:boardStatus},
+   });
+   assert.deepEqual(await harness.behavior.callRpc('workflowStatuses',{instance,scope:{kind:'board',boardId:2}}),{
+     instance,complete:true,statuses:[boardStatus],
+   });
+   await assert.rejects(harness.behavior.callRpc('workflowStatuses',{
+     instance:'https://other-jira.example',scope:{kind:'board',boardId:2},
+   }),/Подключение к Jira изменилось/);
+ } finally { await harness.lifecycle.dispose(); }
+});

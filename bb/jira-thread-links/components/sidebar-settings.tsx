@@ -1,8 +1,8 @@
 import { ColorPalette } from '../../shared-ui/color-palette';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRealtime, useRealtimeConnectionState, useRpc } from '@get-bb/plugin-sdk/app';
-import type { rpcContract } from '../server';
-import { statusColor, statusOverride, type JiraStatus, type SidebarAppearance } from '../lib/sidebar-appearance';
+import type { rpcContract, WorkflowCatalog, WorkflowScope, WorkflowScopes } from '../lib/contract';
+import { statusColor, statusOverride, type SidebarAppearance } from '../lib/sidebar-appearance';
 
 export function useSidebarAppearance() {
   const rpc = useRpc<typeof rpcContract>();
@@ -56,6 +56,24 @@ export function useSidebarAppearance() {
 
 type StatusColorEdit = { instance: string; statusId: string; color: string | null };
 type PendingColor = StatusColorEdit | { color: string | null };
+type ScopeChoice = { scopes: WorkflowScopes; value: string };
+type CatalogState = { loading: true } | { catalog: WorkflowCatalog } | { error: string };
+const allStatuses = 'all';
+const unavailableScopes: WorkflowScopes = { instance: null, boards: null, projects: null, activeBoardId: null };
+const scopePreferenceKey = (instance: string) => `jira-thread-links:workflow-scope:${instance}`;
+
+function scopeForValue(scopes: WorkflowScopes, value: string): WorkflowScope | null {
+  const board = scopes.boards?.find(board => `board:${board.id}` === value);
+  if (board) return { kind: 'board', boardId: board.id };
+  const project = scopes.projects?.find(project => `project:${project.key}` === value);
+  return project ? { kind: 'project', projectKey: project.key } : null;
+}
+
+function savedScope(instance: string | null) {
+  if (!instance) return null;
+  try { return window.localStorage.getItem(scopePreferenceKey(instance)); }
+  catch { return null; }
+}
 
 function WorkflowColors({ appearance, pending, save }: {
   appearance: SidebarAppearance | undefined;
@@ -64,24 +82,47 @@ function WorkflowColors({ appearance, pending, save }: {
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const connection = useRealtimeConnectionState();
-  const [catalog, setCatalog] = useState<{ instance: string | null; statuses: JiraStatus[]; complete: boolean }>();
+  const [state, setState] = useState<CatalogState>({ loading: true });
+  const [choice, setChoice] = useState<ScopeChoice>();
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const request = useRef(0);
+  const currentChoice = useRef<ScopeChoice | undefined>(undefined);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (value?: string) => {
+    const previous = currentChoice.current;
     const version = ++request.current;
-    setLoading(true);
-    setError('');
+    setState({ loading: true });
+    setExpanded(null);
     try {
-      const next = await rpc.call('workflowStatuses', null);
-      if (version === request.current) setCatalog(next);
+      const available = previous && value !== undefined ? previous.scopes
+        : await rpc.call('workflowScopes', null).catch(() => previous?.scopes ?? unavailableScopes);
+      if (version !== request.current) return;
+
+      const sameInstance = previous?.scopes.instance === available.instance;
+      const scopes = sameInstance && previous ? {
+        ...available,
+        boards: available.boards ?? previous.scopes.boards,
+        projects: available.projects ?? previous.scopes.projects,
+      } : available;
+      const board = `board:${available.activeBoardId}`;
+      const preferred = value ?? (sameInstance ? previous?.value : undefined);
+      const selected = [preferred, board, savedScope(scopes.instance)].find(candidate =>
+        candidate && (candidate === allStatuses || scopeForValue(scopes, candidate))) ?? allStatuses;
+      const scope = scopeForValue(scopes, selected);
+      const nextChoice = { scopes, value: selected };
+      currentChoice.current = nextChoice;
+      setChoice(nextChoice);
+      const next = await rpc.call('workflowStatuses', scopes.instance && scope ? { instance: scopes.instance, scope } : null);
+      if (version !== request.current) return;
+      if (scopes.instance && scopes.instance !== next.instance) {
+        currentChoice.current = undefined;
+        setChoice(undefined);
+        throw new Error('Подключение к Jira изменилось. Обнови список статусов.');
+      }
+      setState({ catalog: next });
     } catch (cause) {
-      if (version === request.current) setError(`Не удалось загрузить статусы: ${String(cause)}`);
-    } finally {
-      if (version === request.current) setLoading(false);
+      if (version === request.current) setState({ error: `Не удалось загрузить статусы: ${String(cause)}` });
     }
   }, [rpc]);
 
@@ -90,12 +131,16 @@ function WorkflowColors({ appearance, pending, save }: {
     return () => { request.current++; };
   }, [refresh, connection]);
   useRealtime('jira-instance-changed', () => {
-    setCatalog(undefined);
-    setExpanded(null);
+    currentChoice.current = undefined;
+    setChoice(undefined);
     void refresh();
   });
 
+  const loading = 'loading' in state;
+  const catalog = 'catalog' in state ? state.catalog : undefined;
   const instance = catalog?.instance;
+  const scopes = choice?.scopes;
+  const selected = choice?.value ?? allStatuses;
   const filter = query.trim().toLocaleLowerCase();
   const visibleStatuses = catalog?.statuses.filter(status => status.name.toLocaleLowerCase().includes(filter)) ?? [];
   const names = new Map<string, number>();
@@ -109,18 +154,47 @@ function WorkflowColors({ appearance, pending, save }: {
         </button>
       </div>
       {loading && <p role="status">Загрузка статусов…</p>}
-      {error && <p role="alert">{error}</p>}
+      {'error' in state && <p role="alert">{state.error}</p>}
       {catalog && !instance && <p className="text-sm text-muted-foreground">Подключи Jira в настройках Jira Boards.</p>}
       {instance && !catalog.complete && (
-        <p className="text-sm text-muted-foreground">Полный список Jira недоступен. Здесь статусы из уже загруженных задач.</p>
+        <p className="text-sm text-muted-foreground">{selected === allStatuses
+          ? 'Полный список Jira недоступен. Здесь статусы из уже загруженных задач.'
+          : 'Jira вернула метаданные только для части статусов доски.'}</p>
       )}
-      {catalog && instance && catalog.statuses.length === 0 && <p className="text-sm text-muted-foreground">Статусов пока нет.</p>}
-      {catalog && instance && catalog.statuses.length > 0 && (
-        <input type="search" aria-label="Поиск по статусам Jira" placeholder="Найти статус"
-          className="w-full rounded border border-input bg-background px-2 py-1 text-sm"
-          value={query} onChange={event => setQuery(event.target.value)} />
+      {(scopes?.instance || instance) && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="grid min-w-0 gap-1 text-xs">
+            Показать статусы
+            <select className="min-w-0 rounded border border-input bg-background px-2 py-1 text-sm"
+              value={selected} disabled={!scopes?.instance || !!pending}
+              onChange={event => {
+                if (!scopes?.instance) return;
+                const value = event.target.value;
+                try { window.localStorage.setItem(scopePreferenceKey(scopes.instance), value); } catch { /* optional preference */ }
+                void refresh(value);
+              }}>
+              <option value={allStatuses}>Все статусы</option>
+              {!!scopes?.boards?.length && <optgroup label="Доски">{scopes.boards.map(board =>
+                <option key={board.id} value={`board:${board.id}`}>{board.name}</option>)}</optgroup>}
+              {!!scopes?.projects?.length && <optgroup label="Проекты">{scopes.projects.map(project =>
+                <option key={project.key} value={`project:${project.key}`}>{project.key} · {project.name}</option>)}</optgroup>}
+            </select>
+          </label>
+          <label className="grid min-w-0 gap-1 text-xs">
+            Поиск по названию
+            <input type="search" aria-label="Поиск по статусам Jira" placeholder="Найти статус"
+              className="w-full rounded border border-input bg-background px-2 py-1 text-sm"
+              value={query} onChange={event => setQuery(event.target.value)} />
+          </label>
+        </div>
       )}
-      {filter && !visibleStatuses.length && <p className="text-sm text-muted-foreground">Такого статуса в списке нет.</p>}
+      {scopes?.instance && scopes.boards === null && <p className="text-xs text-muted-foreground">Список досок Jira недоступен.</p>}
+      {scopes?.instance && scopes.projects === null && <p className="text-xs text-muted-foreground">Список проектов Jira недоступен.</p>}
+      {catalog && instance && <p className="text-xs text-muted-foreground" aria-live="polite">
+        {visibleStatuses.length
+          ? `Показано ${visibleStatuses.length} из ${catalog.statuses.length}`
+          : filter ? 'Статусы по этому запросу не найдены.' : 'В выбранном списке нет статусов.'}
+      </p>}
       {instance && visibleStatuses.map(status => {
           const override = statusOverride(appearance, instance, status.id);
           const color = pending && 'statusId' in pending && pending.instance === instance && pending.statusId === status.id
