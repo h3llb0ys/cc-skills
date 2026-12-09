@@ -1,9 +1,16 @@
-import { groupKeySchema, type SoloStateView } from './solo-state';
+import {
+  groupKeySchema,
+  pickState,
+  resolveKeepGroupsForThreads,
+  type PickState,
+  type SidebarThreadIndex,
+  type SoloStateView,
+} from './solo-state';
 
 export const soloActionEvent = 'sidebar-solo:action';
 
 export type SoloActionDetail =
-  | { type: 'setSolo'; groups: string[] }
+  | { type: 'setSolo'; threadIds: string[]; keepGroups: string[] }
   | { type: 'stopSolo' };
 
 const sidebarSelector = '[data-testid="app-sidebar-body"]';
@@ -11,20 +18,48 @@ const topRowSelector = '[data-testid="app-sidebar-top-reserve-row"]';
 const headerSlotSelector = `${topRowSelector} [data-testid="sidebar-header-slot"]`;
 const threadListSelector = '[data-sidebar-visibility-group], [data-sidebar-sticky-group]';
 const groupRootSelector = '[data-sidebar-section-id], [data-sidebar-project-id], [data-sidebar-visibility-group]';
+const pinnedSelector = '[data-sidebar-visibility-group="pinned"], [data-sidebar-sticky-group]';
 const rowSelector = '[data-sidebar-rename-row]';
+const threadAnchorSelector = '[data-sidebar-thread-id]';
 
-export const targetIconSvg =
-  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
-  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-  '<circle cx="12" cy="12" r="9"></circle>' +
-  '<circle cx="12" cy="12" r="3" fill="currentColor"></circle></svg>';
+const targetIcons: Record<PickState, string> = {
+  all:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+    '<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3.2" fill="currentColor"></circle></svg>',
+  partial:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+    '<circle cx="12" cy="12" r="9"></circle><line x1="8" y1="12" x2="16" y2="12" stroke-width="2.2" stroke-linecap="round"></line></svg>',
+  none:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+    '<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="2.2" fill="currentColor" opacity="0.45"></circle></svg>',
+};
+
+const emptyIndex: SidebarThreadIndex = {
+  totalThreads: 0,
+  threads: [],
+  byGroup: new Map(),
+  groupOfThread: new Map(),
+  parentOfThread: new Map(),
+};
 
 interface GroupHeading {
   key: string;
   name: string;
   root: HTMLElement;
   row: HTMLElement;
+  dotHost: HTMLElement;
 }
+
+interface ThreadRowRef {
+  id: string;
+  row: HTMLElement;
+  dotHost: HTMLElement;
+  hideTarget: HTMLElement;
+}
+
+type ActiveMenuTarget =
+  | { kind: 'group'; key: string; name: string; trigger: HTMLElement }
+  | { kind: 'thread'; threadId: string; trigger: HTMLElement };
 
 function resolveGroupKey(root: HTMLElement): string | null {
   const candidate = root.dataset.sidebarSectionId
@@ -36,7 +71,7 @@ function resolveGroupKey(root: HTMLElement): string | null {
 }
 
 function isThreadRow(row: HTMLElement): boolean {
-  const link = row.querySelector<HTMLElement>('[data-sidebar-thread-id]');
+  const link = row.querySelector<HTMLElement>(threadAnchorSelector);
   return Boolean(link && link.closest(rowSelector) === row);
 }
 
@@ -51,10 +86,17 @@ function findGroupHeading(root: HTMLElement): GroupHeading | null {
       );
   if (!row || isThreadRow(row)) return null;
 
-  const title = row.querySelector<HTMLElement>('span.truncate');
+  const title = [...row.querySelectorAll<HTMLElement>('span.truncate')].find(
+    el => el.parentElement?.classList.contains('text-left') && !isThreadRow(el.closest<HTMLElement>(rowSelector) ?? row),
+  ) ?? row.querySelector<HTMLElement>('span.truncate');
   if (root.querySelector('[data-sidebar-rename-editor]')?.contains(title ?? row)) return null;
 
-  return { key, name: title?.textContent?.trim() || key, root, row };
+  const labelContainer = title?.parentElement?.classList.contains('text-left') ? title.parentElement : null;
+  const dotHost = labelContainer?.parentElement && row.contains(labelContainer.parentElement)
+    ? labelContainer.parentElement
+    : row;
+
+  return { key, name: title?.textContent?.trim() || key, root, row, dotHost };
 }
 
 function collectVisibleGroups(sidebar: HTMLElement): GroupHeading[] {
@@ -67,6 +109,54 @@ function collectVisibleGroups(sidebar: HTMLElement): GroupHeading[] {
     groups.push(found);
   }
   return groups;
+}
+
+function collectVisibleThreads(sidebar: HTMLElement, index: SidebarThreadIndex): ThreadRowRef[] {
+  const seen = new Set<string>();
+  const rows: ThreadRowRef[] = [];
+  for (const anchor of sidebar.querySelectorAll<HTMLElement>(threadAnchorSelector)) {
+    const id = anchor.dataset.sidebarThreadId;
+    if (!id || seen.has(id)) continue;
+    const row = anchor.closest<HTMLElement>(rowSelector);
+    if (!row || row.closest(pinnedSelector)) continue;
+    if (index.totalThreads > 0 && !index.groupOfThread.has(id)) continue;
+    seen.add(id);
+    const dotHost = anchor.parentElement && row.contains(anchor.parentElement) ? anchor.parentElement : row;
+    rows.push({ id, row, dotHost, hideTarget: row.closest<HTMLElement>('[data-index]') ?? row });
+  }
+  return rows;
+}
+
+function expandVisibleSoloThreads(soloThreads: readonly string[], index: SidebarThreadIndex): Set<string> {
+  const visible = new Set(soloThreads);
+  for (const id of soloThreads) {
+    let curr = index.parentOfThread.get(id) ?? null;
+    const guard = new Set<string>([id]);
+    while (curr && !guard.has(curr)) {
+      guard.add(curr);
+      visible.add(curr);
+      curr = index.parentOfThread.get(curr) ?? null;
+    }
+  }
+  return visible;
+}
+
+function pruneMap<K, V extends HTMLElement>(map: Map<K, V>, live?: Set<K>) {
+  for (const [key, node] of map) {
+    if (!live || !live.has(key)) {
+      node.remove();
+      map.delete(key);
+    }
+  }
+}
+
+function pruneAttrSet(set: Set<HTMLElement>, attr: string, live?: Set<HTMLElement>) {
+  for (const node of set) {
+    if (!live || !live.has(node)) {
+      node.removeAttribute(attr);
+      set.delete(node);
+    }
+  }
 }
 
 function createButton(
@@ -88,24 +178,29 @@ function createButton(
 export function mountSidebarSolo(doc: Document) {
   const win = doc.defaultView!;
   let state: SoloStateView | null = null;
+  let threadIndex: SidebarThreadIndex = emptyIndex;
   let picking = false;
   let picked = new Set<string>();
   let busy = false;
   let disposed = false;
   let queued = false;
   let lastBannerKey = '';
-  let activeMenu: { key: string; name: string; trigger: HTMLElement } | null = null;
+  let activeMenu: ActiveMenuTarget | null = null;
 
-  const dots = new Map<HTMLElement, HTMLButtonElement>();
+  const groupDots = new Map<HTMLElement, HTMLButtonElement>();
+  const threadDots = new Map<HTMLElement, HTMLButtonElement>();
+  const groupCounts = new Map<HTMLElement, HTMLSpanElement>();
   const markedRoots = new Set<HTMLElement>();
+  const markedThreadRows = new Set<HTMLElement>();
+  const hiddenTargets = new Set<HTMLElement>();
   const menuItems = new Set<HTMLElement>();
 
   const triggerBtn = doc.createElement('button');
   triggerBtn.type = 'button';
   triggerBtn.dataset.sidebarSoloTrigger = '';
-  triggerBtn.title = 'Solo-режим (выбрать секции)';
+  triggerBtn.title = 'Solo-режим (выбрать секции и треды)';
   triggerBtn.setAttribute('aria-label', 'Solo-режим');
-  triggerBtn.innerHTML = targetIconSvg;
+  triggerBtn.innerHTML = targetIcons.all;
   triggerBtn.addEventListener('click', () => {
     if (!busy) picking ? cancelPicking() : enterPicking();
   });
@@ -119,9 +214,40 @@ export function mountSidebarSolo(doc: Document) {
     if (!disposed) win.dispatchEvent(new win.CustomEvent<SoloActionDetail>(soloActionEvent, { detail }));
   }
 
+  function liveSoloThreads(): string[] {
+    const raw = state?.active ? state.soloThreads : [];
+    return threadIndex.totalThreads > 0 ? raw.filter(id => threadIndex.groupOfThread.has(id)) : raw;
+  }
+
+  function submitSoloThreads(threadIds: readonly string[]): boolean {
+    const keepGroups = resolveKeepGroupsForThreads(threadIds, threadIndex);
+    if (threadIds.length === 0 || keepGroups.length === 0) return false;
+    dispatchAction({ type: 'setSolo', threadIds: [...new Set(threadIds)], keepGroups });
+    return true;
+  }
+
+  function getGroupThreadIds(groupKey: string, sidebar?: HTMLElement): string[] {
+    const fromIndex = threadIndex.byGroup.get(groupKey);
+    if (fromIndex && fromIndex.length > 0) return fromIndex.map(t => t.id);
+    if (!sidebar) return [];
+    const root = collectVisibleGroups(sidebar).find(g => g.key === groupKey)?.root;
+    if (!root) return [];
+    return [...root.querySelectorAll<HTMLElement>(threadAnchorSelector)]
+      .map(el => el.dataset.sidebarThreadId)
+      .filter((id): id is string => Boolean(id));
+  }
+
+  function toggleGroupSelection(groupKey: string, sidebar?: HTMLElement) {
+    const ids = getGroupThreadIds(groupKey, sidebar);
+    if (ids.length === 0) return;
+    const allPicked = ids.every(id => picked.has(id));
+    for (const id of ids) allPicked ? picked.delete(id) : picked.add(id);
+    refresh();
+  }
+
   function enterPicking() {
     picking = true;
-    picked = new Set(state?.active ? state.soloGroups : []);
+    picked = new Set(liveSoloThreads());
     refresh();
   }
 
@@ -132,23 +258,112 @@ export function mountSidebarSolo(doc: Document) {
   }
 
   function applyPicking() {
-    const groups = [...picked];
-    if (groups.length === 0) return;
+    const ids = [...picked];
+    if (!submitSoloThreads(ids)) return;
     picking = false;
     picked.clear();
-    dispatchAction({ type: 'setSolo', groups });
     refresh();
   }
 
   function clearPickDecorations() {
-    for (const [row, dot] of dots) {
-      dot.remove();
-      dots.delete(row);
+    pruneMap(groupDots);
+    pruneMap(threadDots);
+    pruneAttrSet(markedRoots, 'data-sidebar-solo-state');
+    pruneAttrSet(markedThreadRows, 'data-sidebar-solo-thread-state');
+  }
+
+  function buildBannerHead(count: number, total: number): HTMLElement {
+    const head = doc.createElement('div');
+    head.className = 'bb-solo-banner-head';
+
+    const left = doc.createElement('div');
+    left.className = 'bb-solo-banner-left';
+
+    const icon = doc.createElement('span');
+    icon.className = 'bb-solo-banner-icon';
+    icon.innerHTML = targetIcons.all;
+
+    const label = doc.createElement('span');
+    label.className = 'bb-solo-banner-label';
+    label.textContent = picking ? 'Выбор Solo' : 'Soloing';
+
+    const counter = doc.createElement('span');
+    counter.className = 'bb-solo-banner-count';
+    counter.textContent = total > 0 ? `${count}/${total}` : `${count}`;
+
+    left.append(icon, label, counter);
+
+    const actions = doc.createElement('div');
+    actions.className = 'bb-solo-banner-actions';
+    if (picking) {
+      actions.append(
+        createButton(doc, 'Готово', 'bb-solo-btn bb-solo-btn-primary', picked.size === 0 || busy, applyPicking),
+        createButton(doc, 'Отмена', 'bb-solo-btn', busy, cancelPicking),
+      );
+    } else {
+      actions.append(
+        createButton(doc, 'Настроить', 'bb-solo-btn', busy, enterPicking),
+        createButton(doc, 'Stop Soloing', 'bb-solo-btn', busy, () => dispatchAction({ type: 'stopSolo' })),
+      );
     }
-    for (const root of markedRoots) {
-      root.removeAttribute('data-sidebar-solo-state');
-      markedRoots.delete(root);
+    head.append(left, actions);
+    return head;
+  }
+
+  function buildInlinePicker(): HTMLElement | null {
+    if (!state) return null;
+    const list = doc.createElement('div');
+    list.className = 'bb-solo-picker-list';
+
+    for (const group of state.availableGroups) {
+      const threads = threadIndex.byGroup.get(group.key) ?? [];
+      if (threads.length === 0) continue;
+      const pickedInGroup = threads.filter(t => picked.has(t.id)).length;
+      const gState = pickState(pickedInGroup, threads.length);
+
+      const groupBtn = doc.createElement('button');
+      groupBtn.type = 'button';
+      groupBtn.className = 'bb-solo-picker-item bb-solo-picker-group';
+      groupBtn.dataset.pickerKey = `group:${group.key}`;
+      groupBtn.dataset.pickState = gState;
+      groupBtn.setAttribute('aria-pressed', gState === 'all' ? 'true' : 'false');
+      groupBtn.disabled = busy;
+      groupBtn.innerHTML = `<span class="bb-solo-picker-dot">${targetIcons[gState]}</span>`;
+
+      const gName = doc.createElement('span');
+      gName.className = 'bb-solo-picker-name';
+      gName.textContent = group.name;
+
+      const gCnt = doc.createElement('span');
+      gCnt.className = 'bb-solo-picker-cnt';
+      gCnt.textContent = `${pickedInGroup}/${threads.length}`;
+
+      groupBtn.append(gName, gCnt);
+      groupBtn.addEventListener('click', () => toggleGroupSelection(group.key));
+      list.append(groupBtn);
+
+      for (const thread of threads) {
+        const tState: PickState = picked.has(thread.id) ? 'all' : 'none';
+        const tBtn = doc.createElement('button');
+        tBtn.type = 'button';
+        tBtn.className = 'bb-solo-picker-item bb-solo-picker-thread';
+        tBtn.dataset.pickerKey = `thread:${thread.id}`;
+        tBtn.setAttribute('aria-pressed', tState === 'all' ? 'true' : 'false');
+        tBtn.disabled = busy;
+        tBtn.innerHTML = `<span class="bb-solo-picker-dot">${targetIcons[tState]}</span>`;
+        const tName = doc.createElement('span');
+        tName.className = 'bb-solo-picker-name';
+        tName.textContent = thread.title;
+        tBtn.append(tName);
+        tBtn.addEventListener('click', () => {
+          picked.has(thread.id) ? picked.delete(thread.id) : picked.add(thread.id);
+          refresh();
+        });
+        list.append(tBtn);
+      }
     }
+
+    return list;
   }
 
   function renderBanner(sidebar: HTMLElement) {
@@ -159,92 +374,97 @@ export function mountSidebarSolo(doc: Document) {
       return;
     }
 
-    const count = picking ? picked.size : (state?.soloGroups.length ?? 0);
-    const total = Math.max(state?.availableGroups.length ?? 0, collectVisibleGroups(sidebar).length, count);
+    const total = Math.max(threadIndex.totalThreads, collectVisibleThreads(sidebar, threadIndex).length);
+    const count = picking ? picked.size : liveSoloThreads().length;
     const showInlinePicker = picking && Boolean(state?.active) && (state?.availableGroups.length ?? 0) > 0;
     const pickedSig = showInlinePicker ? [...picked].sort().join(',') : '';
     const groupsSig = showInlinePicker ? (state?.availableGroups.map(g => g.key).join(',') ?? '') : '';
     const nextKey = `${picking}|${Boolean(state?.active)}|${count}|${total}|${busy}|${pickedSig}|${groupsSig}`;
 
     if (nextKey !== lastBannerKey) {
-      const focusedPickerKey =
+      const focusedKey =
         doc.activeElement instanceof win.HTMLElement && banner.contains(doc.activeElement)
           ? doc.activeElement.dataset.pickerKey
           : undefined;
 
       lastBannerKey = nextKey;
       banner.innerHTML = '';
-
-      const head = doc.createElement('div');
-      head.className = 'bb-solo-banner-head';
-
-      const left = doc.createElement('div');
-      left.className = 'bb-solo-banner-left';
-
-      const icon = doc.createElement('span');
-      icon.className = 'bb-solo-banner-icon';
-      icon.innerHTML = targetIconSvg;
-
-      const label = doc.createElement('span');
-      label.className = 'bb-solo-banner-label';
-      label.textContent = picking ? 'Выбор Solo' : 'Soloing';
-
-      const counter = doc.createElement('span');
-      counter.className = 'bb-solo-banner-count';
-      counter.textContent = total > 0 ? `${count}/${total}` : `${count}`;
-
-      left.append(icon, label, counter);
-
-      const actions = doc.createElement('div');
-      actions.className = 'bb-solo-banner-actions';
-      if (picking) {
-        actions.append(
-          createButton(doc, 'Готово', 'bb-solo-btn bb-solo-btn-primary', picked.size === 0 || busy, applyPicking),
-          createButton(doc, 'Отмена', 'bb-solo-btn', busy, cancelPicking),
-        );
-      } else {
-        actions.append(
-          createButton(doc, 'Настроить', 'bb-solo-btn', busy, enterPicking),
-          createButton(doc, 'Stop Soloing', 'bb-solo-btn', busy, () => dispatchAction({ type: 'stopSolo' })),
-        );
-      }
-      head.append(left, actions);
-      banner.append(head);
-
-      if (showInlinePicker && state) {
-        const list = doc.createElement('div');
-        list.className = 'bb-solo-picker-list';
-        for (const group of state.availableGroups) {
-          const isPicked = picked.has(group.key);
-          const rowBtn = doc.createElement('button');
-          rowBtn.type = 'button';
-          rowBtn.className = 'bb-solo-picker-item';
-          rowBtn.dataset.pickerKey = group.key;
-          rowBtn.setAttribute('aria-pressed', isPicked ? 'true' : 'false');
-          rowBtn.disabled = busy;
-          rowBtn.innerHTML = `<span class="bb-solo-picker-dot">${targetIconSvg}</span>`;
-          const nameSpan = doc.createElement('span');
-          nameSpan.className = 'bb-solo-picker-name';
-          nameSpan.textContent = group.name;
-          rowBtn.append(nameSpan);
-          rowBtn.addEventListener('click', () => {
-            picked.has(group.key) ? picked.delete(group.key) : picked.add(group.key);
-            refresh();
-          });
-          list.append(rowBtn);
-        }
-        banner.append(list);
-
-        if (focusedPickerKey) {
-          const restored = [...list.querySelectorAll<HTMLButtonElement>('[data-picker-key]')].find(
-            el => el.dataset.pickerKey === focusedPickerKey,
-          );
-          restored?.focus();
+      banner.append(buildBannerHead(count, total));
+      if (showInlinePicker) {
+        const picker = buildInlinePicker();
+        if (picker) {
+          banner.append(picker);
+          if (focusedKey) {
+            const restored = [...picker.querySelectorAll<HTMLButtonElement>('[data-picker-key]')].find(
+              el => el.dataset.pickerKey === focusedKey,
+            );
+            restored?.focus();
+          }
         }
       }
     }
 
     if (banner.previousElementSibling !== topRow) topRow.after(banner);
+  }
+
+  function renderGroupCounts(sidebar: HTMLElement) {
+    if (!picking && !state?.active) {
+      pruneMap(groupCounts);
+      return;
+    }
+
+    const activeSet = picking ? picked : new Set(liveSoloThreads());
+    const liveHosts = new Set<HTMLElement>();
+
+    for (const group of collectVisibleGroups(sidebar)) {
+      const ids = getGroupThreadIds(group.key, sidebar);
+      if (ids.length === 0) continue;
+      liveHosts.add(group.dotHost);
+
+      const selected = ids.filter(id => activeSet.has(id)).length;
+      let badge = groupCounts.get(group.dotHost);
+      if (!badge || !group.dotHost.contains(badge)) {
+        badge = doc.createElement('span');
+        badge.dataset.sidebarSoloCount = '';
+        const menuTrigger = group.dotHost.querySelector('button[aria-haspopup="menu"]');
+        menuTrigger ? menuTrigger.before(badge) : group.dotHost.append(badge);
+        groupCounts.set(group.dotHost, badge);
+      }
+
+      const nextText = `${selected}/${ids.length}`;
+      if (badge.textContent !== nextText) badge.textContent = nextText;
+      badge.dataset.hasSelected = selected > 0 ? 'true' : 'false';
+    }
+
+    pruneMap(groupCounts, liveHosts);
+  }
+
+  function syncDot(
+    map: Map<HTMLElement, HTMLButtonElement>,
+    host: HTMLElement,
+    kind: 'group' | 'thread',
+    ariaLabel: string,
+    pState: PickState,
+    onClick: () => void,
+  ): HTMLButtonElement {
+    let dot = map.get(host);
+    if (!dot || !host.contains(dot)) {
+      dot = doc.createElement('button');
+      dot.type = 'button';
+      dot.dataset.sidebarSoloDot = kind;
+      dot.setAttribute('aria-label', ariaLabel);
+      dot.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick();
+      });
+      host.prepend(dot);
+      map.set(host, dot);
+    }
+    dot.dataset.pickState = pState;
+    dot.setAttribute('aria-pressed', pState === 'all' ? 'true' : 'false');
+    if (dot.innerHTML !== targetIcons[pState]) dot.innerHTML = targetIcons[pState];
+    return dot;
   }
 
   function renderPickDots(sidebar: HTMLElement) {
@@ -253,59 +473,86 @@ export function mountSidebarSolo(doc: Document) {
       return;
     }
 
-    const liveRows = new Set<HTMLElement>();
+    const liveGroupHosts = new Set<HTMLElement>();
     const liveRoots = new Set<HTMLElement>();
 
     for (const group of collectVisibleGroups(sidebar)) {
-      liveRows.add(group.row);
+      const ids = getGroupThreadIds(group.key, sidebar);
+      liveGroupHosts.add(group.dotHost);
       liveRoots.add(group.root);
 
-      const isPicked = picked.has(group.key);
-      const nextState = isPicked ? 'picked' : 'dimmed';
+      const selected = ids.filter(id => picked.has(id)).length;
+      const gState = pickState(selected, ids.length);
+      const nextState = selected > 0 ? 'picked' : 'dimmed';
       if (group.root.dataset.sidebarSoloState !== nextState) group.root.dataset.sidebarSoloState = nextState;
       markedRoots.add(group.root);
 
-      let dot = dots.get(group.row);
-      if (!dot || !group.row.contains(dot)) {
-        dot = doc.createElement('button');
-        dot.type = 'button';
-        dot.dataset.sidebarSoloDot = '';
-        dot.setAttribute('aria-label', `Выбрать «${group.name}» для Solo`);
-        dot.innerHTML = targetIconSvg;
-        dot.addEventListener('click', event => {
-          event.preventDefault();
-          event.stopPropagation();
-          const key = dot!.dataset.soloGroupKey;
-          if (!key) return;
-          picked.has(key) ? picked.delete(key) : picked.add(key);
-          refresh();
-        });
-        group.row.prepend(dot);
-        dots.set(group.row, dot);
-      }
-
+      const dot = syncDot(
+        groupDots,
+        group.dotHost,
+        'group',
+        `Выбрать все треды «${group.name}» для Solo`,
+        gState,
+        () => {
+          const key = dot.dataset.soloGroupKey;
+          if (key) toggleGroupSelection(key, sidebar);
+        },
+      );
       dot.dataset.soloGroupKey = group.key;
-      dot.setAttribute('aria-pressed', isPicked ? 'true' : 'false');
     }
 
-    for (const [row, dot] of dots) {
-      if (!liveRows.has(row)) {
-        dot.remove();
-        dots.delete(row);
-      }
+    const liveThreadHosts = new Set<HTMLElement>();
+    const liveThreadRows = new Set<HTMLElement>();
+
+    for (const item of collectVisibleThreads(sidebar, threadIndex)) {
+      liveThreadHosts.add(item.dotHost);
+      liveThreadRows.add(item.row);
+
+      const tState: PickState = picked.has(item.id) ? 'all' : 'none';
+      const nextState = tState === 'all' ? 'picked' : 'dimmed';
+      if (item.row.dataset.sidebarSoloThreadState !== nextState) item.row.dataset.sidebarSoloThreadState = nextState;
+      markedThreadRows.add(item.row);
+
+      const dot = syncDot(threadDots, item.dotHost, 'thread', 'Выбрать тред для Solo', tState, () => {
+        const id = dot.dataset.soloThreadId;
+        if (!id) return;
+        picked.has(id) ? picked.delete(id) : picked.add(id);
+        refresh();
+      });
+      dot.dataset.soloThreadId = item.id;
     }
-    for (const root of markedRoots) {
-      if (!liveRoots.has(root)) {
-        root.removeAttribute('data-sidebar-solo-state');
-        markedRoots.delete(root);
-      }
-    }
+
+    pruneMap(groupDots, liveGroupHosts);
+    pruneMap(threadDots, liveThreadHosts);
+    pruneAttrSet(markedRoots, 'data-sidebar-solo-state', liveRoots);
+    pruneAttrSet(markedThreadRows, 'data-sidebar-solo-thread-state', liveThreadRows);
   }
 
-  function renderContextMenu() {
-    for (const item of menuItems) {
-      if (!item.isConnected) menuItems.delete(item);
+  function renderActiveFilter(sidebar: HTMLElement) {
+    const soloIds = liveSoloThreads();
+    if (!state?.active || picking || soloIds.length === 0) {
+      pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
+      return;
     }
+
+    const visibleSolo = expandVisibleSoloThreads(soloIds, threadIndex);
+    const liveHidden = new Set<HTMLElement>();
+
+    for (const item of collectVisibleThreads(sidebar, threadIndex)) {
+      if (!visibleSolo.has(item.id)) {
+        if (item.hideTarget.dataset.sidebarSoloHidden !== 'true') {
+          item.hideTarget.dataset.sidebarSoloHidden = 'true';
+        }
+        liveHidden.add(item.hideTarget);
+        hiddenTargets.add(item.hideTarget);
+      }
+    }
+
+    pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden', liveHidden);
+  }
+
+  function renderContextMenu(sidebar: HTMLElement) {
+    for (const item of menuItems) if (!item.isConnected) menuItems.delete(item);
     if (!activeMenu?.trigger.isConnected) return;
 
     const menuId = activeMenu.trigger.getAttribute('aria-controls');
@@ -313,9 +560,45 @@ export function mountSidebarSolo(doc: Document) {
     if (!menu || menu.getAttribute('role') !== 'menu' || menu.dataset.state !== 'open') return;
     if (menu.querySelector('[data-sidebar-solo-menu]')) return;
 
-    const targetKey = activeMenu.key;
-    const soloList = state?.active ? state.soloGroups : [];
-    const inSolo = soloList.includes(targetKey);
+    const currentSolo = liveSoloThreads();
+    const target = activeMenu;
+    let label = 'Solo';
+    let onClickAction: () => void;
+
+    if (target.kind === 'group') {
+      const ids = getGroupThreadIds(target.key, sidebar);
+      if (ids.length === 0) return;
+      const allInSolo = currentSolo.length > 0 && ids.every(id => currentSolo.includes(id));
+      const remaining = currentSolo.filter(id => !ids.includes(id));
+      label = allInSolo && remaining.length === 0
+        ? 'Stop Soloing'
+        : allInSolo
+          ? 'Убрать секцию из Solo'
+          : state?.active
+            ? 'Solo только эту секцию'
+            : 'Solo';
+      onClickAction = () => {
+        if (allInSolo && remaining.length === 0) dispatchAction({ type: 'stopSolo' });
+        else if (allInSolo) submitSoloThreads(remaining);
+        else submitSoloThreads(ids);
+      };
+    } else {
+      if (threadIndex.totalThreads > 0 && !threadIndex.groupOfThread.has(target.threadId)) return;
+      const inSolo = currentSolo.includes(target.threadId);
+      const remaining = currentSolo.filter(id => id !== target.threadId);
+      label = inSolo && remaining.length === 0
+        ? 'Stop Soloing'
+        : inSolo
+          ? 'Убрать тред из Solo'
+          : state?.active
+            ? 'Solo только этот тред'
+            : 'Solo';
+      onClickAction = () => {
+        if (inSolo && remaining.length === 0) dispatchAction({ type: 'stopSolo' });
+        else if (inSolo) submitSoloThreads(remaining);
+        else submitSoloThreads([target.threadId]);
+      };
+    }
 
     const item = doc.createElement('button');
     item.type = 'button';
@@ -326,16 +609,10 @@ export function mountSidebarSolo(doc: Document) {
 
     const icon = doc.createElement('span');
     icon.className = 'bb-solo-menu-icon';
-    icon.innerHTML = targetIconSvg;
+    icon.innerHTML = targetIcons.all;
 
     const text = doc.createElement('span');
-    text.textContent = inSolo && soloList.length === 1
-      ? 'Stop Soloing'
-      : inSolo
-        ? 'Убрать из Solo'
-        : state?.active
-          ? 'Solo только эту'
-          : 'Solo';
+    text.textContent = label;
 
     item.append(icon, text);
     item.addEventListener('click', event => {
@@ -343,10 +620,7 @@ export function mountSidebarSolo(doc: Document) {
       event.stopPropagation();
       menu.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       win.requestAnimationFrame(() => {
-        if (disposed) return;
-        if (inSolo && soloList.length === 1) dispatchAction({ type: 'stopSolo' });
-        else if (inSolo) dispatchAction({ type: 'setSolo', groups: soloList.filter(k => k !== targetKey) });
-        else dispatchAction({ type: 'setSolo', groups: [targetKey] });
+        if (!disposed) onClickAction();
       });
     });
 
@@ -366,6 +640,8 @@ export function mountSidebarSolo(doc: Document) {
       lastBannerKey = '';
       banner.remove();
       clearPickDecorations();
+      pruneMap(groupCounts);
+      pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
       return;
     }
 
@@ -376,8 +652,10 @@ export function mountSidebarSolo(doc: Document) {
     if (triggerBtn.parentElement !== header) header.append(triggerBtn);
 
     renderBanner(sidebar);
+    renderGroupCounts(sidebar);
     renderPickDots(sidebar);
-    renderContextMenu();
+    renderActiveFilter(sidebar);
+    renderContextMenu(sidebar);
   }
 
   function schedule() {
@@ -392,15 +670,19 @@ export function mountSidebarSolo(doc: Document) {
     if (!(node instanceof win.Element) || node.closest('[role="menu"]')) return;
     activeMenu = null;
 
-    const root = node.closest<HTMLElement>(groupRootSelector);
-    if (!root || node.closest('[data-sidebar-thread-id]')) return;
-
-    const found = findGroupHeading(root);
-    if (!found || !found.row.contains(node)) return;
-    if (node !== found.row && node.closest(rowSelector) !== found.row) return;
-
     const trigger = node.closest<HTMLElement>('button[aria-haspopup="menu"]');
-    if (trigger) activeMenu = { key: found.key, name: found.name, trigger };
+    const row = trigger?.closest<HTMLElement>(rowSelector);
+    if (!trigger || !row || row.closest(pinnedSelector)) return;
+
+    if (isThreadRow(row)) {
+      const threadId = row.querySelector<HTMLElement>(threadAnchorSelector)?.dataset.sidebarThreadId;
+      if (threadId) activeMenu = { kind: 'thread', threadId, trigger };
+      return;
+    }
+
+    const root = row.closest<HTMLElement>(groupRootSelector);
+    const found = root ? findGroupHeading(root) : null;
+    if (found && found.row === row) activeMenu = { kind: 'group', key: found.key, name: found.name, trigger };
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -454,7 +736,11 @@ export function mountSidebarSolo(doc: Document) {
 
   function isOwnNode(node: Node): boolean {
     if (node === banner || node === triggerBtn || banner.contains(node)) return true;
-    return node instanceof win.Element && (node.matches('[data-sidebar-solo-dot]') || node.matches('[data-sidebar-solo-menu]'));
+    return node instanceof win.Element && (
+      node.matches('[data-sidebar-solo-dot]') ||
+      node.matches('[data-sidebar-solo-count]') ||
+      node.matches('[data-sidebar-solo-menu]')
+    );
   }
 
   doc.addEventListener('keydown', onKeyDown, true);
@@ -497,14 +783,16 @@ export function mountSidebarSolo(doc: Document) {
       'data-sidebar-section-id',
       'data-sidebar-project-id',
       'data-sidebar-visibility-group',
+      'data-sidebar-thread-id',
     ],
   });
 
   refresh();
 
   return {
-    update(next: SoloStateView | null, isBusy = false) {
+    update(next: SoloStateView | null, index: SidebarThreadIndex = emptyIndex, isBusy = false) {
       state = next;
+      threadIndex = index;
       busy = isBusy;
       refresh();
     },
@@ -516,6 +804,8 @@ export function mountSidebarSolo(doc: Document) {
       triggerBtn.remove();
       banner.remove();
       clearPickDecorations();
+      pruneMap(groupCounts);
+      pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
       for (const item of menuItems) item.remove();
       menuItems.clear();
     },

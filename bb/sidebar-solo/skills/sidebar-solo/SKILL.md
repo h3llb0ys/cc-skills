@@ -3,10 +3,10 @@ name: sidebar-solo
 description: Explain and operate Solo focus mode for BB's standard Thread list supplied by the Sidebar Solo plugin.
 ---
 
-Sidebar Solo adds GitKraken-style focus mode to BB's standard Thread list without replacing the sidebar.
+Sidebar Solo adds GitKraken-style focus mode for sections/projects and individual threads in BB's standard Thread list without replacing the sidebar.
 
-- Click the `◎` button in the sidebar header to toggle pick mode, select one or more sections/projects/machines with their left target dots, and press **Готово**.
-- Or open a section/project heading menu and choose **Solo** (or **Убрать из Solo** / **Stop Soloing**).
-- Active Solo displays a `Soloing N/M` banner above the list with **Настроить** and **Stop Soloing**.
-- Under the hood it snapshots `thread-list`'s `hiddenGroups` preference before hiding unselected groups and restores that snapshot on **Stop Soloing**. `Pinned` remains visible.
-- Settings → Plugins → Sidebar Solo also lets you toggle groups, stop Solo, or resume the last Solo selection.
+- Click `◎` in the sidebar header to enter pick mode: click a section dot to toggle all its threads (partial state shows `⊖`), or click individual thread dots, then press **Готово**.
+- Or open a section or thread menu and choose **Solo** / **Убрать из Solo** / **Stop Soloing**.
+- Active Solo shows a `Soloing N/M` thread counter banner above the list and `selected/total` counts on each section, with **Настроить** and **Stop Soloing**.
+- Groups with zero selected threads hide via `thread-list`'s `hiddenGroups` (restored from snapshot on **Stop Soloing**); non-selected rows inside partially selected groups collapse to `0px`. `Pinned` remains visible.
+- Settings → Plugins → Sidebar Solo also lets you toggle sections/threads, stop Solo, or resume the last Solo selection.

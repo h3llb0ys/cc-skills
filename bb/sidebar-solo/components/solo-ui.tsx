@@ -1,16 +1,29 @@
-import { useEffect, useState } from 'react';
-import { experimental_useRpcQuery, useRealtime, useRpc } from '@get-bb/plugin-sdk/app';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  experimental_useRpcQuery,
+  experimental_useSidebarThreads,
+  useRealtime,
+  useRpc,
+} from '@get-bb/plugin-sdk/app';
 import { rpcContract } from '../server';
-import type { SoloStateView } from '../lib/solo-state';
+import {
+  buildSidebarThreadIndex,
+  pickState,
+  resolveKeepGroupsForThreads,
+  type PickState,
+  type SidebarThreadIndex,
+  type SoloStateView,
+} from '../lib/solo-state';
 import { mountSidebarSolo, soloActionEvent, type SoloActionDetail } from '../lib/sidebar-solo';
 
 let controller: ReturnType<typeof mountSidebarSolo> | undefined;
 let latestState: SoloStateView | null = null;
+let latestIndex: SidebarThreadIndex | undefined;
 let latestBusy = false;
 
 export function mountSoloContentScript() {
   controller = mountSidebarSolo(document);
-  controller.update(latestState, latestBusy);
+  controller.update(latestState, latestIndex, latestBusy);
   return () => {
     controller?.dispose();
     controller = undefined;
@@ -25,21 +38,15 @@ function useSoloQuery() {
   return query;
 }
 
-function TargetGlyph() {
+function TargetGlyph({ state = 'all' }: { state?: PickState }) {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
       <circle cx="12" cy="12" r="9" />
-      <circle cx="12" cy="12" r="3" fill="currentColor" />
+      {state === 'partial' ? (
+        <line x1="8" y1="12" x2="16" y2="12" strokeWidth="2.2" strokeLinecap="round" />
+      ) : (
+        <circle cx="12" cy="12" r={state === 'all' ? '3.2' : '2.2'} fill="currentColor" opacity={state === 'all' ? 1 : 0.45} />
+      )}
     </svg>
   );
 }
@@ -47,13 +54,25 @@ function TargetGlyph() {
 export function SoloOverlay() {
   const rpc = useRpc<typeof rpcContract>();
   const query = useSoloQuery();
+  const { threads, projects } = experimental_useSidebarThreads();
   const [busy, setBusy] = useState(false);
+
+  const organizationMode = query.data?.organizationMode ?? latestState?.organizationMode ?? 'chronological';
+  const personalProjectIds = useMemo(
+    () => new Set(projects.filter(p => p.isPersonal).map(p => p.id)),
+    [projects],
+  );
+  const threadIndex = useMemo(
+    () => buildSidebarThreadIndex(threads, organizationMode, personalProjectIds),
+    [threads, organizationMode, personalProjectIds],
+  );
 
   useEffect(() => {
     if (!busy && query.data) latestState = query.data;
+    latestIndex = threadIndex;
     latestBusy = busy;
-    controller?.update(latestState, latestBusy);
-  }, [query.data, busy]);
+    controller?.update(latestState, latestIndex, latestBusy);
+  }, [query.data, threadIndex, busy]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -63,9 +82,9 @@ export function SoloOverlay() {
       void (async () => {
         try {
           latestState = detail.type === 'setSolo'
-            ? await rpc.call('setSolo', { groups: detail.groups })
+            ? await rpc.call('setSolo', { threadIds: detail.threadIds, keepGroups: detail.keepGroups })
             : await rpc.call('stopSolo', null);
-          controller?.update(latestState, true);
+          controller?.update(latestState, latestIndex, true);
           await query.refetch();
         } catch (err) {
           console.error('[sidebar-solo] RPC failed:', err);
@@ -85,20 +104,41 @@ export function SoloOverlay() {
 export function SoloSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const query = useSoloQuery();
+  const { threads, projects } = experimental_useSidebarThreads();
   const [selected, setSelected] = useState<string[]>([]);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = query.data;
 
+  const personalProjectIds = useMemo(
+    () => new Set(projects.filter(p => p.isPersonal).map(p => p.id)),
+    [projects],
+  );
+  const threadIndex = useMemo(
+    () => buildSidebarThreadIndex(threads, data?.organizationMode ?? 'chronological', personalProjectIds),
+    [threads, data?.organizationMode, personalProjectIds],
+  );
+
   useEffect(() => {
     if (!data || dirty) return;
-    setSelected(data.active ? data.soloGroups : []);
+    setSelected(data.active ? data.soloThreads : []);
   }, [data, dirty]);
 
-  function toggleGroup(key: string) {
+  function toggleThread(id: string) {
     setDirty(true);
-    setSelected(prev => (prev.includes(key) ? prev.filter(item => item !== key) : [...prev, key]));
+    setSelected(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
+  }
+
+  function toggleGroup(groupKey: string) {
+    const ids = (threadIndex.byGroup.get(groupKey) ?? []).map(t => t.id);
+    if (ids.length === 0) return;
+    setDirty(true);
+    setSelected(prev => {
+      const allSelected = ids.every(id => prev.includes(id));
+      if (allSelected) return prev.filter(id => !ids.includes(id));
+      return [...new Set([...prev, ...ids])];
+    });
   }
 
   async function runAction(work: () => Promise<unknown>, fallbackError: string, clearSelection = false) {
@@ -130,33 +170,39 @@ export function SoloSettings() {
   if (!data) {
     return (
       <div className="bb-solo-settings" data-bb-plugin="sidebar-solo">
-        <p className="bb-solo-settings-hint">Загрузка групп сайдбара…</p>
+        <p className="bb-solo-settings-hint">Загрузка тредов сайдбара…</p>
       </div>
     );
   }
 
-  const availableSet = new Set(data.availableGroups.map(g => g.key));
-  const resumableLast = data.lastSoloGroups.filter(key => availableSet.has(key));
+  const activeSoloCount = data.soloThreads.filter(id => threadIndex.groupOfThread.has(id)).length;
+  const resumableLast = data.lastSoloThreads.filter(id => threadIndex.groupOfThread.has(id));
+  const resumableKeepGroups = resolveKeepGroupsForThreads(resumableLast, threadIndex);
+  const selectedKeepGroups = resolveKeepGroupsForThreads(selected, threadIndex);
 
   return (
     <div className="bb-solo-settings" data-bb-plugin="sidebar-solo">
       <p className="bb-solo-settings-hint">
-        Скрывает остальные группы стандартного Thread list через нативный hiddenGroups и возвращает исходное состояние
-        одним кликом. Pinned всегда остаётся видимым.
+        Выбирайте секции целиком или отдельные треды. Пустые секции скрываются через нативный hiddenGroups, чужие
+        треды в частично выбранных секциях сворачиваются. Pinned всегда остаётся видимым.
       </p>
 
       <div className="bb-solo-settings-status">
         <span className="bb-solo-settings-badge" data-active={data.active ? 'true' : 'false'}>
-          <TargetGlyph />
-          {data.active ? `Soloing ${data.soloGroups.length}/${data.availableGroups.length}` : 'Solo не активен'}
+          <TargetGlyph state="all" />
+          {data.active ? `Soloing ${activeSoloCount}/${threadIndex.totalThreads}` : 'Solo не активен'}
         </span>
         <div className="bb-solo-settings-actions">
-          {!data.active && resumableLast.length > 0 && (
+          {!data.active && resumableLast.length > 0 && resumableKeepGroups.length > 0 && (
             <button
               type="button"
               className="bb-solo-btn"
               disabled={busy}
-              onClick={() => void runAction(() => rpc.call('setSolo', { groups: resumableLast }), 'Не удалось восстановить Solo')}
+              onClick={() =>
+                void runAction(
+                  () => rpc.call('setSolo', { threadIds: resumableLast, keepGroups: resumableKeepGroups }),
+                  'Не удалось восстановить Solo',
+                )}
             >
               Вернуть последний ({resumableLast.length})
             </button>
@@ -176,22 +222,44 @@ export function SoloSettings() {
 
       <div className="bb-solo-settings-list">
         {data.availableGroups.map(group => {
-          const checked = selected.includes(group.key);
+          const groupThreads = threadIndex.byGroup.get(group.key) ?? [];
+          if (groupThreads.length === 0) return null;
+          const pickedCount = groupThreads.filter(t => selected.includes(t.id)).length;
+          const gState = pickState(pickedCount, groupThreads.length);
           return (
-            <button
-              key={group.key}
-              type="button"
-              className="bb-solo-settings-row"
-              aria-pressed={checked}
-              disabled={busy}
-              onClick={() => toggleGroup(group.key)}
-            >
-              <span className="bb-solo-settings-dot" data-checked={checked ? 'true' : 'false'}>
-                <TargetGlyph />
-              </span>
-              <span className="bb-solo-settings-name">{group.name}</span>
-              <span className="bb-solo-settings-kind">{group.kind}</span>
-            </button>
+            <div key={group.key} className="bb-solo-settings-group">
+              <button
+                type="button"
+                className="bb-solo-settings-row bb-solo-settings-group-row"
+                aria-pressed={gState === 'all'}
+                disabled={busy}
+                onClick={() => toggleGroup(group.key)}
+              >
+                <span className="bb-solo-settings-dot" data-state={gState}>
+                  <TargetGlyph state={gState} />
+                </span>
+                <span className="bb-solo-settings-name">{group.name}</span>
+                <span className="bb-solo-settings-kind">{pickedCount}/{groupThreads.length}</span>
+              </button>
+              {groupThreads.map(thread => {
+                const tState: PickState = selected.includes(thread.id) ? 'all' : 'none';
+                return (
+                  <button
+                    key={thread.id}
+                    type="button"
+                    className="bb-solo-settings-row bb-solo-settings-thread-row"
+                    aria-pressed={tState === 'all'}
+                    disabled={busy}
+                    onClick={() => toggleThread(thread.id)}
+                  >
+                    <span className="bb-solo-settings-dot" data-state={tState}>
+                      <TargetGlyph state={tState} />
+                    </span>
+                    <span className="bb-solo-settings-name">{thread.title}</span>
+                  </button>
+                );
+              })}
+            </div>
           );
         })}
       </div>
@@ -200,8 +268,12 @@ export function SoloSettings() {
         <button
           type="button"
           className="bb-solo-btn bb-solo-btn-primary"
-          disabled={busy || selected.length === 0}
-          onClick={() => void runAction(() => rpc.call('setSolo', { groups: selected }), 'Не удалось включить Solo')}
+          disabled={busy || selected.length === 0 || selectedKeepGroups.length === 0}
+          onClick={() =>
+            void runAction(
+              () => rpc.call('setSolo', { threadIds: selected, keepGroups: selectedKeepGroups }),
+              'Не удалось включить Solo',
+            )}
         >
           Применить Solo ({selected.length})
         </button>

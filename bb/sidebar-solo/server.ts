@@ -4,9 +4,12 @@ import {
   computeRestoredHiddenGroups,
   computeSoloHiddenGroups,
   decodeStoredState,
+  emptyStoredState,
   groupKeySchema,
+  isLegacySoloState,
   resolveBaselineHiddenGroups,
   soloStateViewSchema,
+  threadIdSchema,
   uniqueKeys,
   type GroupItem,
   type SoloStateView,
@@ -29,7 +32,10 @@ const setPreferenceSchema = z.object({ key: z.string(), value: z.unknown() });
 export const rpcContract = defineRpcContract({
   getState: { input: z.null(), output: soloStateViewSchema, tags: () => [soloStateTag] },
   setSolo: {
-    input: z.object({ groups: z.array(groupKeySchema).min(1, 'Выберите хотя бы одну группу').max(500) }),
+    input: z.object({
+      threadIds: z.array(threadIdSchema).min(1, 'Выберите хотя бы один тред').max(2000),
+      keepGroups: z.array(groupKeySchema).min(1, 'Нет доступных групп для выбранных тредов').max(500),
+    }),
     output: soloStateViewSchema,
   },
   stopSolo: { input: z.null(), output: soloStateViewSchema },
@@ -45,7 +51,15 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   async function readStored(): Promise<StoredSoloState> {
-    return decodeStoredState(await bb.storage.kv.get(storageKey));
+    const raw = await bb.storage.kv.get(storageKey);
+    const decoded = decodeStoredState(raw);
+    if (!isLegacySoloState(raw)) return decoded;
+    // Cleanly end a legacy 1.0.0 group-only Solo session and restore its snapshot.
+    if (decoded.savedHiddenGroups !== null) {
+      await writeHiddenGroups(decoded.savedHiddenGroups);
+    }
+    await bb.storage.kv.set(storageKey, emptyStoredState);
+    return { ...emptyStoredState };
   }
 
   async function readThreadListPrefs(): Promise<{ organizationMode: string; hiddenGroups: string[] }> {
@@ -74,7 +88,7 @@ export default function plugin(bb: BbPluginApi) {
     const threadsItem: GroupItem = { key: 'threads', name: 'Threads', kind: 'threads' };
 
     if (organizationMode === 'project') {
-      const projects = await bb.sdk.projects.list({ includePersonal: true });
+      const projects = await bb.sdk.projects.list();
       return [...projects.map(p => ({ key: `project:${p.id}`, name: p.name, kind: 'project' as const })), threadsItem];
     }
 
@@ -100,8 +114,8 @@ export default function plugin(bb: BbPluginApi) {
     const availableGroups = groups ?? (await listAvailableGroups(resolvedPrefs.organizationMode));
     return {
       active: stored.active || stored.savedHiddenGroups !== null,
-      soloGroups: stored.soloGroups,
-      lastSoloGroups: stored.lastSoloGroups,
+      soloThreads: stored.soloThreads,
+      lastSoloThreads: stored.lastSoloThreads,
       organizationMode: resolvedPrefs.organizationMode,
       availableGroups,
       hiddenGroups: resolvedPrefs.hiddenGroups,
@@ -124,25 +138,25 @@ export default function plugin(bb: BbPluginApi) {
       const availableGroups = await listAvailableGroups(prefs.organizationMode);
       const availableKeys = availableGroups.map(g => g.key);
       const availableSet = new Set(availableKeys);
-      const soloGroups = uniqueKeys(input.groups).filter(key => availableSet.has(key));
-      if (soloGroups.length === 0) {
-        throw new Error('Выбранные группы недоступны в текущем режиме списка.');
+      const keepGroups = uniqueKeys(input.keepGroups).filter(key => availableSet.has(key));
+      if (keepGroups.length === 0) {
+        throw new Error('Выбранные треды недоступны в текущем режиме списка.');
       }
 
+      const soloThreads = uniqueKeys(input.threadIds);
       const baseline = resolveBaselineHiddenGroups(stored, prefs.hiddenGroups);
-      // Persist the recovery snapshot before mutating thread-list hiddenGroups.
       if (stored.savedHiddenGroups === null) {
         await bb.storage.kv.set(storageKey, { ...stored, savedHiddenGroups: baseline });
       }
 
-      const nextHidden = computeSoloHiddenGroups(availableKeys, soloGroups, baseline);
+      const nextHidden = computeSoloHiddenGroups(availableKeys, keepGroups, baseline);
       await writeHiddenGroups(nextHidden);
 
       const nextStored: StoredSoloState = {
         active: true,
-        soloGroups,
+        soloThreads,
         savedHiddenGroups: baseline,
-        lastSoloGroups: soloGroups,
+        lastSoloThreads: soloThreads,
       };
       await bb.storage.kv.set(storageKey, nextStored);
       notifyChanged();
@@ -158,9 +172,9 @@ export default function plugin(bb: BbPluginApi) {
       }
       const nextStored: StoredSoloState = {
         active: false,
-        soloGroups: [],
+        soloThreads: [],
         savedHiddenGroups: null,
-        lastSoloGroups: stored.lastSoloGroups,
+        lastSoloThreads: stored.lastSoloThreads,
       };
       await bb.storage.kv.set(storageKey, nextStored);
       notifyChanged();

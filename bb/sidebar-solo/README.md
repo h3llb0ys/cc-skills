@@ -1,19 +1,20 @@
 # Sidebar Solo
 
-GitKraken-style Solo mode for BB's standard **Thread list**. Focus on one or several sections, projects, or machines and restore your previous sidebar visibility in one click.
+GitKraken-style Solo mode for BB's standard **Thread list**. Focus on any combination of sections/projects and individual threads, then restore your previous sidebar visibility in one click.
 
 ## How it works
 
-- Click the target icon (`◎`) in the sidebar header to enter pick mode: target dots appear on every group heading and unselected groups dim. Pick the groups you want and click **Готово**.
-- Or open any group heading's menu (`⋯`) and click **Solo** for instant single-group focus.
-- While active, a top banner shows `Soloing N/M` with **Настроить** (opens an inline list of all groups in the current layout to adjust the selection without touching `hiddenGroups` until saved) and **Stop Soloing** (restores your exact pre-solo `hiddenGroups`).
-- Also available under **Settings → Plugins → Sidebar Solo**, including one-click **Вернуть последний** to restore the previous Solo set.
+- Click the target icon (`◎`) in the sidebar header to enter pick mode: target dots appear on every group heading and thread row. Clicking a section toggles all its threads; partial selection shows `⊖` and a `selected/total` count on each section.
+- Or open any section or thread menu (`⋯`) and click **Solo** for instant focus.
+- While active, a top banner shows `Soloing N/M` (selected/total threads) with **Настроить** (inline tree picker without mutating `hiddenGroups` until saved) and **Stop Soloing** (restores your exact pre-solo `hiddenGroups`).
+- Sections with 0 selected threads hide via BB's native `hiddenGroups`; non-selected threads inside partially selected sections collapse cleanly to `0px`.
+- Also available under **Settings → Plugins → Sidebar Solo**, including **Вернуть последний**.
 
 ## Compatibility
 
-- Uses BB's native `thread-list` `hiddenGroups` preference via plugin RPC, so virtualized scrolling and multi-window sync stay intact.
+- Uses BB's native `thread-list` `hiddenGroups` preference via plugin RPC and live sidebar thread data.
 - Coexists with **Section Style** (header button sits cleanly next to collapse controls; menu item inserts after `Оформление…`; heading classes/colors are untouched).
-- `Pinned` stays visible while Solo is active (native `thread-list` behavior).
+- `Pinned` stays visible while Solo is active.
 
 ## Development
 

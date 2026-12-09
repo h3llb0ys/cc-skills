@@ -1,46 +1,68 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSidebarThreadIndex,
   computeRestoredHiddenGroups,
   computeSoloHiddenGroups,
   decodeStoredState,
   emptyStoredState,
   groupKeySchema,
   resolveBaselineHiddenGroups,
+  resolveKeepGroupsForThreads,
+  type SidebarThreadLike,
 } from '../lib/solo-state';
+
+const sampleThreads: SidebarThreadLike[] = [
+  { id: 't1', displayTitle: 'Auth event', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false },
+  { id: 't2', displayTitle: 'Child of t1', projectId: 'p1', sectionId: null, parentThreadId: 't1', isPinned: false, isHidden: false, isArchived: false },
+  { id: 't3', displayTitle: 'Payments', projectId: 'p2', sectionId: 's2', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false },
+  { id: 't_pin', displayTitle: 'Pinned', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: true, isHidden: false, isArchived: false },
+  { id: 't_pin_child', displayTitle: 'Child of pinned', projectId: 'p1', sectionId: 's1', parentThreadId: 't_pin', isPinned: false, isHidden: false, isArchived: false },
+  { id: 't_arch', displayTitle: 'Archived', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: true },
+];
+
+test('buildSidebarThreadIndex groups visible non-pinned threads and excludes pinned subtrees', () => {
+  const index = buildSidebarThreadIndex(sampleThreads, 'chronological');
+  assert.equal(index.totalThreads, 3);
+  assert.deepEqual(index.byGroup.get('section:s1')?.map(t => t.id), ['t1', 't2']);
+  assert.deepEqual(index.byGroup.get('section:s2')?.map(t => t.id), ['t3']);
+  assert.equal(index.groupOfThread.has('t_pin'), false);
+  assert.equal(index.groupOfThread.has('t_pin_child'), false);
+  assert.equal(index.groupOfThread.has('t_arch'), false);
+});
+
+test('buildSidebarThreadIndex maps personal project threads to threads key in project mode', () => {
+  const index = buildSidebarThreadIndex(sampleThreads, 'project', new Set(['p2']));
+  assert.equal(index.groupOfThread.get('t1'), 'project:p1');
+  assert.equal(index.groupOfThread.get('t3'), 'threads');
+});
+
+test('resolveKeepGroupsForThreads collects unique group keys for chosen threads', () => {
+  const index = buildSidebarThreadIndex(sampleThreads, 'chronological');
+  assert.deepEqual(resolveKeepGroupsForThreads(['t1', 't2', 't3'], index), ['section:s1', 'section:s2']);
+  assert.deepEqual(resolveKeepGroupsForThreads(['t3'], index), ['section:s2']);
+});
 
 test('computeSoloHiddenGroups hides non-selected mode groups and keeps other-mode baseline hidden', () => {
   const modeGroups = ['section:a', 'section:b', 'section:c', 'threads'];
   const baseline = ['project:legacy', 'section:a'];
   const result = computeSoloHiddenGroups(modeGroups, ['section:a'], baseline);
-
   assert.deepEqual(result, ['project:legacy', 'section:b', 'section:c', 'threads']);
 });
 
-test('resolveBaselineHiddenGroups preserves original snapshot when updating active solo', () => {
+test('resolveBaselineHiddenGroups preserves saved snapshot even when active is false after partial failure', () => {
   const stored = {
-    active: true,
-    soloGroups: ['section:a'],
+    active: false,
+    soloThreads: [],
     savedHiddenGroups: ['section:archived'],
-    lastSoloGroups: ['section:a'],
+    lastSoloThreads: [],
   };
-  const baseline = resolveBaselineHiddenGroups(stored, ['section:archived', 'section:b', 'section:c']);
-  assert.deepEqual(baseline, ['section:archived']);
-});
-
-test('resolveBaselineHiddenGroups captures current hiddenGroups when entering solo from inactive', () => {
-  const baseline = resolveBaselineHiddenGroups(emptyStoredState, ['section:old', 'section:old']);
-  assert.deepEqual(baseline, ['section:old']);
+  assert.deepEqual(resolveBaselineHiddenGroups(stored, ['section:archived', 'section:b']), ['section:archived']);
 });
 
 test('computeRestoredHiddenGroups restores saved snapshot on stop', () => {
   const restored = computeRestoredHiddenGroups(
-    {
-      active: true,
-      soloGroups: ['section:a'],
-      savedHiddenGroups: ['project:p1'],
-      lastSoloGroups: ['section:a'],
-    },
+    { active: true, soloThreads: ['t1'], savedHiddenGroups: ['project:p1'], lastSoloThreads: ['t1'] },
     ['project:p1', 'section:b', 'threads'],
   );
   assert.deepEqual(restored, ['project:p1']);

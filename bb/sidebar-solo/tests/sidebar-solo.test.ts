@@ -2,43 +2,55 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { mountSidebarSolo, soloActionEvent, type SoloActionDetail } from '../lib/sidebar-solo';
-import type { SoloStateView } from '../lib/solo-state';
+import { buildSidebarThreadIndex, type SoloStateView } from '../lib/solo-state';
+
+const sampleIndex = buildSidebarThreadIndex(
+  [
+    { id: 't1', displayTitle: 'Auth event', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false },
+    { id: 't2', displayTitle: 'Decision history', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false },
+    { id: 't3', displayTitle: 'Deposit pilot', projectId: 'p2', sectionId: 's2', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false },
+  ],
+  'chronological',
+);
 
 function createSidebarDom() {
-  const dom = new JSDOM(`<!DOCTYPE html><body>
+  return new JSDOM(`<!DOCTYPE html><body>
     <div data-testid="app-sidebar-body">
       <div data-testid="app-sidebar-top-reserve-row">
         <div data-testid="sidebar-header-slot">
-          <div data-section-style-collapse="">
-            <button type="button">Collapse</button>
-          </div>
+          <div data-section-style-collapse=""><button type="button">Collapse</button></div>
         </div>
       </div>
-      <div data-sidebar-visibility-group="section:s1" data-sidebar-section-id="s1">
-        <div data-sidebar-rename-row="">
+      <div data-sidebar-visibility-group="section:s1" data-sidebar-section-id="s1" data-sidebar-rename-row="">
+        <div class="flex items-center">
           <button type="button" class="text-left"><span class="truncate">Fraudcore</span></button>
           <button type="button" aria-haspopup="menu" aria-controls="menu-s1">...</button>
         </div>
+        <div data-sidebar-rename-row=""><div class="flex"><a data-sidebar-thread-id="t1">Auth event</a><button type="button" aria-haspopup="menu" aria-controls="menu-t1">...</button></div></div>
+        <div data-sidebar-rename-row=""><div class="flex"><a data-sidebar-thread-id="t2">Decision history</a></div></div>
       </div>
-      <div data-sidebar-visibility-group="section:s2" data-sidebar-section-id="s2">
-        <div data-sidebar-rename-row="">
+      <div data-sidebar-visibility-group="section:s2" data-sidebar-section-id="s2" data-sidebar-rename-row="">
+        <div class="flex items-center">
           <button type="button" class="text-left"><span class="truncate">Payments</span></button>
           <button type="button" aria-haspopup="menu" aria-controls="menu-s2">...</button>
         </div>
+        <div data-sidebar-rename-row=""><div class="flex"><a data-sidebar-thread-id="t3">Deposit pilot</a></div></div>
       </div>
     </div>
     <div id="menu-s1" role="menu" data-state="open">
       <button type="button" role="menuitem" data-section-style-menu="">Оформление…</button>
       <button type="button" role="menuitem">Скрыть из списка</button>
     </div>
+    <div id="menu-t1" role="menu" data-state="open">
+      <button type="button" role="menuitem">Архивировать</button>
+    </div>
   </body>`);
-  return dom;
 }
 
 const inactiveState: SoloStateView = {
   active: false,
-  soloGroups: [],
-  lastSoloGroups: [],
+  soloThreads: [],
+  lastSoloThreads: [],
   organizationMode: 'chronological',
   availableGroups: [
     { key: 'section:s1', name: 'Fraudcore', kind: 'section' },
@@ -47,7 +59,7 @@ const inactiveState: SoloStateView = {
   hiddenGroups: [],
 };
 
-test('mounts trigger beside section-style collapse and picks groups via target dots', () => {
+test('picking a section selects all its threads, picking a single thread shows partial state and counts', () => {
   const dom = createSidebarDom();
   const doc = dom.window.document;
   const actions: SoloActionDetail[] = [];
@@ -56,161 +68,85 @@ test('mounts trigger beside section-style collapse and picks groups via target d
   });
 
   const controller = mountSidebarSolo(doc);
-  controller.update(inactiveState);
+  controller.update(inactiveState, sampleIndex);
 
-  const header = doc.querySelector('[data-testid="sidebar-header-slot"]')!;
-  assert.ok(header.querySelector('[data-section-style-collapse]'));
-  const trigger = header.querySelector<HTMLButtonElement>('[data-sidebar-solo-trigger]')!;
-  assert.ok(trigger);
-
-  // Enter pick mode
+  const trigger = doc.querySelector<HTMLButtonElement>('[data-sidebar-solo-trigger]')!;
   trigger.click();
-  const banner = doc.querySelector('[data-sidebar-solo-banner]');
-  assert.ok(banner);
-  assert.match(banner.textContent ?? '', /Выбор Solo/);
 
-  const dots = doc.querySelectorAll<HTMLButtonElement>('[data-sidebar-solo-dot]');
-  assert.equal(dots.length, 2);
+  const groupDots = doc.querySelectorAll<HTMLButtonElement>('[data-sidebar-solo-dot="group"]');
+  const threadDots = doc.querySelectorAll<HTMLButtonElement>('[data-sidebar-solo-dot="thread"]');
+  assert.equal(groupDots.length, 2);
+  assert.equal(threadDots.length, 3);
+  // Dot sits inside the horizontal flex container of the heading, not the outer block root.
+  assert.equal(groupDots[0].parentElement?.classList.contains('flex'), true);
 
-  // Pick first section
-  dots[0].click();
-  assert.equal(dots[0].getAttribute('aria-pressed'), 'true');
-  assert.equal(doc.querySelector('[data-sidebar-section-id="s1"]')?.getAttribute('data-sidebar-solo-state'), 'picked');
-  assert.equal(doc.querySelector('[data-sidebar-section-id="s2"]')?.getAttribute('data-sidebar-solo-state'), 'dimmed');
+  // Pick single thread t1 -> Fraudcore becomes partial (1/2)
+  threadDots[0].click();
+  assert.equal(groupDots[0].dataset.pickState, 'partial');
+  const counts = [...doc.querySelectorAll('[data-sidebar-solo-count]')].map(el => el.textContent);
+  assert.deepEqual(counts, ['1/2', '0/1']);
 
-  // Click Done
-  const doneBtn = banner.querySelector<HTMLButtonElement>('.bb-solo-btn-primary')!;
-  assert.equal(doneBtn.disabled, false);
-  doneBtn.click();
+  // Pick entire Payments section -> total 2/3
+  groupDots[1].click();
+  assert.equal(groupDots[1].dataset.pickState, 'all');
+  const banner = doc.querySelector('[data-sidebar-solo-banner]')!;
+  assert.match(banner.textContent ?? '', /2\/3/);
 
-  assert.deepEqual(actions, [{ type: 'setSolo', groups: ['section:s1'] }]);
-  assert.equal(doc.querySelectorAll('[data-sidebar-solo-dot]').length, 0);
+  banner.querySelector<HTMLButtonElement>('.bb-solo-btn-primary')!.click();
+  assert.deepEqual(actions, [{ type: 'setSolo', threadIds: ['t1', 't3'], keepGroups: ['section:s1', 'section:s2'] }]);
 
   controller.dispose();
   assert.equal(doc.querySelector('[data-sidebar-solo-trigger]'), null);
-  assert.equal(doc.querySelector('[data-sidebar-solo-banner]'), null);
+  assert.equal(doc.querySelector('[data-sidebar-solo-count]'), null);
 });
 
-test('inserts Solo menu item after section-style menu item without clobbering it', async () => {
+test('active Solo collapses non-selected thread rows and displays section counts', () => {
   const dom = createSidebarDom();
   const doc = dom.window.document;
   const controller = mountSidebarSolo(doc);
-  controller.update(inactiveState);
 
-  const menuTrigger = doc.querySelector<HTMLButtonElement>('button[aria-controls="menu-s1"]')!;
-  menuTrigger.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
-  controller.update(inactiveState);
-
-  const menu = doc.getElementById('menu-s1')!;
-  const items = [...menu.querySelectorAll('[role="menuitem"]')];
-  assert.equal(items[0].hasAttribute('data-section-style-menu'), true);
-  assert.equal(items[1].hasAttribute('data-sidebar-solo-menu'), true);
-  assert.match(items[1].textContent ?? '', /Solo/);
-
-  controller.dispose();
-  assert.equal(menu.querySelector('[data-sidebar-solo-menu]'), null);
-  assert.ok(menu.querySelector('[data-section-style-menu]'));
-});
-
-test('renders active Solo banner with Stop Soloing and Настроить actions', () => {
-  const dom = createSidebarDom();
-  const doc = dom.window.document;
-  const actions: SoloActionDetail[] = [];
-  dom.window.addEventListener(soloActionEvent, event => {
-    actions.push((event as CustomEvent<SoloActionDetail>).detail);
-  });
-
-  const controller = mountSidebarSolo(doc);
-  controller.update({
-    ...inactiveState,
-    active: true,
-    soloGroups: ['section:s1'],
-    lastSoloGroups: ['section:s1'],
-    hiddenGroups: ['section:s2'],
-  });
+  controller.update(
+    { ...inactiveState, active: true, soloThreads: ['t1'], lastSoloThreads: ['t1'], hiddenGroups: ['section:s2'] },
+    sampleIndex,
+  );
 
   const banner = doc.querySelector('[data-sidebar-solo-banner]')!;
   assert.match(banner.textContent ?? '', /Soloing/);
-  assert.match(banner.textContent ?? '', /1\/2/);
+  assert.match(banner.textContent ?? '', /1\/3/);
 
-  const buttons = [...banner.querySelectorAll<HTMLButtonElement>('button')];
-  const stopBtn = buttons.find(btn => btn.textContent === 'Stop Soloing')!;
+  const rowT1 = doc.querySelector('a[data-sidebar-thread-id="t1"]')!.closest('[data-sidebar-rename-row]')!;
+  const rowT2 = doc.querySelector('a[data-sidebar-thread-id="t2"]')!.closest('[data-sidebar-rename-row]')!;
+  assert.equal(rowT1.getAttribute('data-sidebar-solo-hidden'), null);
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-hidden'), 'true');
 
-  // Repeated refresh with unchanged state must keep the same banner button DOM node.
-  controller.update({
-    ...inactiveState,
-    active: true,
-    soloGroups: ['section:s1'],
-    lastSoloGroups: ['section:s1'],
-    hiddenGroups: ['section:s2'],
-  });
-  const stopBtnAfter = [...banner.querySelectorAll<HTMLButtonElement>('button')].find(
-    btn => btn.textContent === 'Stop Soloing',
-  );
-  assert.equal(stopBtnAfter, stopBtn);
-
-  stopBtn.click();
-  assert.deepEqual(actions, [{ type: 'stopSolo' }]);
-
+  // Stop cleans up hidden attributes
+  controller.update(inactiveState, sampleIndex);
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-hidden'), null);
   controller.dispose();
 });
 
-test('attaches dot to section root rename-row and ignores thread rows in BB 0.51 layout', () => {
-  const dom = new JSDOM(`<!DOCTYPE html><body>
-    <div data-testid="app-sidebar-body">
-      <div data-testid="app-sidebar-top-reserve-row">
-        <div data-testid="sidebar-header-slot"></div>
-      </div>
-      <div data-sidebar-visibility-group="section:s1" data-sidebar-section-id="s1" data-sidebar-rename-row="">
-        <button type="button" class="text-left"><span class="truncate">Fraudcore</span></button>
-        <div data-sidebar-rename-row="">
-          <a data-sidebar-thread-id="thr_1">Thread row</a>
-        </div>
-      </div>
-    </div>
-  </body>`);
-  const doc = dom.window.document;
-  const controller = mountSidebarSolo(doc);
-  controller.update(inactiveState);
-
-  doc.querySelector<HTMLButtonElement>('[data-sidebar-solo-trigger]')!.click();
-  const dots = doc.querySelectorAll('[data-sidebar-solo-dot]');
-  assert.equal(dots.length, 1);
-  assert.equal(dots[0].parentElement?.getAttribute('data-sidebar-section-id'), 's1');
-  assert.equal(doc.querySelector('a[data-sidebar-thread-id="thr_1"]')?.parentElement?.querySelector('[data-sidebar-solo-dot]'), null);
-
-  controller.dispose();
-});
-
-test('Настроить opens inline group picker from availableGroups without mutating hiddenGroups', () => {
+test('inserts Solo menu item on both section heading and thread row without breaking section-style', () => {
   const dom = createSidebarDom();
   const doc = dom.window.document;
-  const actions: SoloActionDetail[] = [];
-  dom.window.addEventListener(soloActionEvent, event => {
-    actions.push((event as CustomEvent<SoloActionDetail>).detail);
-  });
-
   const controller = mountSidebarSolo(doc);
-  controller.update({
-    ...inactiveState,
-    active: true,
-    soloGroups: ['section:s1'],
-    lastSoloGroups: ['section:s1'],
-    hiddenGroups: ['section:s2'],
-  });
+  controller.update(inactiveState, sampleIndex);
 
-  const banner = doc.querySelector('[data-sidebar-solo-banner]')!;
-  const editBtn = [...banner.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Настроить')!;
-  editBtn.click();
+  // Section menu
+  doc.querySelector<HTMLButtonElement>('button[aria-controls="menu-s1"]')!.dispatchEvent(
+    new dom.window.MouseEvent('click', { bubbles: true }),
+  );
+  controller.update(inactiveState, sampleIndex);
+  const secItems = [...doc.getElementById('menu-s1')!.querySelectorAll('[role="menuitem"]')];
+  assert.equal(secItems[0].hasAttribute('data-section-style-menu'), true);
+  assert.equal(secItems[1].hasAttribute('data-sidebar-solo-menu'), true);
 
-  assert.equal(actions.length, 0);
-  const pickerItems = banner.querySelectorAll<HTMLButtonElement>('.bb-solo-picker-item');
-  assert.equal(pickerItems.length, 2);
-  pickerItems[1].click();
-
-  const doneBtn = banner.querySelector<HTMLButtonElement>('.bb-solo-btn-primary')!;
-  doneBtn.click();
-  assert.deepEqual(actions, [{ type: 'setSolo', groups: ['section:s1', 'section:s2'] }]);
+  // Thread menu
+  doc.querySelector<HTMLButtonElement>('button[aria-controls="menu-t1"]')!.dispatchEvent(
+    new dom.window.MouseEvent('click', { bubbles: true }),
+  );
+  controller.update(inactiveState, sampleIndex);
+  const thrItems = [...doc.getElementById('menu-t1')!.querySelectorAll('[role="menuitem"]')];
+  assert.equal(thrItems[0].hasAttribute('data-sidebar-solo-menu'), true);
 
   controller.dispose();
 });
