@@ -147,6 +147,8 @@
 
 /* GitKraken-style target dots on group headings and thread rows during pick mode */
 [data-sidebar-solo-dot] {
+  position: relative;
+  z-index: 20;
   order: -2;
   display: inline-flex;
   align-items: center;
@@ -160,6 +162,7 @@
   border-radius: 999px;
   background: transparent;
   color: color-mix(in srgb, var(--bb-solo-accent) 45%, var(--muted-foreground));
+  pointer-events: auto;
   cursor: pointer;
 }
 

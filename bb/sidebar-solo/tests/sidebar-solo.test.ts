@@ -21,7 +21,7 @@ function createSidebarDom() {
           <div data-section-style-collapse=""><button type="button">Collapse</button></div>
         </div>
       </div>
-      <div data-sidebar-visibility-group="section:s1" data-sidebar-section-id="s1" data-sidebar-rename-row="">
+      <div data-sidebar-visibility-group="section:s1" data-sidebar-sticky-group="" data-sidebar-section-id="s1" data-sidebar-rename-row="">
         <div class="flex items-center">
           <button type="button" class="text-left"><span class="truncate">Fraudcore</span></button>
           <button type="button" aria-haspopup="menu" aria-controls="menu-s1">...</button>
@@ -79,9 +79,19 @@ test('picking a section selects all its threads, picking a single thread shows p
   assert.equal(threadDots.length, 3);
   // Dot sits inside the horizontal flex container of the heading, not the outer block root.
   assert.equal(groupDots[0].parentElement?.classList.contains('flex'), true);
+  // Count badge sits immediately after the heading label container.
+  const firstLabel = doc.querySelector('[data-sidebar-section-id="s1"] .text-left')!;
+  assert.equal(firstLabel.nextElementSibling?.hasAttribute('data-sidebar-solo-count'), true);
 
+  // Pointerdown and click on thread dot must not bubble to the thread row.
+  let bubbled = false;
+  const rowT1 = doc.querySelector('a[data-sidebar-thread-id="t1"]')!.closest('[data-sidebar-rename-row]')!;
+  rowT1.addEventListener('pointerdown', () => { bubbled = true; });
+  rowT1.addEventListener('click', () => { bubbled = true; });
+  threadDots[0].dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true }));
   // Pick single thread t1 -> Fraudcore becomes partial (1/2)
   threadDots[0].click();
+  assert.equal(bubbled, false);
   assert.equal(groupDots[0].dataset.pickState, 'partial');
   const counts = [...doc.querySelectorAll('[data-sidebar-solo-count]')].map(el => el.textContent);
   assert.deepEqual(counts, ['1/2', '0/1']);
@@ -122,6 +132,30 @@ test('active Solo collapses non-selected thread rows and displays section counts
   // Stop cleans up hidden attributes
   controller.update(inactiveState, sampleIndex);
   assert.equal(rowT2.getAttribute('data-sidebar-solo-hidden'), null);
+  controller.dispose();
+});
+
+test('does not hide pinned thread when index becomes empty after archiving solo thread', () => {
+  const dom = new JSDOM(`<!DOCTYPE html><body>
+    <div data-testid="app-sidebar-body">
+      <div data-testid="app-sidebar-top-reserve-row">
+        <div data-testid="sidebar-header-slot"></div>
+      </div>
+      <div data-sidebar-sticky-group="">
+        <div data-sidebar-rename-row=""><div class="flex"><a data-sidebar-thread-id="t_pin">Pinned</a></div></div>
+      </div>
+    </div>
+  </body>`);
+  const doc = dom.window.document;
+  const emptyIdx = buildSidebarThreadIndex([], 'chronological');
+  const controller = mountSidebarSolo(doc);
+  controller.update(
+    { ...inactiveState, active: true, soloThreads: ['t_archived'], lastSoloThreads: ['t_archived'] },
+    emptyIdx,
+  );
+
+  const pinRow = doc.querySelector('a[data-sidebar-thread-id="t_pin"]')!.closest('[data-sidebar-rename-row]')!;
+  assert.equal(pinRow.getAttribute('data-sidebar-solo-hidden'), null);
   controller.dispose();
 });
 

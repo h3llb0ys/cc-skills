@@ -18,7 +18,7 @@ const topRowSelector = '[data-testid="app-sidebar-top-reserve-row"]';
 const headerSlotSelector = `${topRowSelector} [data-testid="sidebar-header-slot"]`;
 const threadListSelector = '[data-sidebar-visibility-group], [data-sidebar-sticky-group]';
 const groupRootSelector = '[data-sidebar-section-id], [data-sidebar-project-id], [data-sidebar-visibility-group]';
-const pinnedSelector = '[data-sidebar-visibility-group="pinned"], [data-sidebar-sticky-group]';
+const pinnedSelector = '[data-sidebar-visibility-group="pinned"]';
 const rowSelector = '[data-sidebar-rename-row]';
 const threadAnchorSelector = '[data-sidebar-thread-id]';
 
@@ -48,6 +48,7 @@ interface GroupHeading {
   root: HTMLElement;
   row: HTMLElement;
   dotHost: HTMLElement;
+  labelContainer: HTMLElement | null;
 }
 
 interface ThreadRowRef {
@@ -96,7 +97,7 @@ function findGroupHeading(root: HTMLElement): GroupHeading | null {
     ? labelContainer.parentElement
     : row;
 
-  return { key, name: title?.textContent?.trim() || key, root, row, dotHost };
+  return { key, name: title?.textContent?.trim() || key, root, row, dotHost, labelContainer };
 }
 
 function collectVisibleGroups(sidebar: HTMLElement): GroupHeading[] {
@@ -119,7 +120,7 @@ function collectVisibleThreads(sidebar: HTMLElement, index: SidebarThreadIndex):
     if (!id || seen.has(id)) continue;
     const row = anchor.closest<HTMLElement>(rowSelector);
     if (!row || row.closest(pinnedSelector)) continue;
-    if (index.totalThreads > 0 && !index.groupOfThread.has(id)) continue;
+    if (!index.groupOfThread.has(id)) continue;
     seen.add(id);
     const dotHost = anchor.parentElement && row.contains(anchor.parentElement) ? anchor.parentElement : row;
     rows.push({ id, row, dotHost, hideTarget: row.closest<HTMLElement>('[data-index]') ?? row });
@@ -216,7 +217,7 @@ export function mountSidebarSolo(doc: Document) {
 
   function liveSoloThreads(): string[] {
     const raw = state?.active ? state.soloThreads : [];
-    return threadIndex.totalThreads > 0 ? raw.filter(id => threadIndex.groupOfThread.has(id)) : raw;
+    return raw.filter(id => threadIndex.groupOfThread.has(id));
   }
 
   function submitSoloThreads(threadIds: readonly string[]): boolean {
@@ -426,8 +427,11 @@ export function mountSidebarSolo(doc: Document) {
       if (!badge || !group.dotHost.contains(badge)) {
         badge = doc.createElement('span');
         badge.dataset.sidebarSoloCount = '';
-        const menuTrigger = group.dotHost.querySelector('button[aria-haspopup="menu"]');
-        menuTrigger ? menuTrigger.before(badge) : group.dotHost.append(badge);
+        if (group.labelContainer && group.labelContainer.parentElement === group.dotHost) {
+          group.labelContainer.after(badge);
+        } else {
+          group.dotHost.append(badge);
+        }
         groupCounts.set(group.dotHost, badge);
       }
 
@@ -453,6 +457,15 @@ export function mountSidebarSolo(doc: Document) {
       dot.type = 'button';
       dot.dataset.sidebarSoloDot = kind;
       dot.setAttribute('aria-label', ariaLabel);
+      for (const type of ['pointerdown', 'mousedown', 'dblclick']) {
+        dot.addEventListener(type, event => {
+          event.preventDefault();
+          event.stopPropagation();
+        });
+      }
+      dot.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+      });
       dot.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
@@ -583,7 +596,7 @@ export function mountSidebarSolo(doc: Document) {
         else submitSoloThreads(ids);
       };
     } else {
-      if (threadIndex.totalThreads > 0 && !threadIndex.groupOfThread.has(target.threadId)) return;
+      if (!threadIndex.groupOfThread.has(target.threadId)) return;
       const inSolo = currentSolo.includes(target.threadId);
       const remaining = currentSolo.filter(id => id !== target.threadId);
       label = inSolo && remaining.length === 0
