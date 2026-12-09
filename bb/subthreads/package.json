@@ -1,0 +1,24 @@
+{
+  "name": "bb-plugin-subthreads",
+  "version": "1.0.0",
+  "type": "module",
+  "engines": { "bb": ">=0.51.0", "bbPluginSdk": ">=0.6.216" },
+  "bb": {
+    "name": "Subthreads",
+    "description": "Start a child thread in the same environment from the sidebar or send menu.",
+    "branding": { "icon": "ChildThread" },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "build": "bb plugin build ."
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/react": "^19.0.0",
+    "sonner": "^1.7.4",
+    "typescript": "^5.7.0"
+  }
+}

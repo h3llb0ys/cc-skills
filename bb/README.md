@@ -15,6 +15,7 @@
 | [Open in Workspace](open-in-workspace/README.md) | `0.50.1` | `bb/open-in-workspace` | `open-in-workspace` |
 | [Provider Limits](provider-limits/README.md) | `0.49` | `bb/provider-limits` | `provider-limits` |
 | [Section Style](section-style/README.md) | `0.49` | `bb/section-style` | `section-style` |
+| [Subthreads](subthreads/README.md) | `0.51.0` | `bb/subthreads` | `subthreads` |
 | [Workspace Tools](workspace-labels/README.md) | `0.49` | `bb/workspace-labels` | `workspace-labels` |
 
 ## Установка из GitHub (с автообновлениями в BB)
