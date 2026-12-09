@@ -41,7 +41,6 @@ const jiraStatusFieldSchema = z.object({
   statusCategory: z.object({ key: z.string().optional() }).nullish(),
 });
 
-const CACHE_TTL_MS = 60 * 60 * 1000;
 const ERROR_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_COOLDOWN_ENTRIES = 500;
 
@@ -72,6 +71,13 @@ function issueMetadataChanged(before: Issue | null, after: Issue): boolean {
 
 export default function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
+    statusCacheMinutes: {
+      type: 'number',
+      label: 'Кеш статусов задач (минуты)',
+      description: 'Через сколько минут BB проверит статус привязанной задачи при следующем открытии треда или возврате в окно. От 1 до 1440 минут.',
+      default: 60,
+      experimental_schema: z.number().int().min(1).max(1440),
+    },
     projectPrefixes: {
       type: 'string',
       label: 'Jira prefixes by BB project',
@@ -159,19 +165,21 @@ export default function plugin(bb: BbPluginApi) {
     return instance ? `issue:${instance}:${key}` : `issue:${key}`;
   }
 
-  async function readStoredIssue(key: string, instance: string | null): Promise<{
-    fresh: Issue | null;
-    fallback: Issue | null;
-  }> {
-    if (!instance) return { fresh: null, fallback: null };
+  async function statusFreshSince() {
+    return Date.now() - (await settings.get()).statusCacheMinutes * 60_000;
+  }
+
+  async function readStoredIssue(key: string, instance: string, freshSince = Infinity): Promise<{
+    issue: Issue;
+    fresh: boolean;
+  } | null> {
     const namespaced = cachedIssueSchema.safeParse(await bb.storage.kv.get(cacheKeyFor(key, instance))).data;
     if (namespaced && issueMatchesInstance(namespaced.issue, instance)) {
-      const fresh = namespaced.statusChecked && Date.now() - namespaced.checkedAt < CACHE_TTL_MS ? namespaced.issue : null;
-      return { fresh, fallback: namespaced.issue };
+      return { issue: namespaced.issue, fresh: Boolean(namespaced.statusChecked) && namespaced.checkedAt > freshSince };
     }
     const legacyRaw = await bb.storage.kv.get(`issue:${key}`);
     const legacy = cachedIssueSchema.safeParse(legacyRaw).data?.issue ?? issueSchema.safeParse(legacyRaw).data ?? null;
-    return { fresh: null, fallback: legacy && issueMatchesInstance(legacy, instance) ? legacy : null };
+    return legacy && issueMatchesInstance(legacy, instance) ? { issue: legacy, fresh: false } : null;
   }
 
   async function prefixForProject(projectId: string) {
@@ -206,11 +214,12 @@ export default function plugin(bb: BbPluginApi) {
         throw new Error(`Jira issue URL does not match the requested Jira instance for ${key}.`);
       }
       const rawStatus = jiraStatusFieldSchema.safeParse(detail.fields?.status).data;
+      const category = rawStatus?.statusCategory?.key;
       const { status, statusId, ...issue } = detail.issue;
       const workflowStatus = jiraStatusSchema.safeParse({
         id: statusId,
         name: status,
-        category: rawStatus?.statusCategory?.key,
+        ...(category === undefined ? {} : { category }),
       }).data;
       const entry: CachedIssue = {
         issue: { ...issue, ...(workflowStatus ? { workflowStatus } : {}) },
@@ -244,22 +253,22 @@ export default function plugin(bb: BbPluginApi) {
       throw new Error('Jira connection settings changed.');
     }
     const flightKey = cacheKeyFor(key, instance);
-    const { fresh, fallback } = await readStoredIssue(key, instance);
     // Strict validation (new or rebound keys) must always confirm live existence in Jira.
-    if (!force && !strict && fresh) {
+    const useCache = !force && !strict;
+    const freshSince = useCache ? await statusFreshSince() : undefined;
+    const cached = await readStoredIssue(key, instance, freshSince);
+    const fallback = cached?.issue;
+    const coolingDown = (errorCooldown.get(flightKey) ?? 0) > Date.now();
+    if (useCache && cached && (cached.fresh || coolingDown)) {
       const currentInstance = await jiraInstance();
-      if (currentInstance === instance && issueMatchesInstance(fresh, currentInstance)) return fresh;
-    }
-    if (!force && !strict && fallback && (errorCooldown.get(flightKey) ?? 0) > Date.now()) {
-      const currentInstance = await jiraInstance();
-      if (currentInstance === instance && issueMatchesInstance(fallback, currentInstance)) return fallback;
+      if (currentInstance === instance && issueMatchesInstance(cached.issue, currentInstance)) return cached.issue;
     }
     try {
       return (await fetchIssue(key, instance)).issue;
     } catch (error) {
       // A read should retain saved badges during an outage. Explicit refresh
       // and new-binding validation report the failure; ordinary reads back off.
-      if (force || strict || !fallback) throw error;
+      if (!useCache || !fallback) throw error;
       const currentInstance = await jiraInstance();
       if (currentInstance !== instance || !issueMatchesInstance(fallback, currentInstance)) throw error;
       setCooldown(flightKey, Date.now() + ERROR_COOLDOWN_MS);
@@ -276,9 +285,8 @@ export default function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function cachedIssueOnly(key: string, instance: string | null): Promise<Issue | null> {
-    const { fresh, fallback } = await readStoredIssue(key, instance);
-    return fresh ?? fallback;
+  async function cachedIssueOnly(key: string, instance: string) {
+    return (await readStoredIssue(key, instance))?.issue ?? null;
   }
 
   async function refreshQueuedSidebarIssues() {
@@ -629,20 +637,22 @@ export default function plugin(bb: BbPluginApi) {
     sidebarLinks: async ({ threadIds, refreshStatuses }) => {
       const ids = [...new Set(threadIds)];
       const instance = await jiraInstance();
+      const freshSince = instance && refreshStatuses ? await statusFreshSince() : undefined;
       const entries = await Promise.all(ids.map(async id => {
         const binding = await store.read(id);
         if (!binding.keys.length || !instance || !isBindingAllowedForInstance(binding, instance)) {
           return [id, binding, [] as Issue[]] as const;
         }
         const issues = await Promise.all(binding.keys.map(async key => {
-          const { fresh, fallback } = await readStoredIssue(key, instance);
-          if (refreshStatuses && !fresh && !disposed) {
+          const cached = await readStoredIssue(key, instance, freshSince);
+          const issue = cached?.issue ?? null;
+          if (refreshStatuses && !cached?.fresh && !disposed) {
             const cacheKey = cacheKeyFor(key, instance);
             if (!sidebarRefreshQueue.has(cacheKey) && (errorCooldown.get(cacheKey) ?? 0) <= Date.now()) {
-              sidebarRefreshQueue.set(cacheKey, { key, instance, before: fallback });
+              sidebarRefreshQueue.set(cacheKey, { key, instance, before: issue });
             }
           }
-          return fresh ?? fallback;
+          return issue;
         }));
         return [id, binding, issues.filter((issue): issue is Issue => issue !== null)] as const;
       }));

@@ -714,3 +714,51 @@ test('fresh cache does not bypass live validation for newly added keys and add r
     assert.deepEqual(liveLookups, ['https://jira-a.example:AFT-404', 'https://jira-a.example:AFT-1']);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test('linked issue cache follows the configured refresh age without restarting the plugin', async () => {
+  const instance = 'https://jira.example';
+  const issue = { key: 'AFT-1', summary: 'Task', url: `${instance}/browse/AFT-1` };
+  const cached = { ...issue, workflowStatus: { id: '7', name: 'In progress' } };
+  const updated = { id: '8', name: 'Done' };
+  let calls = 0;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'jira-thread-links',
+    sdk: {
+      threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId }) },
+      plugins: {
+        getSettings: async () => ({ values: { baseUrl: instance } }),
+        callRpc: async () => {
+          calls++;
+          return { issue: { ...issue, statusId: updated.id, status: updated.name } };
+        },
+      },
+    },
+  });
+  plugin(bb);
+  try {
+    await bb.storage.kv.set('binding:thr_test', { keys: [issue.key], revision: 1, reason: 'test', updatedAt: 1, instance });
+    const seed = () => bb.storage.kv.set(`issue:${instance}:${issue.key}`, {
+      issue: cached, checkedAt: Date.now() - 10 * 60_000, instance, statusChecked: true,
+    });
+    const sidebar = () => harness.behavior.callRpc('sidebarLinks', { threadIds: ['thr_test'], refreshStatuses: true });
+    const read = () => harness.behavior.callRpc('list', { threadIds: ['thr_test'] }) as Promise<
+      Record<string, { issues: Array<{ workflowStatus?: typeof updated }> }>
+    >;
+    await seed();
+    await sidebar();
+    assert.deepEqual((await read()).thr_test.issues[0]?.workflowStatus, cached.workflowStatus);
+    assert.equal(calls, 0);
+
+    await harness.behavior.setSettings({ statusCacheMinutes: 5 });
+    assert.deepEqual(await sidebar(), { thr_test: [cached] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await sidebar(), { thr_test: [{ ...issue, workflowStatus: updated }] });
+    assert.equal(calls, 1);
+
+    await seed();
+    assert.deepEqual((await read()).thr_test.issues[0]?.workflowStatus, updated);
+    assert.equal(calls, 2);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
