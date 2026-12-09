@@ -1,0 +1,221 @@
+[data-sidebar-solo-trigger],
+[data-sidebar-solo-banner],
+[data-sidebar-solo-dot],
+[data-sidebar-solo-menu],
+.bb-solo-settings {
+  --bb-solo-accent: #f59e0b;
+}
+
+/* Sidebar header trigger button — coexists cleanly with Section Style collapse controls */
+[data-sidebar-solo-trigger] {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  width: var(--bb-sidebar-control-size, 28px);
+  height: var(--bb-sidebar-control-size, 28px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sidebar-foreground, var(--foreground));
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+[data-testid="sidebar-header-slot"]:has([data-section-style-collapse]) [data-sidebar-solo-trigger] {
+  margin-inline-start: 4px;
+}
+
+[data-sidebar-solo-trigger]:hover { background: var(--sidebar-accent, var(--accent)); }
+[data-sidebar-solo-trigger]:focus-visible { outline: 1px solid var(--ring); outline-offset: -2px; }
+
+[data-sidebar-solo-trigger][data-solo-active="true"] {
+  color: var(--bb-solo-accent);
+  border-color: color-mix(in srgb, var(--bb-solo-accent) 48%, var(--border));
+  background: color-mix(in srgb, var(--bb-solo-accent) 14%, transparent);
+}
+
+[data-sidebar-solo-trigger] svg {
+  width: var(--bb-sidebar-control-icon-size, 16px);
+  height: var(--bb-sidebar-control-icon-size, 16px);
+}
+
+/* Sticky Solo banner below the sidebar top row */
+[data-sidebar-solo-banner] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 8px 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--bb-solo-accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--bb-solo-accent) 12%, var(--sidebar, var(--background)));
+  color: var(--sidebar-foreground, var(--foreground));
+  font-size: 12px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.bb-solo-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+.bb-solo-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--bb-solo-accent) 26%, var(--border));
+}
+
+.bb-solo-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.bb-solo-picker-item:hover:not(:disabled) { background: var(--sidebar-accent, var(--accent)); }
+.bb-solo-picker-dot { display: inline-flex; color: var(--muted-foreground); opacity: 0.45; flex-shrink: 0; }
+.bb-solo-picker-dot svg { width: 14px; height: 14px; }
+.bb-solo-picker-item[aria-pressed="true"] .bb-solo-picker-dot { color: var(--bb-solo-accent); opacity: 1; }
+.bb-solo-picker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.bb-solo-banner-left { display: flex; align-items: center; gap: 5px; min-width: 0; font-weight: 600; }
+.bb-solo-banner-icon, .bb-solo-menu-icon { display: inline-flex; color: var(--bb-solo-accent); flex-shrink: 0; }
+.bb-solo-banner-icon svg, .bb-solo-menu-icon svg, [data-sidebar-solo-dot] svg { width: 14px; height: 14px; }
+.bb-solo-banner-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.bb-solo-banner-count {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--bb-solo-accent);
+  background: color-mix(in srgb, var(--bb-solo-accent) 16%, transparent);
+  flex-shrink: 0;
+}
+
+.bb-solo-banner-actions, .bb-solo-settings-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+.bb-solo-btn {
+  border: 1px solid color-mix(in srgb, var(--bb-solo-accent) 32%, var(--border));
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.bb-solo-btn:hover:not(:disabled) { background: var(--accent); }
+.bb-solo-btn:disabled { opacity: 0.5; cursor: default; }
+
+.bb-solo-btn-primary {
+  background: var(--bb-solo-accent);
+  border-color: var(--bb-solo-accent);
+  color: #111;
+  font-weight: 600;
+}
+
+.bb-solo-btn-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--bb-solo-accent); }
+
+/* GitKraken-style target dots on group headings during pick mode */
+[data-sidebar-solo-dot] {
+  order: -2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-inline-end: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--bb-solo-accent) 52%, var(--muted-foreground));
+  cursor: pointer;
+}
+
+[data-sidebar-solo-dot]:hover {
+  color: var(--bb-solo-accent);
+  background: color-mix(in srgb, var(--bb-solo-accent) 14%, transparent);
+}
+
+[data-sidebar-solo-dot][aria-pressed="true"] {
+  color: var(--bb-solo-accent);
+  background: color-mix(in srgb, var(--bb-solo-accent) 18%, transparent);
+}
+
+[data-sidebar-solo-state="dimmed"] { opacity: 0.45; transition: opacity 0.12s ease; }
+[data-sidebar-solo-state="dimmed"]:hover { opacity: 0.8; }
+
+/* Context menu entry */
+[data-sidebar-solo-menu] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: start;
+  cursor: pointer;
+}
+
+[data-sidebar-solo-menu]:hover,
+[data-sidebar-solo-menu]:focus-visible {
+  background: var(--accent);
+  color: var(--accent-foreground);
+  outline: none;
+}
+
+/* Settings screen */
+.bb-solo-settings { font-size: 13px; display: flex; flex-direction: column; gap: 12px; }
+.bb-solo-settings-hint { margin: 0; font-size: 12px; color: var(--muted-foreground); }
+.bb-solo-settings-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bb-solo-settings-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }
+.bb-solo-settings-badge[data-active="true"] { color: var(--bb-solo-accent); }
+
+.bb-solo-settings-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.bb-solo-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.bb-solo-settings-row:last-child { border-bottom: 0; }
+.bb-solo-settings-row:hover:not(:disabled) { background: var(--accent); }
+.bb-solo-settings-dot { display: inline-flex; color: var(--muted-foreground); opacity: 0.5; }
+.bb-solo-settings-dot[data-checked="true"] { color: var(--bb-solo-accent); opacity: 1; }
+.bb-solo-settings-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bb-solo-settings-kind { font-size: 11px; color: var(--muted-foreground); font-family: var(--font-mono, monospace); }
+.bb-solo-settings-footer { display: flex; justify-content: flex-start; }
+.bb-solo-settings-error { margin: 0; color: var(--destructive); font-size: 12px; }

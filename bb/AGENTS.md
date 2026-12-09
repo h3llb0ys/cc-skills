@@ -62,6 +62,7 @@
 | `bb/open-in-workspace` | `open-in-workspace` | `open-in-workspace/` | `open-in-workspace/v1.0.0` |
 | `bb/provider-limits` | `provider-limits` | `provider-limits/` | `provider-limits/v1.0.0` |
 | `bb/section-style` | `section-style` | `section-style/` | `section-style/v1.0.0` |
+| `bb/sidebar-solo` | `sidebar-solo` | `sidebar-solo/` | `sidebar-solo/v1.0.0` |
 | `bb/subthreads` | `subthreads` | `subthreads/` | `subthreads/v1.0.0` |
 | `bb/workspace-labels` | `workspace-labels` | `workspace-labels/` | `workspace-labels/v1.0.0` |
 
