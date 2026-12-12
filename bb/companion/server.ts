@@ -3,12 +3,13 @@ import { isAbsolute } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { action, contract, scopeTag, tag } from "./contract";
-import { leases } from "./lease";
+import { action, contract, modeLabels, ruleMode, ruleTag, scopeTag, tag } from "./contract";
+import { leases, readRuleRefresh } from "./session";
 import { EVOLUTION_INTERVAL, MAX_PROPOSALS, eventTypes, inspectEvents, proposalInput, proposalKey, type Proposal, type Request } from "./model";
 
 const COOLDOWN = 10 * 60_000;
 const JOB_TTL = 30 * 60_000;
+const EVENT_PAGE_SIZE = "100";
 const addTitle = (text: string) => text.length > 80 ? text.slice(0, 79) + "…" : text;
 const toolName = "companion_checkpoint_result";
 
@@ -47,6 +48,11 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     companionRoot: { type: "string", label: "Абсолютный путь к Companion", default: "" },
     project: { type: "project", label: "Проект Companion" },
+    ruleMode: {
+      type: "select", label: "Правила для Codex", options: ruleMode.options,
+      experimental_optionLabels: modeLabels, default: "adaptive",
+      description: "Новые сессии получат этот режим при запуске и после сжатия контекста. Хуки Codex включаются отдельно.",
+    },
     handoffDirectory: { type: "string", label: "Общий каталог с обёрткой Codex (необязательно)", default: "" },
   });
   const kv = bb.storage.kv;
@@ -65,6 +71,14 @@ export default async function plugin(bb: BbPluginApi) {
   function inScope(projectId: string, cfg: typeof agentConfig) {
     return !disposed && Boolean(cfg.project) && cfg.project === projectId && isAbsolute(cfg.companionRoot);
   }
+
+  bb.providers.experimental_contributeEnv("codex", ({ threadId, projectId }) => {
+    if (!threadId || !projectId || !inScope(projectId, agentConfig)) return [];
+    return [{
+      name: "COMPANION_RULE_MODE", value: agentConfig.ruleMode,
+      reason: "Выбор правил Companion для хука SessionStart",
+    }];
+  });
 
   function serialize<T>(id: string, work: () => Promise<T>): Promise<T> {
     const next = Promise.resolve(pending.get(id)).catch(() => {}).then(work);
@@ -103,6 +117,11 @@ export default async function plugin(bb: BbPluginApi) {
   async function enabled(projectId: string) {
     const cfg = await settings.get();
     return inScope(projectId, cfg) ? cfg : null;
+  }
+  async function scopedThread(id: string, cfg: typeof agentConfig) {
+    if (!cfg.project || !isAbsolute(cfg.companionRoot)) return null;
+    const thread = await threads.get({ threadId: id }).catch(() => null);
+    return thread && !thread.archivedAt && inScope(thread.projectId, cfg) ? thread : null;
   }
   async function send(id: string, state: State, job: Job, cfg: typeof agentConfig, body: string) {
     const thread = await threads.get({ threadId: id });
@@ -164,12 +183,25 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(contract, {
+    rules_get: async ({ keys }) => {
+      const cfg = await settings.get();
+      return Object.fromEntries(await Promise.all(keys.map(async id => {
+        const thread = await scopedThread(id, cfg);
+        if (thread?.providerId !== "codex") return [id, null];
+
+        const [identity] = await threads.events.list({
+          threadId: id, types: ["thread/identity"], order: "desc", limit: "1",
+        }).catch(() => []);
+        const session = identity?.type === "thread/identity" && identity.data.providerThreadId;
+        const refresh = session ? await readRuleRefresh(cfg.companionRoot, session) : null;
+        return [id, { mode: cfg.ruleMode, refresh }];
+      })));
+    },
     board_get: async ({ keys }) => {
       const cfg = await settings.get();
       return Object.fromEntries(await Promise.all(keys.map(async id => {
-        const thread = cfg.project && isAbsolute(cfg.companionRoot)
-          ? await threads.get({ threadId: id }).catch(() => null) : null;
-        return [id, view(thread && !thread.archivedAt && inScope(thread.projectId, cfg) ? await read(id) : empty())];
+        const thread = await scopedThread(id, cfg);
+        return [id, view(thread ? await read(id) : empty())];
       })));
     },
     board_action: ({ threadId: id, action: input }) => serialize(id, async () => {
@@ -290,7 +322,7 @@ export default async function plugin(bb: BbPluginApi) {
     let before = last.seq + 1;
     if (!state.cursor) {
       while (before > 1) {
-        const page = await threads.events.list({ threadId: id, types: ["turn/completed"], order: "desc", beforeSeq: String(before), limit: "100" });
+        const page = await threads.events.list({ threadId: id, types: ["turn/completed"], order: "desc", beforeSeq: String(before), limit: EVENT_PAGE_SIZE });
         const baseline = page.find(event => event.createdAt < installed);
         if (baseline || !page.length) {
           state.cursor = baseline?.seq ?? 0;
@@ -303,7 +335,7 @@ export default async function plugin(bb: BbPluginApi) {
     let cursor = state.cursor;
     while (cursor < last.seq) {
       const page = await threads.events.list({
-        threadId: id, types: eventTypes, limit: "200", order: "asc",
+        threadId: id, types: eventTypes, limit: EVENT_PAGE_SIZE, order: "asc",
         afterSeq: String(cursor), beforeSeq: String(last.seq + 1),
       });
       if (!page.length || page.at(-1)!.seq <= cursor) break;
@@ -468,7 +500,12 @@ export default async function plugin(bb: BbPluginApi) {
     if (thread.status !== "idle" || state.job) return;
     await clearHandoff(id, state, (await settings.get()).handoffDirectory);
   }
-  bb.events.on("thread.idle", ({ thread }) => serialize(thread.id, () => settle(thread.id)));
+  bb.events.on("thread.idle", ({ thread }) => {
+    if (thread.providerId === "codex" && inScope(thread.projectId, agentConfig)) {
+      bb.rpc.experimental_invalidate([ruleTag(thread.id)]);
+    }
+    return serialize(thread.id, () => settle(thread.id));
+  });
   bb.events.on("thread.failed", ({ thread }) => serialize(thread.id, async () => {
     if (!outstanding.has(thread.id)) return;
     await clearHandoff(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
@@ -523,8 +560,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
   settings.onChange((next, previous) => {
     agentConfig = next;
-    if (next.project === previous.project && next.companionRoot === previous.companionRoot) return;
-    bb.rpc.experimental_invalidate([scopeTag]);
+    const scopeChanged = next.project !== previous.project || next.companionRoot !== previous.companionRoot;
+    if (scopeChanged || next.ruleMode !== previous.ruleMode) bb.rpc.experimental_invalidate([scopeTag]);
+    if (!scopeChanged) return;
     for (const id of outstanding) scheduleReconcile(id);
   });
   for (const key of await kv.list("thread:")) {

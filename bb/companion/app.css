@@ -12,7 +12,8 @@
 }
 
 .companion-row input { margin-top: 3px; accent-color: #39805a; }
-.companion-row summary { cursor: pointer; overflow-wrap: anywhere; }
+.companion-row summary, .companion-files summary { cursor: pointer; overflow-wrap: anywhere; }
+.companion-files { overflow-wrap: anywhere; }
 .companion-row small, .companion-row p, .companion-clear { color: var(--muted-foreground); }
 .companion-row small { margin-left: 5px; }
 .companion-row p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -39,4 +40,4 @@
 .companion-board .companion-primary { background: #ddf3e4; color: #24543a; font-weight: 650; }
 .companion-board .companion-primary:not(:disabled):hover { background: #ccebd7; }
 .companion-clear { margin-left: auto; }
-.companion-error { color: var(--destructive-text); margin: 5px 0; }
+.companion-error { color: var(--destructive-text); margin: 5px 0; overflow-wrap: anywhere; }

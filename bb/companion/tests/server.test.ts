@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import plugin from "../server";
-import { action, board, scopeTag, tag } from "../contract";
+import { action, board, ruleStatus, ruleTag, scopeTag, tag } from "../contract";
 import { type Event } from "../model";
 
 type Board = z.infer<typeof board>;
@@ -15,18 +15,20 @@ type ThreadSendArgs = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0];
 type Handler = (...args: never[]) => unknown;
 
 async function harness(providerId = "claude") {
-  const thread = { id: "thread", projectId: "project", status: "idle", providerId, archivedAt: null };
+  const thread = { id: "thread", projectId: "project", status: "idle", providerId, archivedAt: null as number | null };
   const events: Event[] = [];
   const tries: ThreadSendArgs[] = [];
   const storage = new Map<string, unknown>();
   const listeners = new Map<string, Handler>();
   let close: () => void | Promise<void> = () => {};
-  const config = { companionRoot: "/example/companion", project: "project" as string | undefined, handoffDirectory: "" };
+  const config = { companionRoot: "/example/companion", project: "project" as string | undefined, handoffDirectory: "", ruleMode: "adaptive" };
+  let resolveEnv!: Parameters<BbPluginApi["providers"]["experimental_contributeEnv"]>[1];
   let onChange!: (next: typeof config, prior: typeof config) => void;
   let agentConfig!: (ctx: { project: { id: string } }) => { tools: string[] };
   let operations!: {
     board_action(args: { threadId: string; action: z.infer<typeof action> }): Promise<Board>;
     board_get(args: { keys: string[] }): Promise<Record<string, Board>>;
+    rules_get(args: { keys: string[] }): Promise<Record<string, z.infer<typeof ruleStatus> | null>>;
   };
   let tool!: { execute(args: object, context: object): Promise<string | { isError: boolean }> };
   const invalidated: string[][] = [];
@@ -34,6 +36,12 @@ async function harness(providerId = "claude") {
   let onStoreJob: (() => void) | undefined;
   const api = {
     pluginId: "companion",
+    providers: {
+      experimental_contributeEnv(id: string, resolve: typeof resolveEnv) {
+        assert.equal(id, "codex");
+        resolveEnv = resolve;
+      },
+    },
     settings: { define: () => ({ get: async () => ({ ...config }), onChange: (fn: typeof onChange) => { onChange = fn; } }) },
     storage: { kv: {
       get: async (key: string) => structuredClone(storage.get(key)),
@@ -55,6 +63,7 @@ async function harness(providerId = "claude") {
       get: async () => thread,
       list: async () => [thread],
       events: { list: async (q: {types: string[]; afterSeq?: string; beforeSeq?: string; order: string; limit: string}) => {
+        assert.ok(Number(q.limit) <= 100, "BB rejects more than 100 events per request");
         const matches = events.filter(e => q.types.includes(e.type) && e.seq > Number(q.afterSeq ?? 0) && e.seq < Number(q.beforeSeq ?? Infinity));
         if (q.order === "desc") matches.reverse();
         return matches.slice(0, Number(q.limit));
@@ -91,13 +100,83 @@ async function harness(providerId = "claude") {
       config.project = project;
       onChange({ ...config }, prior);
     },
+    setMode(ruleMode: string) {
+      const prior = { ...config };
+      config.ruleMode = ruleMode;
+      onChange({ ...config }, prior);
+    },
+    env: (projectId: string | null, threadId: string | null = thread.id) =>
+      resolveEnv({ threadId, projectId, hostId: "host" }),
     tools: (id: string) => agentConfig({ project: { id } }).tools,
     current: async () => (await operations.board_get({ keys: [thread.id] }))[thread.id],
+    rules: async () => (await operations.rules_get({ keys: [thread.id] }))[thread.id],
     action: (input: z.infer<typeof action>) => operations.board_action({ threadId: thread.id, action: input }),
     result: (arg: object) => tool.execute({ proposals: [], appliedIds: [], phase: "finish", incomplete: false, ...arg },
       { threadId: thread.id, projectId: thread.projectId }),
   };
 }
+
+test("only scoped Codex sessions receive the chosen mode, with no change to hook activation", async t => {
+  const h = await harness("codex");
+  t.after(h.close);
+  assert.deepEqual(await h.env("project", null), []);
+  assert.deepEqual(await h.env("elsewhere"), []);
+  for (const mode of ["adaptive", "minimal", "full"]) {
+    h.setMode(mode);
+    const env = await h.env("project");
+    assert.deepEqual(env.map(({ name, value }) => [name, value]), [["COMPANION_RULE_MODE", mode]]);
+  }
+  h.selectProject(undefined);
+  assert.deepEqual(await h.env("project"), []);
+});
+
+test("rule status reports only the latest Codex session's refresh, independently of proposals", async t => {
+  const h = await harness("codex");
+  t.after(h.close);
+  const root = mkdtempSync(join(tmpdir(), "companion-status-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  h.config.companionRoot = root;
+  const dir = join(root, "tmp", "agent-hooks");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, createHash("sha256").update("session").digest("hex") + ".json");
+  const refresh = {
+    at: 1700000000, source: "compact", mode: "adaptive", bytes: 47178,
+    files: ["AGENTS.md", "CLAUDE.md", "rules/permissions.md", "rules/code.md"], omitted: ["rules/testing.md"],
+  };
+  writeFileSync(path, JSON.stringify({ private: "hidden", rule_refresh: { ...refresh, extra: "hidden" } }));
+  assert.deepEqual(await h.rules(), { mode: "adaptive", refresh: null });
+
+  h.event("thread/identity", { providerThreadId: "session" });
+  h.event("turn/started", { providerThreadId: "child", parentToolCallId: "tool" }, "subagent");
+  await h.idle();
+  assert.ok(h.invalidated.some(tags => tags.includes(ruleTag(h.thread.id))));
+  assert.deepEqual(await h.rules(), { mode: "adaptive", refresh });
+  assert.equal(h.tries.length, 0);
+
+  h.setMode("full");
+  assert.deepEqual(h.invalidated.at(-1), [scopeTag]);
+  assert.deepEqual(await h.rules(), { mode: "full", refresh });
+  h.event("thread/identity", { providerThreadId: "new-session" });
+  assert.deepEqual(await h.rules(), { mode: "full", refresh: null });
+
+  h.event("thread/identity", { providerThreadId: "session" });
+  for (const bad of ["{", JSON.stringify({ rule_refresh: { ...refresh, files: ["../private"] } })]) {
+    writeFileSync(path, bad);
+    assert.deepEqual(await h.rules(), { mode: "full", refresh: null });
+  }
+});
+
+test("rule status is hidden outside active Codex threads in the selected project", async t => {
+  const h = await harness();
+  t.after(h.close);
+  assert.equal(await h.rules(), null);
+  h.thread.providerId = "codex";
+  h.thread.archivedAt = Date.now();
+  assert.equal(await h.rules(), null);
+  h.thread.archivedAt = null;
+  h.selectProject("another-project");
+  assert.equal(await h.rules(), null);
+});
 
 test("runs only in the selected BB project and hides its board after scope changes", async () => {
   const h = await harness();
@@ -155,6 +234,8 @@ test("archive and restore invalidate a board with no running job", async () => {
 test("a long turn keeps its early correction; child and service completions do not launch another scan", async () => {
   const h = await harness();
   try {
+    // The request ends page one and its acceptance starts page two.
+    for (let i = 0; i < 99; i++) h.event("provider/unhandled", {});
     h.event("client/turn/requested", { requestId: "r", initiator: "user",
       input: [{ type: "text", text: "Запомни важное новое правило" }] });
     h.event("turn/input/accepted", { clientRequestId: "r" }, "primary");

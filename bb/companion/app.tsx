@@ -1,11 +1,13 @@
 import { useState, type FormEvent } from "react";
 import {
   definePluginApp, experimental_CollapsibleStackCard as StackCard,
-  experimental_useRpcKeyedQuery as useBoardQuery, useComposer, useRpc,
+  experimental_DetailRow as DetailRow, experimental_InfoSection as InfoSection,
+  experimental_THREAD_INFO_SECTION_GROUPS as groups, experimental_useRpcKeyedQuery as useKeyedQuery,
+  useComposer, useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 
-import { action, contract } from "./contract";
+import { action, contract, modeLabels } from "./contract";
 import "./app.css";
 
 const destinations = {
@@ -14,9 +16,38 @@ const destinations = {
 const plurals = new Intl.PluralRules("ru");
 const words: Record<string, string> = { one: "предложение", few: "предложения", many: "предложений" };
 
+const sources = {
+  startup: "Запуск", resume: "Возобновление", fork: "Ответвление", clear: "Очистка", compact: "Сжатие контекста",
+};
+
+function RuleStatus({ threadId }: { threadId: string }) {
+  const status = useKeyedQuery({ contract, method: "rules_get", keys: [threadId] }).data?.[threadId];
+  if (!status) return null;
+
+  const { mode, refresh } = status;
+  return (
+    <InfoSection label="Правила Companion">
+      <DetailRow label="Настройка">{modeLabels[mode]}</DetailRow>
+      {refresh ? (
+        <>
+          <DetailRow label="Последний запуск хука">{sources[refresh.source]} · {new Date(refresh.at * 1000).toLocaleString("ru-RU")}</DetailRow>
+          {refresh.mode !== mode && <DetailRow label="Режим хука">{modeLabels[refresh.mode]}</DetailRow>}
+          <details className="companion-files">
+            <summary>Подготовлено файлов — {refresh.files.length} · {Math.ceil(refresh.bytes / 1024)} КиБ</summary>
+            {refresh.files.join(", ")}
+          </details>
+          {refresh.omitted.length > 0 && <p className="companion-error">Пропущены {refresh.omitted.join(", ")}</p>}
+        </>
+      ) : (
+        <div>Нет данных хука. Проверь /hooks в Codex и доступ BB к каталогу Companion.</div>
+      )}
+    </InfoSection>
+  );
+}
+
 function CompanionCard({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof contract>();
-  const data = useBoardQuery({ contract, method: "board_get", keys: [threadId] }).data?.[threadId];
+  const data = useKeyedQuery({ contract, method: "board_get", keys: [threadId] }).data?.[threadId];
   const [selected, setSelected] = useState<string[] | null>(null);
   const [fold, setFold] = useState(0);
   const [adding, setAdding] = useState(false);
@@ -116,6 +147,9 @@ function Banner() {
 }
 
 export default definePluginApp(app => {
+  app.slots.experimental_threadInfoSection({
+    id: "companion-rules", group: groups.storage, component: RuleStatus,
+  });
   app.composer.customize({
     id: "companion", scopes: ["thread"],
     banners: [{ id: "companion", chrome: "bare", component: Banner }],

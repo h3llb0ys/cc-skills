@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { leases } from "../lease";
+import { leases } from "../session";
 
 const wrapper = fileURLToPath(new URL("../codex-hook.py", import.meta.url));
 
