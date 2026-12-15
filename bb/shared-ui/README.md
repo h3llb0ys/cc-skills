@@ -12,4 +12,4 @@ Style. Jira Thread Links, GitLab MR и Workspace Tools публикуют мет
 которые уже загрузили для штатного списка.
 
 `ThreadPicker` — диалог выбора треда с поиском и деревом проектов. Его используют
-Message Forward и редактор подписки Mattermost.
+доска Companion, Message Forward и редактор подписки Mattermost.

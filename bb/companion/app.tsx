@@ -1,3 +1,5 @@
+import { TaskContext, TaskPanel } from "./task-board";
+import { useAttention } from "./task-hooks";
 import { useState, type FormEvent } from "react";
 import {
   definePluginApp, experimental_CollapsibleStackCard as StackCard,
@@ -147,6 +149,13 @@ function Banner() {
 }
 
 export default definePluginApp(app => {
+  app.slots.navPanel({
+    id: "tasks", path: "tasks", title: "Задачи Companion", icon: "ListChecks",
+    component: TaskPanel, experimental_useBadge: useAttention,
+  });
+  app.slots.experimental_threadContextCardSection({
+    id: "tasks", group: "1_companion", title: "Companion", component: TaskContext,
+  });
   app.slots.experimental_threadInfoSection({
     id: "companion-rules", group: groups.storage, component: RuleStatus,
   });

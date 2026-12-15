@@ -1,0 +1,68 @@
+import { z } from "zod";
+
+const strings = z.array(z.string());
+export const task = z.object({
+  id: z.string(),
+  project: z.string(),
+  key: z.string(),
+  parent: z.string(),
+  summary: z.string(),
+  title: z.string(),
+  next: z.string(),
+  stage: z.string(),
+  updated: z.string(),
+  problem: z.string(),
+  version: z.string(),
+  documentHash: z.string(),
+  file: z.string(),
+  docs: strings,
+  links: strings,
+  suggestions: strings,
+});
+export type Task = z.infer<typeof task>;
+
+const id = z.string().min(1).max(255);
+const selected = z.object({ id, version: id });
+const common = { scope: id, threadId: id };
+export const change = z.object({ ...common, action: z.enum(["account", "bind", "detach"]), id: id.optional() });
+export const closeRequest = z.object({ ...common, items: z.array(selected).min(1).max(100) });
+export const taskInput = z.object({
+  action: z.enum(["context", "sync", "begin_close", "finish_close"]),
+  scope: id.optional(),
+  project: id.optional(),
+  key: id.optional(),
+  jobId: z.string().uuid().optional(),
+  results: z
+    .array(z.object({ id, closed: z.boolean(), note: z.string().max(400) }))
+    .max(100)
+    .optional(),
+});
+export const fallback = z.object({
+  id,
+  displayTitle: z.string(),
+  status: z.string(),
+  hasPendingInteraction: z.boolean(),
+  queuedWork: z.string(),
+  isArchived: z.boolean(),
+});
+export const data = z.object({
+  scope: id,
+  project: id,
+  root: id,
+  tasks: z.array(task),
+  bindings: z.record(z.string(), strings),
+  account: z.string(),
+  closing: strings,
+  results: strings,
+  resultThread: z.string(),
+  threads: z.array(fallback),
+});
+export type BoardAction = z.infer<typeof change>;
+export type BoardData = z.infer<typeof data>;
+export type CloseRequest = z.infer<typeof closeRequest>;
+export type TaskInput = z.infer<typeof taskInput>;
+export const taskTag = "companion:tasks";
+
+export function hasWork(thread: { status: string; queuedWork?: string | null }) {
+  return !["idle", "error"].includes(thread.status) || thread.queuedWork === "waiting";
+}

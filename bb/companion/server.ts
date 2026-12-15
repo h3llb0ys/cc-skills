@@ -1,3 +1,4 @@
+import { taskService } from "./task-service";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -182,7 +183,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  const tasks = taskService(bb, () => settings.get(), serialize, async id => Boolean((await read(id)).job));
   bb.rpc.register(contract, {
+    tasks_preview: tasks.tasks_preview,
+    tasks_appearance: tasks.tasks_appearance,
+    tasks_jira: tasks.tasks_jira,
+    tasks_get: tasks.tasks_get,
+    tasks_action: tasks.tasks_action,
+    tasks_close: tasks.tasks_close,
     rules_get: async ({ keys }) => {
       const cfg = await settings.get();
       return Object.fromEntries(await Promise.all(keys.map(async id => {
@@ -231,7 +239,7 @@ export default async function plugin(bb: BbPluginApi) {
         await save(id, state);
         return view(state);
       }
-      if (thread.status !== "idle" || state.job) throw new Error("Дождись окончания текущего хода.");
+      if (thread.status !== "idle" || state.job || await tasks.closing(id)) throw new Error("Дождись окончания текущего хода.");
       const requested = new Set(act.ids);
       const selected = state.proposals.filter(p => requested.has(p.id));
       if (selected.length !== requested.size) throw new Error("Список изменился. Проверь выбор.");
@@ -255,7 +263,7 @@ export default async function plugin(bb: BbPluginApi) {
       return view(state);
     }),
   });
-  bb.agents.configure(({ project }) => ({ skills: [], tools: inScope(project.id, agentConfig) ? [toolName] : [] }));
+  bb.agents.configure(({ project }) => ({ skills: [], tools: inScope(project.id, agentConfig) ? [toolName, "companion_task"] : [] }));
 
   bb.agents.registerTool({
     name: toolName,
@@ -398,7 +406,7 @@ export default async function plugin(bb: BbPluginApi) {
           !isAbsolute(cfg.handoffDirectory))))) delete state.pendingScan;
     if (!state.job && !state.reasons.length && !auditDue) delete state.pendingScan;
     const pending = state.pendingScan;
-    if (!pending || state.job || now < pending.after || state.proposals.length >= MAX_PROPOSALS ||
+    if (!pending || state.job || await tasks.closing(id) || now < pending.after || state.proposals.length >= MAX_PROPOSALS ||
         (!state.reasons.length && (!evolution || evolutionJob))) return save(id, state);
     const job = { id: randomUUID(), kind: "scan" as const, root: cfg.companionRoot,
       startedAt: now, ids: [], evolution: evolution && !evolutionJob };
@@ -494,6 +502,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (outstanding.has(id)) await discardWork(id, await read(id), (await settings.get()).handoffDirectory);
       return;
     }
+    await tasks.settled(id);
     await inspect(id);
     const thread = await threads.get({ threadId: id });
     const state = await read(id);
@@ -507,10 +516,12 @@ export default async function plugin(bb: BbPluginApi) {
     return serialize(thread.id, () => settle(thread.id));
   });
   bb.events.on("thread.failed", ({ thread }) => serialize(thread.id, async () => {
+    await tasks.settled(thread.id);
     if (!outstanding.has(thread.id)) return;
     await clearHandoff(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
   }));
   bb.events.on("thread.archived", ({ thread }) => serialize(thread.id, async () => {
+    await tasks.settled(thread.id, true);
     if (outstanding.has(thread.id)) {
       await discardWork(thread.id, await read(thread.id), (await settings.get()).handoffDirectory);
     }
@@ -519,7 +530,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.unarchived", ({ thread }) => {
     if (inScope(thread.projectId, agentConfig)) bb.rpc.experimental_invalidate([tag(thread.id)]);
   });
-  bb.events.on("thread.deleted", ({ thread }) => serialize(thread.id, () => removeDeletedThread(thread.id)));
+  bb.events.on("thread.deleted", ({ thread }) => serialize(thread.id, async () => {
+    await tasks.settled(thread.id, true);
+    await removeDeletedThread(thread.id);
+  }));
   async function reconcile(id: string) {
     let thread: Awaited<ReturnType<typeof threads.get>>;
     try {

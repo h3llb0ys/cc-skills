@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import type { BoardData, BoardAction, CloseRequest } from "../task-contract";
 import plugin from "../server";
 import { action, board, ruleStatus, ruleTag, scopeTag, tag } from "../contract";
 import { type Event } from "../model";
@@ -26,10 +27,16 @@ async function harness(providerId = "claude") {
   let onChange!: (next: typeof config, prior: typeof config) => void;
   let agentConfig!: (ctx: { project: { id: string } }) => { tools: string[] };
   let operations!: {
+    tasks_jira(input: {scope: string; ids: string[]}): Promise<unknown>;
+    tasks_preview(input: {scope: string; id: string; file: string}): Promise<unknown>;
+    tasks_get(input: null): Promise<BoardData>;
+    tasks_action(args: BoardAction): Promise<void>;
+    tasks_close(args: CloseRequest): Promise<void>;
     board_action(args: { threadId: string; action: z.infer<typeof action> }): Promise<Board>;
     board_get(args: { keys: string[] }): Promise<Record<string, Board>>;
     rules_get(args: { keys: string[] }): Promise<Record<string, z.infer<typeof ruleStatus> | null>>;
   };
+  let taskTool!: typeof tool;
   let tool!: { execute(args: object, context: object): Promise<string | { isError: boolean }> };
   const invalidated: string[][] = [];
   let onSend: (() => void) | undefined;
@@ -57,23 +64,36 @@ async function harness(providerId = "claude") {
       register: (_: unknown, handlers: typeof operations) => { operations = handlers; },
       experimental_invalidate(tags: string[]) { invalidated.push(tags); },
     },
-    agents: { registerTool: (item: typeof tool) => { tool = item; }, configure: (fn: typeof agentConfig) => { agentConfig = fn; } },
-    onDispose: (hook: () => void) => { close = hook; },
-    sdk: { threads: {
-      get: async () => thread,
-      list: async () => [thread],
-      events: { list: async (q: {types: string[]; afterSeq?: string; beforeSeq?: string; order: string; limit: string}) => {
-        assert.ok(Number(q.limit) <= 100, "BB rejects more than 100 events per request");
-        const matches = events.filter(e => q.types.includes(e.type) && e.seq > Number(q.afterSeq ?? 0) && e.seq < Number(q.beforeSeq ?? Infinity));
-        if (q.order === "desc") matches.reverse();
-        return matches.slice(0, Number(q.limit));
-      }},
-      send: async (arg: ThreadSendArgs) => {
-        onSend?.();
-        tries.push(arg);
-        return { ok: true, delivery: "queued", queuedMessage: { id: "queued" } };
+    agents: {
+      registerTool: (item: typeof tool & { name: string }) => {
+        if (item.name === "companion_task") taskTool = item;
+        else tool = item;
       },
-    }},
+      configure: (fn: typeof agentConfig) => { agentConfig = fn; },
+    },
+    onDispose: (hook: () => void) => { close = hook; },
+    sdk: {
+      plugins: { callRpc: async () => { throw Error("offline"); } },
+      hosts: {
+        list: async () => [{ id: "local", machineProviderId: null, status: "connected" }],
+        pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: { [paths[0]]: true } }),
+      },
+      threads: {
+        get: async () => thread,
+        list: async ({ archived }: { archived?: boolean }) => thread.archivedAt && !archived ? [] : [thread],
+        events: { list: async (q: {types: string[]; afterSeq?: string; beforeSeq?: string; order: string; limit: string}) => {
+          assert.ok(Number(q.limit) <= 100, "BB rejects more than 100 events per request");
+          const matches = events.filter(e => q.types.includes(e.type) && e.seq > Number(q.afterSeq ?? 0) && e.seq < Number(q.beforeSeq ?? Infinity));
+          if (q.order === "desc") matches.reverse();
+          return matches.slice(0, Number(q.limit));
+        }},
+        send: async (arg: ThreadSendArgs) => {
+          onSend?.();
+          tries.push(arg);
+          return { ok: true, delivery: "queued", queuedMessage: { id: "queued" } };
+        },
+      },
+    },
   } as unknown as BbPluginApi;
   await plugin(api);
   function event(type: string, data: unknown, turn?: string) {
@@ -108,6 +128,15 @@ async function harness(providerId = "claude") {
     env: (projectId: string | null, threadId: string | null = thread.id) =>
       resolveEnv({ threadId, projectId, hostId: "host" }),
     tools: (id: string) => agentConfig({ project: { id } }).tools,
+    tasks: () => operations.tasks_get(null),
+    operations,
+    change: (input: BoardAction) => operations.tasks_action(input),
+    sendClose: (input: CloseRequest) => operations.tasks_close(input),
+    task: async (input: object, id = thread.id) => {
+      const out = await taskTool.execute(input, { threadId: id, projectId: thread.projectId });
+      if (typeof out !== "string") throw Error("Rejected");
+      return JSON.parse(out);
+    },
     current: async () => (await operations.board_get({ keys: [thread.id] }))[thread.id],
     rules: async () => (await operations.rules_get({ keys: [thread.id] }))[thread.id],
     action: (input: z.infer<typeof action>) => operations.board_action({ threadId: thread.id, action: input }),
@@ -187,7 +216,7 @@ test("runs only in the selected BB project and hides its board after scope chang
       input: [{ type: "text", text: "Запомни важное правило для будущей работы" }] });
     h.event("turn/input/accepted", { clientRequestId: "r" }, "main");
     h.event("turn/completed", { status: "completed" }, "main");
-    assert.deepEqual(h.tools("project"), ["companion_checkpoint_result"]);
+    assert.deepEqual(h.tools("project"), ["companion_checkpoint_result", "companion_task"]);
     for (const project of [undefined, "other-project"]) {
       h.selectProject(project);
       assert.deepEqual(h.invalidated.at(-1), [scopeTag]);
@@ -443,4 +472,208 @@ test("deferred Codex pendingScan releases lease after accepting receipt and runs
     Date.now = realNow;
     await h.close();
   }
+});
+
+async function taskFixture(t: import("node:test").TestContext) {
+  const h = await harness();
+  const root = mkdtempSync(join(tmpdir(), "board-"));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    return h.close();
+  });
+  h.config.companionRoot = root;
+  Object.assign(h.thread, { environmentPath: root, queuedWork: "none", hasPendingInteraction: false });
+  const index = join(root, "Work/TASKS.md"),
+    file = join(root, "Work/api/A/TASK.md");
+  mkdirSync(join(root, "Work/api/A"), { recursive: true });
+  writeFileSync(file, "# Тест");
+  writeFileSync(index, "## api\n- [A](api/A/) — Тест");
+  return { h, index, file };
+}
+
+test("task registration is explicit, scoped and idempotent", async t => {
+  const { h, index } = await taskFixture(t);
+  const { scope } = await h.task({ action: "context" });
+  assert.deepEqual((await h.tasks()).bindings, {});
+  const sync = { action: "sync", scope, project: "api", key: "A" };
+  await Promise.all([h.task(sync), h.task(sync)]);
+  assert.deepEqual((await h.tasks()).bindings, { "api/A": ["thread"] });
+  await assert.rejects(h.task({ ...sync, scope: "old" }));
+  writeFileSync(index, "## api\n");
+  assert.deepEqual((await h.tasks()).tasks, []);
+  assert.equal((await h.task(sync)).status, "unconfirmed");
+  rmSync(index);
+  await assert.rejects(h.tasks());
+});
+
+test("one dispatch, one executor and evidence for each closed task", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  const args = { scope, threadId, items };
+  const results = await Promise.allSettled([h.sendClose(args), h.sendClose(args)]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(h.tries.length, 1);
+  const jobId = h.jobId();
+  const begin = { action: "begin_close", jobId };
+  await assert.rejects(h.task(begin, "other"));
+  assert.equal((await h.task(begin)).items[0].id, "api/A");
+  await assert.rejects(h.task(begin));
+  writeFileSync(index, "## api\n");
+  writeFileSync(file, "# Тест\nГотово\nЗакрыта в Companion: 2026-12-15");
+  const finish = { action: "finish_close", jobId, results: [{ id: "api/A", closed: true, note: "Проверено" }] };
+  await h.task(finish);
+  assert.match((await h.tasks()).results[0], /закрыта/);
+  await assert.rejects(h.task(finish));
+});
+
+test("reject changed version, active child and busy destination before dispatch", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  const args = { scope, threadId, items };
+  h.thread.status = "active";
+  await assert.rejects(h.sendClose(args));
+  h.thread.status = "idle";
+  writeFileSync(file, "# Правка");
+  await assert.rejects(h.sendClose(args));
+  writeFileSync(index, "## api\n- [A](api/A/)\n  - [B](api/B/)");
+  await assert.rejects(h.sendClose({ ...args, items: [(await h.tasks()).tasks[0]] }));
+  assert.equal(h.tries.length, 0);
+});
+
+test("conflict after dispatch skips only that entry, disappearance alone is not proof", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const second = join(file, "../../B/TASK.md");
+  mkdirSync(join(second, ".."), { recursive: true });
+  writeFileSync(second, "# B");
+  writeFileSync(index, "## api\n- [A](api/A/)\n- [B](api/B/)");
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  await h.sendClose({ scope, threadId, items });
+  writeFileSync(file, "changed");
+  const jobId = h.jobId();
+  const batch = await h.task({ action: "begin_close", jobId });
+  assert.deepEqual(
+    batch.items.map((row: { id: string }) => row.id),
+    ["api/B"],
+  );
+  writeFileSync(index, "## api\n- [A](api/A/)");
+  await h.task({ action: "finish_close", jobId, results: [{ id: "api/B", closed: true, note: "ok" }] });
+  const data = await h.tasks();
+  assert.equal(data.results.length, 2);
+  assert.ok(data.results.every(s => s.includes("не подтверждено")));
+  assert.deepEqual(data.closing, []);
+});
+
+test("manually detaching keeps Work and clears only this thread", async t => {
+  const { h } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  const sync = { action: "sync", scope, project: "api", key: "A" };
+  await h.task(sync);
+  await h.task(sync, "second");
+  await h.change({ action: "detach", id: "api/A", threadId: h.thread.id, scope });
+  const data = await h.tasks();
+  assert.deepEqual(data.bindings, { "api/A": ["second"] });
+  assert.equal(data.tasks.length, 1);
+});
+
+test("changing root during close persistence prevents dispatch", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  h.setOnStoreJob(() => {
+    h.config.companionRoot = "/changed";
+  });
+  await assert.rejects(h.sendClose({ scope, threadId, items }));
+  assert.equal(h.tries.length, 0);
+});
+
+test("deleted executor releases the selection, with no silent retry", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  await h.sendClose({ scope, threadId, items });
+  await h.emit("thread.deleted");
+  assert.deepEqual((await h.tasks()).closing, []);
+  assert.equal(h.tries.length, 1);
+});
+
+test("recovery keeps live queued work and unlocks interrupted work without resending", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  await h.sendClose({ scope, threadId, items });
+  const persisted = h.storage.get("tasks:" + scope) as { job: { created: number } };
+  persisted.job.created -= 120000;
+  Object.assign(h.thread, { queuedWork: "waiting" });
+  assert.deepEqual((await h.tasks()).closing, ["api/A"]);
+  Object.assign(h.thread, { queuedWork: "none" });
+  const recovered = await h.tasks();
+  assert.deepEqual(recovered.closing, []);
+  assert.match(recovered.results[0], /не подтверждено/);
+  assert.equal(h.tries.length, 1);
+});
+
+test("an executor without a pending job cannot sync a task outside its project", async t => {
+  const { h } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  h.thread.projectId = "unrelated";
+  await assert.rejects(h.task({ action: "sync", scope, project: "api", key: "A" }));
+  assert.deepEqual((await h.tasks()).bindings, {});
+});
+
+test("recovery and stale completion events preserve transitional executor states", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  await h.sendClose({ scope, threadId, items });
+  const persisted = h.storage.get("tasks:" + scope) as { job: { created: number } };
+  persisted.job.created -= 120000;
+  for (const status of ["starting", "pending", "stopping", "active"]) {
+    h.thread.status = status;
+    assert.deepEqual((await h.tasks()).closing, ["api/A"], status);
+    await h.emit("thread.failed");
+    assert.deepEqual((await h.tasks()).closing, ["api/A"], status);
+  }
+  assert.equal(h.tries.length, 1);
+});
+
+test("a new canonical CURRENT_STATE can record the result of a multi-step task", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  await h.change({ scope, action: "account", threadId });
+  await h.sendClose({ scope, threadId, items });
+  const jobId = h.jobId();
+  await h.task({ action: "begin_close", jobId });
+  writeFileSync(join(file, "../CURRENT_STATE.md"), "# Итог\nГотово\nЗакрыта в Companion: 2026-12-15\n");
+  writeFileSync(index, "## api\n");
+  await h.task({action:"finish_close",jobId,results:[{id:"api/A",closed:true,note:"ok"}]});
+  assert.match((await h.tasks()).results[0], /· закрыта ·/);
+});
+
+test("archived bindings survive lookup and missing Jira is distinguished from an empty result", async t => {
+  const { h } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  await h.task({ action: "sync", scope, project: "api", key: "A" });
+  h.thread.archivedAt = 123;
+  assert.equal((await h.tasks()).threads[0].isArchived, true);
+  assert.equal(await h.operations.tasks_jira({ scope, ids: [h.thread.id] }), null);
+});
+
+test("host preview resolves an existing task file only inside the current scope", async t => {
+  const { h, file } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  const request = { scope, id: "api/A", file: "TASK.md" };
+  assert.deepEqual(await h.operations.tasks_preview(request), { hostId: "local", path: file });
+  await assert.rejects(h.operations.tasks_preview({ ...request, file: "../../TASKS.md" }));
+  await assert.rejects(h.operations.tasks_preview({ ...request, scope: "old" }));
 });

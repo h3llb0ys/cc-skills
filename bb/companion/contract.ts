@@ -1,3 +1,5 @@
+import { jiraLinks } from "./task-integrations";
+import { change, closeRequest, data, taskTag } from "./task-contract";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
@@ -38,6 +40,23 @@ export const board = z.object({
   error: z.string().nullable(),
 });
 export const contract = defineRpcContract({
+  tasks_preview: {
+    input: z.object({ scope: z.string(), id: z.string(), file: z.string().min(1) }),
+    output: z.object({ hostId: z.string(), path: z.string() }).nullable(),
+  },
+  tasks_appearance: {
+    input: z.null(),
+    output: z.object({ mrFirst: z.boolean(), canOpen: z.boolean(), instance: z.string().optional() }),
+    tags: () => [scopeTag, taskTag],
+  },
+  tasks_jira: {
+    input: z.object({ scope: z.string(), ids: z.array(threadId) }),
+    output: jiraLinks.nullable(),
+    tags: () => [taskTag, scopeTag],
+  },
+  tasks_get: { input: z.null(), output: data, tags: () => [taskTag, scopeTag] },
+  tasks_action: { input: change, output: z.null() },
+  tasks_close: { input: closeRequest, output: z.null() },
   rules_get: {
     input: z.object({ keys: z.array(threadId).max(20) }),
     output: z.record(z.string(), ruleStatus.nullable()),

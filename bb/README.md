@@ -67,7 +67,7 @@ BB использует этот каталог на месте. После об
 подставив ID своего плагина. Если переместили клон, повторите `bb plugin install .`
 из нового каталога плагина.
 
-Для локальных тестов и проверки типов Jira Thread Links, Mattermost, Message Forward,
+Для локальных тестов и проверки типов Companion, Jira Thread Links, Mattermost, Message Forward,
 Section Style и Workspace Tools дополнительно выполните `npm ci --prefix ../shared-ui`
 из каталога плагина. [`shared-ui`](shared-ui/README.md) содержит общие компоненты,
 которые включаются в сборки плагинов. Для локального запуска тестов с `jsdom`

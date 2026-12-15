@@ -1,0 +1,101 @@
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+// Only fields the board consumes. No runtime imports from optional plugins.
+const text = z.string();
+const keys = z.object({ keys: z.array(text) });
+const link = z.object({
+  hostname: text,
+  project: text,
+  iid: z.number().int().positive(),
+  state: text,
+  pipeline: text,
+  stale: z.boolean(),
+});
+const run = z.object({
+  id: text,
+  project: text,
+  author: text.optional(),
+  coordinator: text,
+  request: z.object({ key: text }),
+  step: text,
+  paused: z.boolean(),
+  stopped: z.boolean(),
+  issue: z.object({ question: text }).optional(),
+  error: text.optional(),
+});
+const color = z.string().regex(/^#[0-9a-f]{6}$/i);
+const solo = z.object({
+  active: z.boolean(),
+  treeOwner: text.nullable().optional(),
+  organizationMode: text,
+  soloThreads: z.array(text),
+});
+const issue = z.object({
+  key: text,
+  url: text,
+  workflowStatus: z.object({ id: text, name: text, category: text.optional() }).optional(),
+});
+export const jiraLinks = z.record(text, z.array(issue));
+export const sources = defineRpcContract({
+  sidebarAppearance: {
+    input: z.null(),
+    output: z.object({
+      instance: text.optional(),
+      color: color.nullable(),
+      statusColors: z.record(text, color).optional(),
+    }),
+    tags: () => ["sidebar-appearance"],
+  },
+  snapshot: {
+    input: keys,
+    output: z.record(text, z.object({ links: z.array(link) })),
+    keyTags: id => ["snapshot:" + id],
+  },
+  by_coordinator: { input: keys, output: z.record(text, z.array(run)), keyTags: () => ["pipeline"] },
+  by_author: { input: keys, output: z.record(text, run.nullable()), keyTags: () => ["pipeline"] },
+  cycle_get: {
+    input: keys,
+    output: z.record(
+      text,
+      z.object({ stages: z.array(z.object({ status: text })), dismissed: z.boolean() }).nullable(),
+    ),
+    keyTags: id => ["cycle:" + id],
+  },
+  status: {
+    input: keys,
+    output: z.record(
+      text,
+      z.object({
+        workspace: z
+          .object({
+            branch: z.object({ currentBranch: text.nullable() }),
+            checkout: z.object({ kind: text, headSha: text.nullable().optional() }).optional(),
+          })
+          .optional(),
+      }),
+    ),
+  },
+  linkedWorktrees: {
+    input: keys,
+    output: z.record(text, z.object({ branch: text, path: text, hostId: text }).nullable()),
+    keyTags: id => ["linked-worktree:" + id],
+  },
+  labelColors: {
+    input: z.null(),
+    output: z.object({ worktree: color.nullable(), branch: color.nullable() }),
+    tags: () => ["workspace-label-colors"],
+  },
+  getState: { input: z.null(), output: solo, tags: () => ["solo-state"] },
+  setSolo: {
+    input: z.object({
+      threadIds: z.array(text),
+      keepGroups: z.array(text),
+      treeOwner: text,
+      previousTreeOwner: text.optional(),
+    }),
+    output: solo,
+  },
+  stopSolo: { input: z.object({ treeOwner: text }), output: solo },
+  open: { input: z.object({ threadId: text, application: z.literal("finder") }), output: z.null() },
+});
