@@ -1,15 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activity, tree, badges, mrUrl, soloRoots, ownership } from "../task-board-model";
+import {
+  activity,
+  indexThreads,
+  badges,
+  resolveThreads,
+  resolveMrs,
+  mrUrl,
+  soloRoots,
+  ownership,
+} from "../task-board-model";
 
+const mr = { hostname: "git.example", project: "g/api", iid: 1, state: "merged", pipeline: "passed", stale: false };
 const threads = [
   { id: "root", displayTitle: "Root", status: "active" },
   { id: "other", displayTitle: "Other", status: "idle" },
   { id: "child", displayTitle: "Child", parentThreadId: "root", status: "idle" },
   { id: "leaf", displayTitle: "Leaf", parentThreadId: "child", status: "active", hasPendingInteraction: true },
 ];
+const tree = indexThreads(threads);
+
 test("a nested interaction wins, an idle approval remains when it clears", () => {
-  const all = tree(["root"], threads);
+  const all = tree(["root"]);
   assert.deepEqual(
     all.map(t => t.id),
     ["root", "child", "leaf"],
@@ -70,7 +82,6 @@ test("shared pipeline participants require explicit links, including implicit au
     ]).get("author"),
     2,
   );
-  const mr = { hostname: "git.example", project: "g/repo", iid: 1, state: "merged", pipeline: "ok", stale: false };
   assert.equal(mrUrl({ ...mr, hostname: "other@git.example" }), "");
   assert.equal(mrUrl({ ...mr, project: "g/../repo" }), "");
 });
@@ -80,4 +91,126 @@ test("executor transitions keep a task out of the idle group", () => {
     assert.equal(activity([{ ...threads[0], status }]).running, true, status);
   }
   assert.equal(activity([{ ...threads[0], status: "idle" }]).running, false);
+});
+
+test("an unbound row matches an exact MR URL only, even when the thread has other MRs", () => {
+  const other = { ...mr, project: "g/other" };
+  const snapshot = { owner: { links: [other, mr] }, unrelated: { links: [{ ...mr, hostname: "other.example" }] } };
+  const result = resolveMrs([], [mrUrl(mr) + "/?x=1"], new Map(), snapshot);
+  assert.deepEqual(result.mrs, [mr]);
+  assert.deepEqual(result.threads, ["owner"]);
+  assert.equal(result.known, true);
+  assert.equal(resolveMrs([], [mrUrl(mr)], new Map(), {}).known, false);
+  assert.equal(resolveMrs(["owner"], [], new Map([["owner", 2]]), snapshot).known, false);
+  assert.deepEqual(resolveMrs([], [], new Map(), snapshot).mrs, []);
+});
+
+test("MR and Jira badges show live states and preserve project colors", () => {
+  const issue = {
+    key: "DEV-1",
+    url: "https://jira.example/browse/DEV-1",
+    workflowStatus: { id: "42", name: "Ready To Test", category: "indeterminate" },
+  };
+  const [jira, merge] = badges(issue.key, [], [issue], [mr], false, {
+    instance: "https://jira.example",
+    statusColors: { "42": "#B6F2CC" },
+  });
+  assert.equal(jira.status, "Ready To Test");
+  assert.equal(jira.color, "#B6F2CC");
+  assert.equal(merge.status, "Merged");
+  assert.match(merge.hint, /passed/i);
+  assert.equal(
+    badges(
+      issue.key,
+      [],
+      [{ ...issue, stale: true, workflowStatus: { ...issue.workflowStatus, category: "done" } }],
+      [],
+      false,
+    )[0].done,
+    false,
+  );
+});
+
+test("conflicting snapshots and missing thread data cannot recommend closure", () => {
+  const conflict = resolveMrs([], [mrUrl(mr)], new Map(), {
+    a: { links: [mr] },
+    b: { links: [{ ...mr, state: "opened" }] },
+  });
+  assert.equal(conflict.known, false);
+  assert.equal(resolveMrs(["gone"], [], new Map(), {}).known, false);
+  const resolved = resolveMrs([], [mrUrl(mr)], new Map(), {
+    a: { links: [{ ...mr, stale: true, state: "opened" }] },
+    b: { links: [mr] },
+  });
+  assert.deepEqual(resolved.mrs, [mr]);
+});
+
+test("thread matching uses the strongest source and keeps all matches at that priority", () => {
+  const task = { key: "DEV-1", links: [mrUrl(mr)], suggestions: ["doc"] };
+  const candidates = ["title", "mr", "jira", "jira2", "doc", "manual"].map(id => ({
+    id,
+    displayTitle: id === "title" ? "Аудит dev-1 · API" : id,
+    status: "idle",
+  }));
+  const options = { manual: ["manual"], jira: ["jira", "jira2"], snapshots: { mr: { links: [mr] } } };
+  assert.deepEqual(resolveThreads(task, candidates, options).roots, ["manual", "doc"]);
+  const noDoc = { ...task, suggestions: [] };
+  assert.deepEqual(resolveThreads(noDoc, candidates, options).roots, ["manual", "jira", "jira2"]);
+  assert.deepEqual(resolveThreads(noDoc, candidates, { ...options, jira: [] }).roots, ["manual", "mr"]);
+  assert.deepEqual(resolveThreads(noDoc, candidates, {}).roots, ["title"]);
+  assert.deepEqual(
+    resolveThreads(noDoc, candidates, { snapshots: { mr: { links: [{ ...mr, project: "other/api" }] } } }).roots,
+    ["title"],
+  );
+});
+
+test("hidden, archived, account and partial title matches cannot become automatic roots", () => {
+  const task = { key: "DEV-1", links: [], suggestions: ["hidden", "archived", "account", "unknown"] };
+  const candidates = ["hidden", "archived", "account", "other"].map(id => ({
+    id,
+    displayTitle: id === "other" ? "DEV-10 XDEV-1 DEV-1a" : "DEV-1",
+    isArchived: id === "archived",
+    isHidden: id === "hidden",
+    status: "idle",
+  }));
+  assert.deepEqual(resolveThreads(task, candidates, { account: "account" }).roots, []);
+});
+
+test("detached roots are not recovered by weaker signals or as children", () => {
+  const task = { key: "DEV-1", links: [], suggestions: ["child"] };
+  const match = resolveThreads(task, threads, { jira: ["root"], detached: ["child"] });
+  assert.deepEqual(match.roots, []);
+  assert.deepEqual(
+    tree(["root"], ["child"]).map(t => t.id),
+    ["root"],
+  );
+  assert.deepEqual(
+    tree(["root"]).map(t => t.id),
+    ["root", "child", "leaf"],
+  );
+});
+
+test("a repeated task key needs more than a Jira badge or title", () => {
+  const task = { key: "DEV-1", links: [], suggestions: [] };
+  const items = [{ id: "t", displayTitle: task.key, status: "idle" }];
+  const options = { jira: ["t"], uniqueKey: false };
+  assert.deepEqual(resolveThreads(task, items, options).roots, []);
+  assert.deepEqual(resolveThreads({ ...task, suggestions: ["t"] }, items, options).roots, ["t"]);
+});
+
+test("matching by URL does not assign other merge requests in the same thread", () => {
+  const task = { key: "DEV-1", links: [mrUrl(mr)], suggestions: [] };
+  const snapshots = { root: { links: [mr, { ...mr, iid: 2 }] } };
+  const { roots, source } = resolveThreads(task, threads, { snapshots });
+  assert.equal(source.get("root"), "MR");
+  const result = resolveMrs(roots, task.links, ownership([roots]), snapshots, source);
+  assert.deepEqual(result.mrs, [mr]);
+  assert.equal(result.known, false);
+});
+
+test("disabled GitLab only permits Jira-only rows, missing snapshots still block recommendations", () => {
+  const owners = new Map([["t", 1]]);
+  assert.equal(resolveMrs(["t"], [], owners, null).known, true);
+  assert.equal(resolveMrs(["t"], [mrUrl(mr)], owners, null).known, false);
+  assert.equal(resolveMrs(["t"], [], owners, {}).known, false);
 });

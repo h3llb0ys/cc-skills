@@ -1,4 +1,4 @@
-import { jiraLinks } from "./task-integrations";
+import { jiraLinks, issue } from "./task-integrations";
 import { change, closeRequest, data, taskTag } from "./task-contract";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -46,8 +46,16 @@ export const contract = defineRpcContract({
   },
   tasks_appearance: {
     input: z.null(),
-    output: z.object({ mrFirst: z.boolean(), canOpen: z.boolean(), instance: z.string().optional() }),
+    output: z.object({
+      mrFirst: z.boolean(), mrEnabled: z.boolean(), canOpen: z.boolean(),
+      jiraMinutes: z.number(), instance: z.string().optional(),
+    }),
     tags: () => [scopeTag, taskTag],
+  },
+  tasks_status: {
+    input: z.object({ scope: z.string(), keys: z.array(z.string()) }),
+    output: z.record(z.string(), issue),
+    tags: () => [scopeTag],
   },
   tasks_jira: {
     input: z.object({ scope: z.string(), ids: z.array(threadId) }),

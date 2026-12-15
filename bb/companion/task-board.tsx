@@ -1,6 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import {
-  experimental_Icon as Icon,
   experimental_ThreadActionsMenu as ThreadMenu,
   experimental_useRpcMutation as useMutation,
   experimental_useRpcQuery as useQuery,
@@ -14,7 +13,7 @@ import {
 import { ThreadPicker } from "../shared-ui/thread-picker";
 import { contract } from "./contract";
 import { sources } from "./task-integrations";
-import { useBoard, useTasks } from "./task-hooks";
+import { useBoard, useLive } from "./task-hooks";
 import { mrUrl, soloRoots, type Badge } from "./task-board-model";
 import type { BoardData, BoardAction } from "./task-contract";
 import "./task-board.css";
@@ -35,6 +34,32 @@ type View = {
 const views = new Map<string, View>();
 const toggle = (list: string[], key: string) => (list.includes(key) ? list.filter(x => x !== key) : [...list, key]);
 
+const toolbarIcons = {
+  search: "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0M16 16l5 5",
+  close: "M6 6l12 12M6 18 18 6",
+  account: "M6 3.5h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-7 4v-15a3 3 0 0 1 3-3ZM8.5 10.5 11 13l5-5",
+  expand: "m6 8 6-5 6 5M6 16l6 5 6-5",
+  collapse: "m6 4 6 5 6-5M6 20l6-5 6 5",
+  refresh: "M20.5 4v6H15M3.5 20v-6H9M4.2 9a8.3 8.3 0 0 1 14-3l2.3 4M19.8 15a8.3 8.3 0 0 1-14 3l-2.3-4",
+};
+
+type ToolProps = ComponentProps<"button"> & { icon: keyof typeof toolbarIcons; label: string };
+function ToolButton({ icon, label, ...props }: ToolProps) {
+  return (
+    <button aria-label={label} title={label} {...props}>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d={toolbarIcons[icon]} />
+      </svg>
+      <span>{label}</span>
+    </button>
+  );
+}
+
+function badgeLabel(b: Badge) {
+  const state = b.kind === "mr" && b.status ? " · " + b.status : "";
+  return b.text + state + (b.stale ? " · ?" : "");
+}
+
 function LinkBadge({ badge: b }: { badge: Badge }) {
   return (
     <UrlLink className={"cb-link " + b.kind} style={{ color: b.color }} href={b.url} title={b.hint}>
@@ -53,8 +78,7 @@ function LinkBadge({ badge: b }: { badge: Badge }) {
           </g>
         )}
       </svg>
-      {b.text}
-      {b.stale ? " · ?" : ""}
+      {badgeLabel(b)}
     </UrlLink>
   );
 }
@@ -113,7 +137,7 @@ function Cluster({
 }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [limit, setLimit] = useState(1);
-  const labels = row.links.map(b => b.text + (b.stale ? " · ?" : ""));
+  const labels = row.links.map(badgeLabel);
   useLayoutEffect(() => {
     const node = ref.current?.closest(".cb-line");
     if (!node) return;
@@ -177,11 +201,10 @@ function Cluster({
 }
 
 export function TaskContext({ threadId }: { threadId: string }) {
-  const query = useTasks();
+  const { data, rows: live } = useLive();
   const nav = useBbNavigate();
-  const data = query.data;
-  if (!data || query.error) return null;
-  const rows = data.tasks.filter(t => data.bindings[t.id]?.includes(threadId));
+  if (!data) return null;
+  const rows = live.filter(r => r.related.some(thread => thread.id === threadId)).map(r => r.task);
   return rows.length ? (
     <div className="cb-context">
       {rows.map(t => (
@@ -198,9 +221,6 @@ export function TaskContext({ threadId }: { threadId: string }) {
 
 export function TaskPanel({ subPath }: { subPath: string }) {
   const model = useBoard();
-  useEffect(() => {
-    void model.query.refetch();
-  }, []);
   if (!model.data)
     return (
       <div className="cb-empty">
@@ -274,6 +294,13 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
   );
   const projects = [...new Set(visible.map(r => r.task.project))];
   const collapsed = (p: string) => view.collapsed.includes(p) && p !== peek?.task.project;
+  const foldable = projects.filter(p => p !== peek?.task.project);
+  const expandAll = foldable.length > 0 && foldable.every(collapsed);
+  const foldLabel = expandAll ? "Развернуть все" : "Свернуть все";
+  function toggleProjects() {
+    const hidden = view.collapsed.filter(p => !foldable.includes(p));
+    update({ collapsed: expandAll ? hidden : hidden.concat(foldable) });
+  }
   const candidates = visible.filter(
     r => !collapsed(r.task.project) && !r.blocked && !data.closing.includes(r.task.id),
   );
@@ -359,11 +386,8 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
         requestAnimationFrame(() => search.current?.focus());
       }
     }
-    const refresh = () => model.refresh();
-    window.addEventListener("focus", refresh);
     window.addEventListener("keydown", key);
     return () => {
-      window.removeEventListener("focus", refresh);
       window.removeEventListener("keydown", key);
     };
   }, [picker, confirm, scope, threads.map(t => t.id).join("|")]);
@@ -396,7 +420,8 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
     setConfirm(items.map(r => ({ id: r.task.id, version: r.task.version })));
   }
   function renderRow(row: Row) {
-    const { task: t, live, roots, links, stage } = row;
+    const { task: t, live, roots, links, ticket } = row;
+    const stage = row.stage || (ticket?.status && ticket.status + (ticket.stale ? " · ?" : ""));
     const { id } = t;
     const expanded = view.expanded.includes(id);
     const closing = data.closing.includes(id);
@@ -458,7 +483,8 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
         <div className="cb-actions">
           {stage && (
             <button
-              title={stage}
+              title={row.stage ? stage : ticket?.hint}
+              style={row.stage ? undefined : { color: ticket?.color }}
               className="cb-stage"
               data-tone={
                 /Ревью/.test(stage)
@@ -539,6 +565,14 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
           <div className="cb-detail">
             {t.updated && <small>Обновлено {t.updated}</small>}
             <p>{t.summary}</p>
+            {links
+              .filter(b => b.status)
+              .map(b => (
+                <div className="cb-thread" key={b.url}>
+                  <LinkBadge badge={b} />
+                  <small>{b.hint}</small>
+                </div>
+              ))}
             {row.blocked && <div className="wait">{row.blocked}</div>}
             <div className="cb-tools">
               {t.docs.map(doc => (
@@ -572,15 +606,20 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
             </div>
             {row.related.map(thread => {
               const source = threads.find(item => item.id === thread.id);
+              const root = roots.includes(thread.id);
+              const reason = root && row.source.get(thread.id);
               return (
                 <div className="cb-thread" key={thread.id}>
                   <button onClick={() => open(thread.id)}>
-                    {!roots.includes(thread.id) ? "↳ " : ""}
+                    {root ? "" : "↳ "}
                     {thread.displayTitle} ↗
                   </button>
-                  <small>{activityLabel(thread)}</small>
+                  <small>
+                    {activityLabel(thread)}
+                    {reason && " · " + reason}
+                  </small>
                   {source && <ActionMenu thread={source} />}
-                  {roots.includes(thread.id) && (
+                  {root && (
                     <button onClick={() => change("detach", thread.id, id)}>Отвязать</button>
                   )}
                   {(model.snapshots?.[thread.id]?.links ?? [])
@@ -622,30 +661,44 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
     >
       <header className="cb-head">
         <strong>Companion</strong>
-        <div className="cb-tools">
-          <button
-            aria-label="Поиск"
-            title="Поиск · /"
+        <div className="cb-tools" role="group" aria-label="Действия с задачами">
+          <ToolButton
+            icon={searching ? "close" : "search"}
+            label={searching ? "Закрыть поиск" : "Поиск"}
+            aria-expanded={searching}
+            title={searching ? "Закрыть поиск" : "Поиск по задачам · /"}
             onClick={() => {
               setSearching(!searching);
               if (searching) update({ query: "" });
               else requestAnimationFrame(() => search.current?.focus());
             }}
-          >
-            <Icon name="Search" />
-          </button>
-          <button aria-label="Тред учёта" title="Тред учёта" onClick={() => setPicker("account")}>
-            <Icon name="MessagesSquare" />
-          </button>
-          <button
-            title="Свернуть или раскрыть проекты"
-            onClick={() => update({ collapsed: projects.every(collapsed) ? [] : projects })}
-          >
-            ≡
-          </button>
-          <button aria-label="Обновить" title="Обновить" onClick={model.refresh}>
-            <Icon name="RefreshCw" />
-          </button>
+          />
+          <ToolButton
+            icon="account"
+            label="Тред для закрытия"
+            className="cb-account"
+            aria-label="Выбрать тред для закрытия задач"
+            aria-haspopup="dialog"
+            title={account ? "Сменить тред · " + account.displayTitle : "Выбрать тред для закрытия задач"}
+            onClick={() => setPicker("account")}
+          />
+          <ToolButton
+            icon={expandAll ? "expand" : "collapse"}
+            label={foldLabel}
+            className="cb-fold"
+            aria-label={foldLabel + " проекты"}
+            title={foldLabel + " проекты"}
+            disabled={!foldable.length}
+            onClick={toggleProjects}
+          />
+          <ToolButton
+            icon="refresh"
+            label="Обновить"
+            aria-busy={model.refreshing}
+            title="Обновить задачи, Jira и MR"
+            disabled={busy || model.refreshing}
+            onClick={() => void act(model.refresh)}
+          />
         </div>
       </header>
       {searching && (
@@ -653,6 +706,7 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
           className="cb-search"
           ref={search}
           type="search"
+          aria-label="Поиск по задачам"
           value={view.query}
           onChange={e => update({ query: e.target.value })}
           placeholder="Ключ, !MR, название, шаг, ветка или тред…"
@@ -747,7 +801,7 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
           >
             Снять
           </button>
-          <button onClick={() => setPicker("account")}>{account?.displayTitle || "Тред учёта…"}</button>
+          <button onClick={() => setPicker("account")}>{account?.displayTitle || "Тред для закрытия…"}</button>
           <button
             className="cb-primary"
             disabled={busy || !!data.closing.length}
@@ -792,7 +846,7 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
       )}
       {picker && (
         <ThreadPicker
-          title={picking ? "Привязать тред · " + picking.task.key : "Тред учёта Companion"}
+          title={picking ? "Привязать тред · " + picking.task.key : "Тред для закрытия задач"}
           threads={threads}
           projects={sidebar.projects}
           status={sidebar.status}
@@ -811,15 +865,11 @@ function Board({ model, data, subPath }: { model: Model; data: BoardData; subPat
               <div className="cb-context">
                 {threads
                   .filter(
-                    t =>
-                      picking.suggestions.has(t.id) &&
-                      !picking.roots.includes(t.id) &&
-                      !t.isArchived &&
-                      !t.isHidden,
+                    t => picking.source.has(t.id) && !picking.roots.includes(t.id) && !t.isArchived && !t.isHidden,
                   )
                   .map(t => (
                     <button key={t.id} onClick={() => change("bind", t.id, picking.task.id)}>
-                      Рекомендация · {t.displayTitle}
+                      {picking.source.get(t.id)} · {t.displayTitle}
                     </button>
                   ))}
                 <button

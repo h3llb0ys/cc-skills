@@ -51,6 +51,7 @@ export const data = z.object({
   root: id,
   tasks: z.array(task),
   bindings: z.record(z.string(), strings),
+  detached: z.record(z.string(), strings).optional(),
   account: z.string(),
   closing: strings,
   results: strings,

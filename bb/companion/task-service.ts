@@ -1,4 +1,4 @@
-import { jiraLinks } from "./task-integrations";
+import { jiraDetail, jiraLinks, jiraKey, matchesJira, type JiraIssue } from "./task-integrations";
 import { randomUUID } from "node:crypto";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { isAbsolute, join } from "node:path";
@@ -16,7 +16,7 @@ import { closedMarker, digest, document, readTasks } from "./tasks";
 
 type Settings = { project?: string; companionRoot: string };
 type Serialize = <T>(key: string, work: () => Promise<T>) => Promise<T>;
-type State = Pick<BoardData, "bindings" | "account" | "results" | "resultThread"> & { job?: Job };
+type State = Pick<BoardData, "bindings" | "detached" | "account" | "results" | "resultThread"> & { job?: Job };
 type Context = { scope: string; project: string; root: string };
 
 function stillRunning(thread: { status: string; queuedWork?: string | null; hasPendingInteraction?: boolean }) {
@@ -66,9 +66,9 @@ export function taskService(
     const c = await context();
     const state = await load(c);
     const tasks = await readTasks(c.root, c.scope);
-    const bindings = Object.fromEntries(
-      tasks.filter(t => state.bindings[t.id]?.length).map(t => [t.id, state.bindings[t.id]]),
-    );
+    const active = (map: State["bindings"] = {}) =>
+      Object.fromEntries(tasks.filter(t => map[t.id]?.length).map(t => [t.id, map[t.id]]));
+    const bindings = active(state.bindings);
     const ids = [
       ...new Set([...Object.values(bindings).flat(), state.account, state.job?.threadId ?? ""].filter(Boolean)),
     ];
@@ -85,6 +85,7 @@ export function taskService(
       ...c,
       tasks,
       bindings,
+      detached: active(state.detached),
       account: state.account,
       closing: state.job?.items.map(i => i.id) ?? [],
       results: state.results,
@@ -99,12 +100,16 @@ export function taskService(
       })),
     };
   }
-  function bind(state: State, id: string, thread: string, remove = false) {
-    const ids = new Set(state.bindings[id]);
-    if (remove) ids.delete(thread);
-    else ids.add(thread);
-    if (ids.size) state.bindings[id] = [...ids];
-    else delete state.bindings[id];
+  function setLink(map: State["bindings"], id: string, thread: string, enabled: boolean) {
+    const ids = new Set(map[id]);
+    if (enabled) ids.add(thread);
+    else ids.delete(thread);
+    if (ids.size) map[id] = [...ids];
+    else delete map[id];
+  }
+  function forget(state: State, id: string) {
+    delete state.bindings[id];
+    if (state.detached) delete state.detached[id];
   }
   async function edit(input: BoardAction) {
     const c = await context(input.scope);
@@ -119,7 +124,8 @@ export function taskService(
     if (action === "account") state.account = threadId;
     else {
       if (!id || !(await readTasks(c.root, c.scope)).some(t => t.id === id)) throw Error("Задача отсутствует");
-      bind(state, id, threadId, action === "detach");
+      setLink(state.bindings, id, threadId, action === "bind");
+      setLink((state.detached ??= {}), id, threadId, action === "detach");
     }
     await save(c, state);
     return null;
@@ -133,7 +139,7 @@ export function taskService(
     results: TaskInput["results"],
   ) {
     const checked = await verifyClose(c.root, rows, job, results);
-    for (const result of checked) if (result.closed) delete state.bindings[result.id];
+    for (const result of checked) if (result.closed) forget(state, result.id);
     state.results = checked.map(result => result.message);
     state.resultThread = job.threadId;
     delete state.job;
@@ -152,7 +158,7 @@ export function taskService(
           thread.hasPendingInteraction ||
           (await busy(threadId))))
     )
-      throw Error("Тред учёта занят или недоступен");
+      throw Error("Тред для закрытия задач занят или недоступен");
     await context(c.scope);
   }
   async function close(input: CloseRequest) {
@@ -232,12 +238,13 @@ export function taskService(
     let status = "unconfirmed";
     if (state.job?.threadId === threadId) throw Error("Для поручения используй finish_close");
     if (task && !task.problem) {
-      bind(state, id, threadId);
+      if (state.detached?.[id]?.includes(threadId)) return { status: "detached" };
+      setLink(state.bindings, id, threadId, true);
       status = "active";
     } else if (!task) {
       const doc = await document(c.root, id).catch(() => null);
       if (doc && closedMarker.test(doc.body)) {
-        delete state.bindings[id];
+        forget(state, id);
         status = "closed";
       }
     }
@@ -256,6 +263,14 @@ export function taskService(
         return JSON.stringify(await handle(input, ctx.threadId, ctx.projectId));
       }),
   });
+  const pluginSettings = (pluginId: string) => bb.sdk.plugins.getSettings({ pluginId }).catch(() => null);
+  async function jiraInstance() {
+    const base = (await pluginSettings("jira-boards"))?.values.baseUrl;
+    if (typeof base !== "string" || !URL.canParse(base)) return;
+    const url = new URL(base);
+    if (url.protocol === "https:" && !url.username && !url.password)
+      return url.origin + url.pathname.replace(/\/+$/, "");
+  }
   return {
     tasks_preview: async ({ scope, id, file }: { scope: string; id: string; file: string }) => {
       const c = await context(scope);
@@ -271,23 +286,47 @@ export function taskService(
       return existence[path] ? { hostId, path } : null;
     },
     tasks_appearance: async () => {
-      const [style, jira] = await Promise.all(
-        ["section-style", "jira-boards"].map(pluginId =>
-          bb.sdk.plugins.getSettings({ pluginId }).catch(() => null),
-        ),
+      const [style, instance, links, installed] = await Promise.all([
+        pluginSettings("section-style"), jiraInstance(), pluginSettings("jira-thread-links"),
+        bb.sdk.plugins.list().catch(() => null),
+      ]);
+      const enabled = (id: string) => installed?.plugins.some(p => p.id === id && p.enabled);
+      const minutes = links?.values.statusCacheMinutes;
+      return {
+        instance,
+        canOpen: enabled("open-in-workspace") ?? false,
+        mrEnabled: enabled("gitlab-mr") ?? true,
+        jiraMinutes: typeof minutes === "number" && minutes >= 1 ? minutes : 60,
+        mrFirst: style?.values.badgeOrder === "mr",
+      };
+    },
+    tasks_status: async ({ scope, keys }: { scope: string; keys: string[] }) => {
+      const c = await context(scope);
+      const instance = await jiraInstance();
+      if (!instance) return {};
+      const requested = new Set(keys);
+      const rows = await readTasks(c.root, c.scope);
+      const allowed = rows.filter(
+        t =>
+          requested.has(t.key) && jiraKey.test(t.key) && matchesJira(t.links, t.key, instance + "/browse/" + t.key),
       );
-      const base = jira?.values.baseUrl;
-      let instance: string | undefined;
-      if (typeof base === "string" && URL.canParse(base)) {
-        const url = new URL(base);
-        if (url.protocol === "https:" && !url.username && !url.password)
-          instance = url.origin + url.pathname.replace(/\/+$/, "");
-      }
-      const canOpen = await bb.sdk.plugins
-        .list()
-        .then(({ plugins }) => plugins.some(p => p.id === "open-in-workspace" && p.enabled))
-        .catch(() => false);
-      return { instance, canOpen, mrFirst: style?.values.badgeOrder === "mr" };
+      const unique = [...new Set(allowed.map(t => t.key))];
+      const result: Record<string, JiraIssue> = {};
+      // Keep issue details on the server. An unavailable key must not hide other rows.
+      const loadIssue = async (key: string) => {
+        const reply = await bb.sdk.plugins.callRpc({
+          pluginId: "jira-boards", method: "issue", input: { key }, outputSchema: jiraDetail,
+        }).catch(() => null);
+        if (!reply || reply.issue.key !== key || reply.issue.url !== instance + "/browse/" + key) return;
+        const { url, status, statusId } = reply.issue;
+        result[key] = {
+          key, url,
+          workflowStatus: { id: statusId, name: status, category: reply.fields?.status?.statusCategory?.key },
+        };
+      };
+      for (let i = 0; i < unique.length; i += 4) await Promise.all(unique.slice(i, i + 4).map(loadIssue));
+      await context(scope);
+      return (await jiraInstance()) === instance ? result : {};
     },
     tasks_jira: async ({ scope, ids }: { scope: string; ids: string[] }) => {
       const c = await context(scope);

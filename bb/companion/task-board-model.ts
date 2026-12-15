@@ -1,4 +1,5 @@
-import { hasWork } from "./task-contract";
+import { canonicalUrl, jiraKey, type JiraIssue, type MR } from "./task-integrations";
+import { hasWork, type Task } from "./task-contract";
 
 export type LiveThread = {
   id: string;
@@ -8,6 +9,7 @@ export type LiveThread = {
   hasPendingInteraction?: boolean;
   queuedWork?: string;
   isArchived?: boolean;
+  isHidden?: boolean;
 };
 type Progress = {
   author?: string;
@@ -18,18 +20,22 @@ type Progress = {
   paused?: boolean;
 };
 
-export function tree<T extends LiveThread>(roots: string[], threads: readonly T[]) {
-  const ids = new Set(roots);
-  const children = new Map<string, string[]>();
+export function indexThreads(threads: readonly LiveThread[]) {
   const byId = new Map(threads.map(t => [t.id, t]));
+  const children = new Map<string, string[]>();
   for (const t of threads) {
-    if (!t.parentThreadId || t.isArchived) continue;
+    if (!t.parentThreadId || t.isArchived || t.isHidden) continue;
     const siblings = children.get(t.parentThreadId) ?? [];
     siblings.push(t.id);
     children.set(t.parentThreadId, siblings);
   }
-  for (const id of ids) for (const child of children.get(id) ?? []) ids.add(child);
-  return [...ids].flatMap(id => byId.get(id) ?? []);
+  return (roots: string[], detached: string[] = []) => {
+    const ids = new Set(roots.filter(id => !detached.includes(id)));
+    for (const id of ids) {
+      for (const child of children.get(id) ?? []) if (!detached.includes(child)) ids.add(child);
+    }
+    return [...ids].flatMap(id => byId.get(id) ?? []);
+  };
 }
 
 const phases: Record<string, string> = {
@@ -83,13 +89,14 @@ export function activity(threads: LiveThread[], run?: Progress) {
   };
 }
 
-type Issue = { url: string; key: string; workflowStatus?: { id: string; name: string; category?: string } };
-type MR = { hostname: string; project: string; iid: number; state: string; pipeline: string; stale: boolean };
+type Issue = JiraIssue & { stale?: boolean };
+type Snapshots = Record<string, { links: MR[] }>;
 export type Badge = {
   kind: "jira" | "mr";
   url: string;
   text: string;
   hint: string;
+  status?: string;
   done?: boolean;
   color?: string;
   stale?: boolean;
@@ -103,6 +110,99 @@ export function mrUrl(m: MR) {
     return "";
   return "https://" + m.hostname + "/" + m.project + "/-/merge_requests/" + m.iid;
 }
+export function explicitMrs(links: string[]) {
+  return new Set(
+    links.flatMap(raw => {
+      const url = canonicalUrl(raw);
+      return url && /^\/(?:[\w.-]+\/){2,}-\/merge_requests\/(\d+)$/.test(new URL(url).pathname) ? [url] : [];
+    }),
+  );
+}
+
+// Weaker matches remain suggestions, so a general discussion cannot replace a documented work thread.
+export function resolveThreads(
+  task: Pick<Task, "key" | "suggestions" | "links">,
+  threads: readonly LiveThread[],
+  options: {
+    manual?: string[];
+    detached?: string[];
+    account?: string;
+    jira?: string[];
+    snapshots?: Snapshots;
+    uniqueKey?: boolean;
+  },
+) {
+  const { manual = [], detached = [], account, jira = [], snapshots = {}, uniqueKey = true } = options;
+  const eligible = threads.filter(t => t.id !== account && !t.isHidden && !t.isArchived);
+  const available = new Set(eligible.map(t => t.id));
+  const explicit = explicitMrs(task.links);
+  const source = new Map<string, string>();
+  function add(reason: string, ids: string[]) {
+    for (const id of ids) if (available.has(id) && !source.has(id)) source.set(id, reason);
+  }
+  add("Документ", task.suggestions);
+  if (uniqueKey) add("Jira", jira);
+  if (explicit.size) {
+    const matches = eligible.filter(t => snapshots[t.id]?.links.some(m => explicit.has(mrUrl(m))));
+    add("MR", matches.map(t => t.id));
+  }
+  if (uniqueKey && jiraKey.test(task.key)) {
+    const pattern = new RegExp("(^|[^\\p{L}\\p{N}_])" + task.key + "(?![\\p{L}\\p{N}_])", "iu");
+    add("Название", eligible.filter(t => pattern.test(t.displayTitle)).map(t => t.id));
+  }
+  // Choose the tier before removing detached threads so weaker matches cannot take their place.
+  const strongest = source.values().next().value;
+  const roots = new Set(manual);
+  for (const [id, reason] of source) if (reason === strongest) roots.add(id);
+  for (const id of detached) roots.delete(id);
+  for (const id of manual) source.delete(id);
+  return { roots: [...roots], source };
+}
+
+export function resolveMrs(
+  ids: string[],
+  links: string[],
+  owners: Map<string, number>,
+  snapshots: Snapshots | null,
+  automatic: ReadonlyMap<string, string> = new Map(),
+) {
+  const explicit = explicitMrs(links);
+  // null means the plugin is disabled. A missing row in an enabled plugin is still unknown.
+  if (!snapshots) return { mrs: [], threads: [], known: !explicit.size };
+  const threads = new Set<string>();
+  const matches = new Map<string, MR>();
+  let known = ids.every(id => !!snapshots[id]);
+  for (const [id, snapshot] of Object.entries(snapshots)) {
+    const bound = ids.includes(id);
+    const exclusive = bound && owners.get(id) === 1 && (!automatic.has(id) || !explicit.size);
+    for (const mr of snapshot.links) {
+      const url = mrUrl(mr);
+      if (!url || (!explicit.has(url) && !exclusive)) {
+        if (bound) known = false;
+        continue;
+      }
+      threads.add(id);
+      const old = matches.get(url);
+      if (old && !old.stale && !mr.stale && (old.state !== mr.state || old.pipeline !== mr.pipeline)) known = false;
+      if (!old || old.stale) matches.set(url, mr);
+    }
+  }
+  return {
+    mrs: [...matches.values()],
+    threads: [...threads],
+    known: known && [...explicit].every(url => matches.has(url)),
+  };
+}
+
+const mrStates: Record<string, string> = { merged: "Merged", closed: "Closed", locked: "Locked", opened: "Open" };
+const jiraColors: Record<string, string> = {
+  new: "#8290A2",
+  "in-flight": "#579AFF",
+  indeterminate: "#579AFF",
+  completed: "#45B886",
+  done: "#45B886",
+};
+
 export function badges(
   key: string,
   links: string[],
@@ -113,24 +213,17 @@ export function badges(
 ) {
   const jira = new Map<string, Badge>(),
     mr = new Map<string, Badge>();
+  for (const url of explicitMrs(links)) {
+    mr.set(url, { url, text: "!" + url.split("/").pop(), kind: "mr", hint: url });
+  }
   for (const raw of links) {
-    let url: URL;
-    try {
-      url = new URL(raw);
-    } catch {
-      continue;
-    }
-    if (url.protocol !== "https:" || url.username || url.password) continue;
-    const path = url.pathname.replace(/\/$/, "");
-    const link = url.origin + path;
-    const match = /^\/(?:[\w.-]+\/){2,}-\/merge_requests\/(\d+)$/.exec(path);
-    if (match) mr.set(link, { url: link, text: "!" + match[1], kind: "mr", hint: link });
-    if (path.endsWith("/browse/" + key)) jira.set(link, { url: link, text: key, kind: "jira", hint: link });
+    const url = canonicalUrl(raw);
+    if (url?.endsWith("/browse/" + key)) jira.set(url, { url, text: key, kind: "jira", hint: url });
   }
   const suffix = "/browse/" + key;
   if (
     !jira.size &&
-    /^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(key) &&
+    jiraKey.test(key) &&
     appearance?.instance &&
     /^https:\/\/[^/@]+\//.test(appearance.instance + suffix)
   ) {
@@ -146,13 +239,15 @@ export function badges(
       url: item.url,
       text: key,
       kind: "jira",
-      hint: "Jira · " + (status?.name ?? key) + " (кеш)",
-      done: ["done", "completed"].includes(status?.category ?? ""),
+      status: status?.name,
+      stale: item.stale,
+      hint: "Jira · " + (status?.name ?? key) + (item.stale ? " (кеш, не удалось обновить)" : ""),
+      done: !item.stale && ["done", "completed"].includes(status?.category ?? ""),
       color:
         (status && appearance?.statusColors?.[status.id]) ||
-        (["done", "completed"].includes(status?.category ?? "")
-          ? "var(--cb-green)"
-          : appearance?.color || undefined),
+        jiraColors[status?.category ?? ""] ||
+        appearance?.color ||
+        undefined,
     });
   }
   for (const m of mrs) {
@@ -163,14 +258,25 @@ export function badges(
       url,
       text: "!" + m.iid,
       stale: m.stale,
+      status: mrStates[m.state] || m.state,
       done: !m.stale && m.state === "merged",
       hint: [m.project, m.state, m.pipeline, m.stale ? "устарело" : ""].filter(Boolean).join(" · "),
-      color:
-        m.pipeline === "failed" ? "var(--cb-red)" : m.state === "merged" ? "var(--cb-purple)" : "var(--cb-green)",
+      color: m.stale
+        ? "var(--cb-dim)"
+        : m.state === "merged"
+          ? "var(--cb-purple)"
+          : m.state !== "opened"
+            ? "var(--cb-dim)"
+            : m.pipeline === "failed"
+              ? "var(--cb-red)"
+              : m.pipeline === "warning"
+                ? "var(--cb-amber)"
+                : m.pipeline === "passed"
+                  ? "var(--cb-green)"
+                  : "var(--cb-dim)",
     });
   }
-  const groups = [[...jira.values()], [...mr.values()]];
-  return (mrFirst ? groups.reverse() : groups).flat();
+  return mrFirst ? [...mr.values(), ...jira.values()] : [...jira.values(), ...mr.values()];
 }
 
 export function ownership(groups: string[][]) {

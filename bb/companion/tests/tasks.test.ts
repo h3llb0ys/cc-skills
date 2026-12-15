@@ -125,3 +125,10 @@ test("links are part of the task version, legacy next step ends at the next line
   assert.equal(after.next, "подготовить тесты.");
   assert.equal(after.problem, "");
 });
+
+test("thread references from the registry and task document are deduplicated", async t => {
+  const { root, put } = registry(t, "## api\n- [A-1](api/A-1/) — @thread:thr_first");
+  put("api/A-1/TASK.md", "Тред: thr_first\nThread: thr_second\nExample: thr_unrelated");
+  const [task] = await readTasks(root, "scope");
+  assert.deepEqual(task.suggestions, ["thr_first", "thr_second"]);
+});

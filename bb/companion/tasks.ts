@@ -142,7 +142,7 @@ async function describe(root: string, scope: string, entry: Entry): Promise<Task
     row.file = file;
     row.suggestions = [
       ...new Set(
-        body
+        (summary + "\n" + body)
           .split("\n")
           .filter(line => /тред|thread/i.test(line))
           .flatMap(line => line.match(/\bthr_[a-z\d_]+\b/g) ?? []),

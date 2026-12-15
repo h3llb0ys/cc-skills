@@ -27,6 +27,11 @@ async function harness(providerId = "claude") {
   let onChange!: (next: typeof config, prior: typeof config) => void;
   let agentConfig!: (ctx: { project: { id: string } }) => { tools: string[] };
   let operations!: {
+    tasks_appearance(): Promise<{ mrEnabled: boolean }>;
+    tasks_status(input: {
+      scope: string;
+      keys: string[];
+    }): Promise<Record<string, { workflowStatus?: { name: string } }>>;
     tasks_jira(input: {scope: string; ids: string[]}): Promise<unknown>;
     tasks_preview(input: {scope: string; id: string; file: string}): Promise<unknown>;
     tasks_get(input: null): Promise<BoardData>;
@@ -130,6 +135,7 @@ async function harness(providerId = "claude") {
     tools: (id: string) => agentConfig({ project: { id } }).tools,
     tasks: () => operations.tasks_get(null),
     operations,
+    plugins: api.sdk.plugins,
     change: (input: BoardAction) => operations.tasks_action(input),
     sendClose: (input: CloseRequest) => operations.tasks_close(input),
     task: async (input: object, id = thread.id) => {
@@ -676,4 +682,68 @@ test("host preview resolves an existing task file only inside the current scope"
   assert.deepEqual(await h.operations.tasks_preview(request), { hostId: "local", path: file });
   await assert.rejects(h.operations.tasks_preview({ ...request, file: "../../TASKS.md" }));
   await assert.rejects(h.operations.tasks_preview({ ...request, scope: "old" }));
+});
+
+test("Jira board reads are scoped, independent of thread links and tolerate one failed issue", async t => {
+  const { h, index } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  for (const key of ["DEV-1", "DEV-2", "DEV-3"]) {
+    const dir = join(h.config.companionRoot, "Work/api", key);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "TASK.md"), "# Test");
+  }
+  writeFileSync(
+    index,
+    "## api\n- [DEV-1](api/DEV-1/) https://JIRA.EXAMPLE:443/browse/DEV-1/?source=test\n- [DEV-2](api/DEV-2/)\n- [DEV-3](api/DEV-3/) https://other.example/browse/DEV-3?x=1\n- [local](api/local/)",
+  );
+  const calls: string[] = [];
+  Object.assign(h.plugins, {
+    getSettings: async () => ({ values: { baseUrl: "https://jira.example/" } }),
+    callRpc: async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key: string } }) => {
+      calls.push(pluginId + "/" + method + "/" + input.key);
+      if (input.key === "DEV-2") throw Error("offline");
+      return {
+        issue: {
+          key: input.key,
+          url: "https://jira.example/browse/" + input.key,
+          statusId: "42",
+          status: "Ready To Test",
+        },
+        fields: { status: { statusCategory: { key: "indeterminate" } } },
+      };
+    },
+  });
+  const input = { scope, keys: ["DEV-1", "DEV-1", "DEV-2", "DEV-3", "DEV-9", "local"] };
+  const result = await h.operations.tasks_status(input);
+  assert.deepEqual(result["DEV-1"].workflowStatus, { id: "42", name: "Ready To Test", category: "indeterminate" });
+  assert.equal(result["DEV-2"], undefined);
+  assert.deepEqual(calls.sort(), ["jira-boards/issue/DEV-1", "jira-boards/issue/DEV-2"]);
+  await assert.rejects(h.operations.tasks_status({ ...input, scope: "old" }));
+  Object.assign(h.plugins, { getSettings: async () => ({ values: { baseUrl: "https://another.example" } }) });
+  assert.deepEqual(await h.operations.tasks_status(input), {});
+});
+
+test("a manual detach persists for an inferred thread until explicit reattachment", async t => {
+  const { h } = await taskFixture(t);
+  const { scope } = await h.tasks();
+  const link = { scope, id: "api/A", threadId: h.thread.id };
+  await h.change({ ...link, action: "detach" });
+  await h.task({ action: "sync", scope, project: "api", key: "A" });
+  const data = await h.tasks();
+  assert.deepEqual(data.detached, { "api/A": [h.thread.id] });
+  assert.deepEqual(data.bindings, {});
+  await h.change({ ...link, action: "bind" });
+  assert.deepEqual((await h.tasks()).detached, {});
+  assert.deepEqual((await h.tasks()).bindings, { "api/A": [h.thread.id] });
+});
+
+test("a failed plugin lookup does not count as disabling GitLab MR", async t => {
+  const { h } = await taskFixture(t);
+  Object.assign(h.plugins, {
+    getSettings: async () => ({ values: {} }),
+    list: async () => ({ plugins: [{ id: "gitlab-mr", enabled: false }] }),
+  });
+  assert.equal((await h.operations.tasks_appearance()).mrEnabled, false);
+  Object.assign(h.plugins, { list: async () => { throw Error("offline"); } });
+  assert.equal((await h.operations.tasks_appearance()).mrEnabled, true);
 });

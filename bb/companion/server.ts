@@ -188,6 +188,7 @@ export default async function plugin(bb: BbPluginApi) {
     tasks_preview: tasks.tasks_preview,
     tasks_appearance: tasks.tasks_appearance,
     tasks_jira: tasks.tasks_jira,
+    tasks_status: tasks.tasks_status,
     tasks_get: tasks.tasks_get,
     tasks_action: tasks.tasks_action,
     tasks_close: tasks.tasks_close,
