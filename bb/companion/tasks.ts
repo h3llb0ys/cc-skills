@@ -45,7 +45,7 @@ type Entry = {
   block: string;
   problem: string;
 };
-function entries(text: string) {
+export function entries(text: string) {
   let project = "";
   const result: Entry[] = [],
     stack: Entry[] = [];

@@ -1,6 +1,7 @@
 import { jiraDetail, jiraLinks, jiraKey, matchesJira, type JiraIssue } from "./task-integrations";
 import { randomUUID } from "node:crypto";
 import { assignment, available, verifyClose, type Job } from "./task-close";
+import { mainHead } from "./task-history";
 import { isAbsolute, join } from "node:path";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
 import {
@@ -238,6 +239,7 @@ export function taskService(
       if (input.action === "begin_close") {
         if (job.issued || Date.now() - job.created > 600000) throw Error("Поручение уже получено или устарело");
         const selected = available(rows, job.items);
+        job.base = await mainHead(c.root).catch(() => "");
         job.issued = selected.map(t => t.id);
         await save(c, state);
         return {

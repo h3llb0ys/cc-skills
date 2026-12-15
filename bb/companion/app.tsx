@@ -153,9 +153,9 @@ export default definePluginApp(app => {
     id: "tasks", path: "tasks", title: "Задачи Companion", icon: "companion/task-chat",
     component: TaskPanel, experimental_useBadge: useAttention,
   });
-  app.slots.experimental_threadContextCardSection({
-    id: "tasks", group: "1_companion", title: "Companion", component: TaskContext,
-  });
+  // SDK 0.6.157 requires a title for this section. Keep it for older hosts.
+  const taskSection = { id: "tasks", group: "1_companion", title: "Companion", component: TaskContext };
+  app.slots.experimental_threadContextCardSection(taskSection);
   app.slots.experimental_threadInfoSection({
     id: "companion-rules", group: groups.storage, component: RuleStatus,
   });

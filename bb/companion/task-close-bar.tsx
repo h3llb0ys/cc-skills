@@ -69,7 +69,7 @@ export function CloseBar({ data, model, chosen, busy, clear, close }: Props) {
           disabled={busy || !!data.closing.length || !!checking}
           title={
             recipient
-              ? "Закрыть отмеченные задачи только в Companion. Треды, Jira и MR останутся без изменений."
+              ? "Закрыть задачи и сохранить локальный коммит в main Companion. Треды, Jira и MR останутся без изменений."
               : undefined
           }
           onClick={submit}

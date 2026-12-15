@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -549,6 +550,69 @@ test("one dispatch, one executor and evidence for each closed task", async t => 
   await assert.rejects(h.task(finish));
 });
 
+function initHistory(cwd: string) {
+  const git = (...args: string[]) =>
+    execFileSync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.org",
+      "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { cwd, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("add", "Work");
+  git("commit", "-qm", "A: open task");
+  return git;
+}
+
+for (const mode of ["combined", "split", "other branch", "uncommitted", "stale document"] as const) {
+  test("board checks local main history on close: " + mode, async t => {
+    const { h, index, file } = await taskFixture(t);
+    const cwd = h.config.companionRoot;
+    const git = initHistory(cwd);
+    const { scope, tasks: items } = await h.tasks();
+    await h.sendClose({ scope, threadId: h.thread.id, items });
+    const jobId = h.jobId();
+    await h.task({ action: "begin_close", jobId });
+    if (mode === "other branch") git("switch", "-qc", "feature");
+    writeFileSync(index, "## api\n");
+    if (mode === "split") git("commit", "-qam", "A: registry only");
+    writeFileSync(file, "# A\nЗакрыта в Companion: 2026-12-16");
+    if (mode !== "uncommitted") git("commit", "-qam", "A: close task");
+    const sha = git("rev-parse", "HEAD").slice(0, 10);
+    if (mode === "stale document") writeFileSync(file, "# Changed\nЗакрыта в Companion: 2026-12-16");
+    if (mode === "combined") {
+      writeFileSync(join(cwd, "rules.md"), "Updated rule");
+      git("add", "rules.md");
+      git("commit", "-qm", "fix(companion): update rule");
+    }
+    const note = mode === "uncommitted" ? "Чужая правка реестра" : "Проверено";
+    await h.task({ action: "finish_close", jobId, results: [{ id: "api/A", closed: true, note }] });
+    const [result] = (await h.tasks()).results;
+    const proof = mode === "combined" ? "main · " + sha : "коммит в main не подтверждён";
+    assert.equal(result, `api/A · закрыта · ${proof} · ${note}`);
+  });
+}
+
+test("batch closure only confirms documents included with the registry", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const second = join(file, "../../B/TASK.md");
+  mkdirSync(join(second, ".."), { recursive: true });
+  writeFileSync(second, "# B");
+  writeFileSync(index, "## api\n- [A](api/A/)\n- [B](api/B/)");
+  const git = initHistory(h.config.companionRoot);
+  const { scope, tasks: items } = await h.tasks();
+  await h.sendClose({ scope, threadId: h.thread.id, items });
+  const jobId = h.jobId();
+  await h.cli({ action: "begin_close", jobId });
+  writeFileSync(index, "## api\n");
+  for (const path of [file, second]) writeFileSync(path, "Закрыта в Companion: 2026-12-16");
+  git("commit", "-qm", "A: close task", "--", index, file);
+  const results = items.map(({ id }) => ({ id, closed: true, note: "" }));
+  await h.cli({ action: "finish_close", jobId, results });
+  assert.deepEqual((await h.tasks()).results, [
+    "api/A · закрыта · main · " + git("rev-parse", "HEAD").slice(0, 10),
+    "api/B · закрыта · коммит в main не подтверждён",
+  ]);
+});
+
 test("an old session can claim and finish the board job by CLI exactly once", async t => {
   const { h, index, file } = await taskFixture(t);
   const { scope, tasks: items } = await h.tasks();
@@ -560,6 +624,9 @@ test("an old session can claim and finish the board job by CLI exactly once", as
   const begin = JSON.parse(message.text.match(/bb companion task --input '([^']+)'/)![1]);
   assert.deepEqual(begin, { action: "begin_close", jobId: h.jobId() });
   assert.match(message.text, /bb companion task --input-stdin/);
+  assert.match(message.text, /scripts\/companion_git\.py/);
+  assert.match(message.text, /Companion-Improvement/);
+  assert.doesNotMatch(message.text, /Не делай коммитов/);
   await assert.rejects(h.cli(begin, {}));
   await assert.rejects(h.cli(begin, { threadId, projectId: "elsewhere" }));
   await assert.rejects(h.cli(begin, { threadId: "other" }));

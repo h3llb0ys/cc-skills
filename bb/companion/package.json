@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-companion",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "type": "module",
   "engines": {
     "bb": ">=0.50.1",
@@ -11,18 +11,20 @@
     "description": "Review and apply Companion improvements above the thread composer.",
     "branding": {
       "icon": "./icons/task-chat.svg",
-      "experimental_icons": { "task-chat": "./icons/task-chat.svg" }
+      "experimental_icons": {
+        "task-chat": "./icons/task-chat.svg"
+      }
     },
     "server": "./server.ts",
     "app": "./app.tsx"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.157",
+    "@get-bb/plugin-sdk": "0.6.255",
     "lucide-react": "^1.92.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@radix-ui/react-tooltip": "^1.4.1",
+    "@radix-ui/react-tooltip": "^1.4.2",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
