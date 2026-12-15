@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-companion",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "engines": {
     "bb": ">=0.50.1",
@@ -10,7 +10,8 @@
     "name": "Companion",
     "description": "Review and apply Companion improvements above the thread composer.",
     "branding": {
-      "icon": "ListChecks"
+      "icon": "./icons/task-chat.svg",
+      "experimental_icons": { "task-chat": "./icons/task-chat.svg" }
     },
     "server": "./server.ts",
     "app": "./app.tsx"

@@ -150,7 +150,7 @@ function Banner() {
 
 export default definePluginApp(app => {
   app.slots.navPanel({
-    id: "tasks", path: "tasks", title: "Задачи Companion", icon: "ListChecks",
+    id: "tasks", path: "tasks", title: "Задачи Companion", icon: "companion/task-chat",
     component: TaskPanel, experimental_useBadge: useAttention,
   });
   app.slots.experimental_threadContextCardSection({
