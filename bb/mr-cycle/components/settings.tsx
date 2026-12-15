@@ -1,9 +1,17 @@
-import { useEffect, useState } from "react";
-import { experimental_useProviders, experimental_useRpcQuery, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
+import { useEffect, useId, useState } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
+import {
+  experimental_Icon as Icon,
+  experimental_useProviders,
+  experimental_useRpcQuery,
+  useRpc,
+  useSdk,
+} from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import {
   jsonData,
   gateLabels,
+  profileSchema,
   refreshLabels,
   stopLabels,
   type Profile,
@@ -12,6 +20,50 @@ import {
 } from "../pipeline";
 
 const roles = { coordinator: "Координатор", author: "Автор", reviewer: "Ревьюер" };
+const stopHelp: Record<Profile["stop"], string> = {
+  research: "Автор изучит задачу и аналоги, затем остановится до написания спецификации.",
+  spec: "Автор подготовит спецификацию и разберёт замечания ревьюера. План пока не составляется.",
+  plan: "Автор подготовит и проверит спецификацию и план. Перейти к реализации можно будет из карточки задачи.",
+  local:
+    "После согласования плана автор реализует задачу и проведёт проверки. Цикл завершится приёмкой без публикации.",
+};
+type Gate = keyof Profile["gates"];
+const gateHelp: Record<Gate, string> = {
+  rules:
+    "На отмеченных выше этапах агент должен перечислить в отчёте файлы правил, которые перечитал. Проверка срабатывает, если список отсутствует.",
+  proof:
+    "Агент должен указать, что проверил и с каким результатом. При верификации и приёмке задачи нужен отдельный результат для каждого критерия. Плагин проверяет наличие этих сведений.",
+  rounds:
+    "Как поступить, если автор просит пропустить оставшиеся раунды ревью спецификации или плана? Число раундов задаётся выше. Первый раунд обязателен.",
+  review:
+    "Как поступить, если автор просит пропустить повторное ревью кода? Обычно проходят два раунда. Если после второго были правки, нужен третий раунд.",
+};
+
+function GateHelp({ gate }: { gate: Gate }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Tooltip.Root open={open} onOpenChange={setOpen}>
+      <Tooltip.Trigger
+        type="button"
+        className="pc-help"
+        aria-label={"Подробнее · " + gateLabels[gate]}
+        onClick={(event) => {
+          // Radix normally dismisses on click. Also allow opening on a touch screen.
+          event.preventDefault();
+          setOpen(true);
+        }}
+      >
+        <Icon name="CircleHelp" />
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content className="pc-help-tip" sideOffset={6} collisionPadding={12}>
+          {gateHelp[gate]}
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
 function Model({ title, role, update }: { title: string; role: Role; update: (next: Role) => void }) {
   const { providers } = experimental_useProviders();
   const sdk = useSdk();
@@ -87,7 +139,7 @@ function Model({ title, role, update }: { title: string; role: Role; update: (ne
 
 export function Mode({ value, change }: { value: Profile["mode"]; change: (v: Profile["mode"]) => void }) {
   return (
-    <select value={value} aria-label="Режим" onChange={(e) => change(e.target.value as Profile["mode"])}>
+    <select value={value} onChange={(e) => change(e.target.value as Profile["mode"])}>
       <option value="cycle">MR Cycle · только код</option>
       <option value="task">Task Pipeline · вся задача</option>
     </select>
@@ -95,7 +147,7 @@ export function Mode({ value, change }: { value: Profile["mode"]; change: (v: Pr
 }
 export function Stop({ value, change }: { value: Profile["stop"]; change: (v: Profile["stop"]) => void }) {
   return (
-    <select value={value} aria-label="Точка остановки" onChange={(e) => change(e.target.value as Profile["stop"])}>
+    <select value={value} onChange={(e) => change(e.target.value as Profile["stop"])}>
       {Object.entries(stopLabels).map(([v, label]) => (
         <option key={v} value={v}>
           {label}
@@ -106,25 +158,29 @@ export function Stop({ value, change }: { value: Profile["stop"]; change: (v: Pr
 }
 
 export function Settings() {
+  const id = useId();
   const { data, error } = experimental_useRpcQuery({ contract: rpcContract, method: "profile", input: null });
   const rpc = useRpc<typeof rpcContract>();
   const [draft, setDraft] = useState<Profile>();
+  const [showDefaults, setShowDefaults] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const p = draft ?? data;
+  const p = showDefaults ? profileSchema.parse({}) : (draft ?? data);
   if (!p) return <p>{error ? String(error) : "Загрузка настроек…"}</p>;
   function edit(changes: Partial<Profile>) {
+    setShowDefaults(false);
     setNotice("");
     setDraft({ ...p!, ...changes });
   }
   return (
     <form
-      className="pc pc-stack"
+      className="pc pc-stack pc-settings"
       onSubmit={async (e) => {
         e.preventDefault();
         setBusy(true);
         try {
           setDraft(await rpc.call("save_profile", jsonData(p)));
+          setShowDefaults(false);
           setNotice("Настройки сохранены для новых запусков.");
         } catch (e) {
           setNotice(String(e));
@@ -133,10 +189,26 @@ export function Settings() {
         }
       }}
     >
-      <div className="pc-flex">
-        <Mode value={p.mode} change={(mode) => edit({ mode })} />
-        <Stop value={p.stop} change={(stop) => edit({ stop })} />
+      <p className="pc-sub">
+        Настройки действуют только для новых запусков. При запуске можно выбрать другие параметры.
+      </p>
+      <div className="pc-flex pc-fields">
+        <label>
+          Режим по умолчанию
+          <Mode value={p.mode} change={(mode) => edit({ mode })} />
+        </label>
+        {p.mode === "task" && (
+          <label>
+            Точка остановки
+            <Stop value={p.stop} change={(stop) => edit({ stop })} />
+          </label>
+        )}
       </div>
+      <p className="pc-sub">
+        {p.mode === "cycle"
+          ? "MR Cycle начинается с реализации согласованного плана и заканчивается отчётом по коду."
+          : stopHelp[p.stop]}
+      </p>
       <label>
         Корень Companion на машине автора
         <input
@@ -145,19 +217,23 @@ export function Settings() {
           onChange={(e) => edit({ companion: e.target.value })}
         />
       </label>
+      <p className="pc-sub">
+        Каталог с правилами и папкой Work. Если оставить поле пустым, агент получит инструкции из рабочего
+        окружения.
+      </p>
       <h3>Роли</h3>
       <p className="pc-sub">Настройки задачи из чата важнее профиля. Провайдер существующего треда фиксирован.</p>
       {(Object.keys(roles) as (keyof typeof roles)[]).map((k) => (
         <Model key={k} title={roles[k]} role={p[k]} update={(v) => edit({ [k]: v })} />
       ))}
-      <div className="pc-flex">
-        Раунды ревью спецификации и плана
+      <label className="pc-flex">
+        <span>Раундов ревью на каждый документ в Task Pipeline</span>
         <select value={p.rounds} onChange={(e) => edit({ rounds: +e.target.value })}>
           {[1, 2, 3].map((n) => (
             <option key={n}>{n}</option>
           ))}
         </select>
-      </div>
+      </label>
       <h3>Перечитывать применимые инструкции</h3>
       <div className="pc-checks">
         {(Object.keys(refreshLabels) as Refresh[]).map((k) => (
@@ -174,23 +250,51 @@ export function Settings() {
         ))}
       </div>
       <h3>Контроль переходов</h3>
-      {(Object.keys(gateLabels) as (keyof Profile["gates"])[]).map((k) => (
-        <label className="pc-flex" key={k}>
-          <span>{gateLabels[k]}</span>
-          <select value={p.gates[k]} onChange={(e) => edit({ gates: { ...p.gates, [k]: e.target.value } })}>
-            <option value="block">Блокировать</option>
-            <option value="warn">Предупредить</option>
-            <option value="off">Отключить</option>
-          </select>
-        </label>
-      ))}
+      <dl className="pc-gate-key pc-sub">
+        <dt>Блокировать</dt>
+        <dd>Не принимать отчёт до исправления.</dd>
+        <dt>Предупредить</dt>
+        <dd>Принять отчёт и сохранить предупреждение в истории.</dd>
+        <dt>Отключить</dt>
+        <dd>Пропустить только эту проверку отчёта.</dd>
+      </dl>
+      <Tooltip.Provider delayDuration={250}>
+        {(Object.keys(gateLabels) as Gate[]).map((k) => (
+          <div className="pc-flex" key={k}>
+            <div className="pc-gate-name">
+              <label htmlFor={id + k}>{gateLabels[k]}</label>
+              <GateHelp gate={k} />
+            </div>
+            <select
+              id={id + k}
+              value={p.gates[k]}
+              onChange={(e) => edit({ gates: { ...p.gates, [k]: e.target.value } })}
+            >
+              <option value="block">Блокировать</option>
+              <option value="warn">Предупредить</option>
+              <option value="off">Отключить</option>
+            </select>
+          </div>
+        ))}
+      </Tooltip.Provider>
       <p className="pc-sub">
-        Пропуск дополнительного раунда требует причины. Согласование плана, актуальность версии и разрешения
-        остаются обязательными.
+        При любом выборе ревью запускается по плану. Для пропуска повторного раунда автор должен указать причину.
+        Согласование плана, проверка версии и разрешения остаются обязательными.
       </p>
       <div className="pc-flex">
         <button disabled={busy} className="pc-primary">
           Сохранить
+        </button>
+        <button
+          type="button"
+          className="pc-outline"
+          disabled={busy}
+          onClick={() => {
+            setShowDefaults(!showDefaults);
+            setNotice(showDefaults ? "" : "Выбраны значения по умолчанию. Для применения нажмите «Сохранить».");
+          }}
+        >
+          {showDefaults ? "Отменить сброс" : "Сбросить настройки"}
         </button>
         <span role="status">{notice}</span>
       </div>

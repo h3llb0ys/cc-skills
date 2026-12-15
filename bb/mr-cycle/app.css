@@ -110,8 +110,53 @@
 .pc .pc-flex :is(select, input:not([type="checkbox"])) {
   flex: 1 1 128px;
 }
-.pc label.pc-flex span {
+.pc label.pc-flex span,
+.pc-gate-name {
   flex: 2 1 190px;
+}
+.pc-gate-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pc button.pc-help {
+  flex: none;
+  padding: 4px;
+  color: var(--muted-foreground);
+  border-radius: 50%;
+}
+.pc button.pc-help:is(:hover, :focus-visible, [aria-describedby]) {
+  color: var(--brand);
+  background: var(--muted);
+}
+.pc-help svg {
+  width: 15px;
+  height: 15px;
+}
+.pc-help-tip {
+  z-index: 90;
+  max-width: min(330px, var(--radix-tooltip-content-available-width));
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  color: var(--popover-foreground);
+  background: var(--popover);
+  box-shadow: var(--shadow-md);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pc-gate-key {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0 0 4px;
+}
+.pc-gate-key dt {
+  color: var(--foreground);
+  font-weight: 500;
+}
+.pc-gate-key dd {
+  margin: 0;
 }
 .pc textarea {
   resize: vertical;
@@ -374,6 +419,8 @@
   min-width: 0;
 }
 .pc-launch label,
+.pc-settings .pc-fields label,
+.pc-settings > label:not(.pc-flex),
 .pc-details label {
   display: grid;
   gap: 4px;

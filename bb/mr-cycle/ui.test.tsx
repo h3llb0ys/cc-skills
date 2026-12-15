@@ -89,6 +89,85 @@ it("uses the chosen provider's models and efforts and saves refresh choices", as
     }),
   );
 });
+it("previews all defaults, restores unsaved edits on undo and only persists on save", async () => {
+  render(<Settings />);
+  const change = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  change("Режим по умолчанию", "task");
+  change("Точка остановки", "plan");
+  change("Корень Companion на машине автора", "/work/companion");
+  change("Повторное ревью кода", "off");
+  fireEvent.click(screen.getByLabelText("Перед планом"));
+
+  fireEvent.click(screen.getByText("Сбросить настройки"));
+  screen.getByText(/Выбраны значения по умолчанию/);
+  expect(screen.queryByLabelText("Точка остановки")).toBeNull();
+  expect((screen.getByLabelText("Перед планом") as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByLabelText("Повторное ревью кода") as HTMLSelectElement).value).toBe("block");
+  fireEvent.click(screen.getByText("Отменить сброс"));
+  screen.getByDisplayValue("/work/companion");
+  expect((screen.getByLabelText("Точка остановки") as HTMLSelectElement).value).toBe("plan");
+  expect((screen.getByLabelText("Перед планом") as HTMLInputElement).checked).toBe(false);
+
+  fireEvent.click(screen.getByText("Сбросить настройки"));
+  expect(call).not.toHaveBeenCalled();
+  const defaults = profileSchema.parse({});
+  call.mockResolvedValueOnce(defaults);
+  fireEvent.click(screen.getByText("Сохранить"));
+  await screen.findByText(/Настройки сохранены/);
+  expect(call.mock.calls).toEqual([["save_profile", defaults]]);
+  expect(screen.queryByText("Отменить сброс")).toBeNull();
+});
+
+it("keeps the previous draft available if saving the defaults fails", async () => {
+  render(<Settings />);
+  fireEvent.change(screen.getByLabelText("Корень Companion на машине автора"), {
+    target: { value: "/work/draft" },
+  });
+  fireEvent.click(screen.getByText("Сбросить настройки"));
+  call.mockRejectedValueOnce(new Error("Save failed"));
+  fireEvent.click(screen.getByText("Сохранить"));
+  await screen.findByText(/Save failed/);
+  fireEvent.click(screen.getByText("Отменить сброс"));
+  screen.getByDisplayValue("/work/draft");
+  expect(call).toHaveBeenCalledTimes(1);
+});
+
+it("labels the defaults and preserves the task milestone while editing the code-only mode", () => {
+  render(<Settings />);
+  const mode = screen.getByLabelText("Режим по умолчанию");
+  expect(screen.queryByLabelText("Точка остановки")).toBeNull();
+  fireEvent.change(mode, { target: { value: "task" } });
+  fireEvent.change(screen.getByLabelText("Точка остановки"), { target: { value: "plan" } });
+  fireEvent.change(mode, { target: { value: "cycle" } });
+  expect(screen.queryByLabelText("Точка остановки")).toBeNull();
+  fireEvent.change(mode, { target: { value: "task" } });
+  expect((screen.getByLabelText("Точка остановки") as HTMLSelectElement).value).toBe("plan");
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("explains all four checks on hover, focus and tap without saving or changing their values", async () => {
+  render(<Settings />);
+  const checks = [
+    ["Перечитывание правил", "warn", /файлы правил/],
+    ["Доказательства проверок", "block", /каждого критерия/],
+    ["Дополнительные раунды документов", "block", /спецификации или плана/],
+    ["Повторное ревью кода", "block", /третий раунд/],
+  ] as const;
+  for (const [label, value, hint] of checks) {
+    const help = screen.getByRole("button", { name: "Подробнее · " + label });
+    if (label === "Перечитывание правил") fireEvent.pointerMove(help, { pointerType: "mouse" });
+    else if (label === "Доказательства проверок") fireEvent.click(help);
+    else fireEvent.focus(help);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.textContent).toMatch(hint);
+    fireEvent.keyDown(help, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    expect((screen.getByLabelText(label) as HTMLSelectElement).value).toBe(value);
+  }
+  expect(call).not.toHaveBeenCalled();
+});
+
 it("opens the launcher for the selected thread and sends a JSON-safe request", async () => {
   render(<Board subPath="new/thr_a" />);
   fireEvent.change(screen.getByPlaceholderText("Ключ задачи или ветка"), { target: { value: "key" } });
