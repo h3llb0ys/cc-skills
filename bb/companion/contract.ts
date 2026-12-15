@@ -40,6 +40,11 @@ export const board = z.object({
   error: z.string().nullable(),
 });
 export const contract = defineRpcContract({
+  tasks_worktrees: {
+    input: z.object({ scope: z.string(), ids: z.array(threadId) }),
+    output: z.record(threadId, z.string()),
+    tags: () => [scopeTag, taskTag],
+  },
   tasks_preview: {
     input: z.object({ scope: z.string(), id: z.string(), file: z.string().min(1) }),
     output: z.object({ hostId: z.string(), path: z.string() }).nullable(),

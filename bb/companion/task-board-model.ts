@@ -11,6 +11,40 @@ export type LiveThread = {
   isArchived?: boolean;
   isHidden?: boolean;
 };
+type Executor = Omit<LiveThread, "displayTitle"> & { environment?: { path: string | null } | null };
+
+export function canClose(t: Executor) {
+  return (
+    !!t.environment?.path &&
+    !t.isArchived &&
+    !t.isHidden &&
+    t.status === "idle" &&
+    (!t.queuedWork || t.queuedWork === "none") &&
+    !t.hasPendingInteraction
+  );
+}
+
+// Each selected task must lead to the same executor. Never pick a sibling by list order.
+export function closeTarget<T extends Executor>(groups: string[][], threads: readonly T[], root: string) {
+  if (!groups.length || groups.some(ids => !ids.length)) return;
+  const byId = new Map(threads.map(t => [t.id, t]));
+  const ids = [...new Set(groups.flat())];
+  const paths = ids.map(id => {
+    const parents = new Set<string>();
+    let node = byId.get(id);
+    while (node && !parents.has(node.id)) {
+      parents.add(node.id);
+      node = node.parentThreadId ? byId.get(node.parentThreadId) : undefined;
+    }
+    return parents;
+  });
+  const common = [...paths[0]]
+    .filter(id => paths.every(path => path.has(id)))
+    .map(id => byId.get(id)!)
+    .filter(canClose);
+  return common.find(t => t.environment?.path === root) ?? common[0];
+}
+
 type Progress = {
   author?: string;
   coordinator: string;
@@ -66,9 +100,7 @@ export function activity(threads: LiveThread[], run?: Progress) {
         ? "Ошибка"
         : work
           ? "Работает"
-          : primary
-            ? "Тред ↗"
-            : "+ Тред";
+          : "";
   const stage =
     run &&
     (run.paused ? "Пауза" : phases[run.step] || (Number.isFinite(+run.step) ? Math.floor(+run.step) + "/9" : ""));
@@ -276,7 +308,26 @@ export function badges(
                   : "var(--cb-dim)",
     });
   }
-  return mrFirst ? [...mr.values(), ...jira.values()] : [...jira.values(), ...mr.values()];
+  // Reserve one visible link per plugin, keeping the configured Section Style order.
+  const groups = mrFirst ? [mr, jira] : [jira, mr];
+  const ordered = groups.map(group => [...group.values()]);
+  return [...ordered.flatMap(group => group.slice(0, 1)), ...ordered.flatMap(group => group.slice(1))];
+}
+
+// Project names are non-empty. The empty key is the board's attention section.
+export function taskSections<T extends { task: { project: string }; live: { reason: string } }>(
+  rows: T[],
+  liftAttention: boolean,
+) {
+  const sections = new Map<string, T[]>([["", []]]);
+  for (const row of rows) {
+    const key = liftAttention && row.live.reason ? "" : row.task.project;
+    const group = sections.get(key);
+    if (group) group.push(row);
+    else sections.set(key, [row]);
+  }
+  if (!sections.get("")!.length) sections.delete("");
+  return sections;
 }
 
 export function ownership(groups: string[][]) {

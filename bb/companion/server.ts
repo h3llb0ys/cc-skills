@@ -185,6 +185,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const tasks = taskService(bb, () => settings.get(), serialize, async id => Boolean((await read(id)).job));
   bb.rpc.register(contract, {
+    tasks_worktrees: tasks.tasks_worktrees,
     tasks_preview: tasks.tasks_preview,
     tasks_appearance: tasks.tasks_appearance,
     tasks_jira: tasks.tasks_jira,

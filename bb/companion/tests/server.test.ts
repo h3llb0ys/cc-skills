@@ -33,6 +33,7 @@ async function harness(providerId = "claude") {
       keys: string[];
     }): Promise<Record<string, { workflowStatus?: { name: string } }>>;
     tasks_jira(input: {scope: string; ids: string[]}): Promise<unknown>;
+    tasks_worktrees(input: {scope: string; ids: string[]}): Promise<Record<string, string>>;
     tasks_preview(input: {scope: string; id: string; file: string}): Promise<unknown>;
     tasks_get(input: null): Promise<BoardData>;
     tasks_action(args: BoardAction): Promise<void>;
@@ -81,7 +82,7 @@ async function harness(providerId = "claude") {
       plugins: { callRpc: async () => { throw Error("offline"); } },
       hosts: {
         list: async () => [{ id: "local", machineProviderId: null, status: "connected" }],
-        pathsExist: async ({ paths }: { paths: string[] }) => ({ existence: { [paths[0]]: true } }),
+        pathsExist: async ({ paths }: { hostId: string; paths: string[] }) => ({ existence: { [paths[0]]: true } }),
       },
       threads: {
         get: async () => thread,
@@ -136,6 +137,7 @@ async function harness(providerId = "claude") {
     tasks: () => operations.tasks_get(null),
     operations,
     plugins: api.sdk.plugins,
+    hosts: api.sdk.hosts,
     change: (input: BoardAction) => operations.tasks_action(input),
     sendClose: (input: CloseRequest) => operations.tasks_close(input),
     task: async (input: object, id = thread.id) => {
@@ -488,7 +490,7 @@ async function taskFixture(t: import("node:test").TestContext) {
     return h.close();
   });
   h.config.companionRoot = root;
-  Object.assign(h.thread, { environmentPath: root, queuedWork: "none", hasPendingInteraction: false });
+  Object.assign(h.thread, { environmentPath: root, environmentHostId: "local", queuedWork: "none", hasPendingInteraction: false });
   const index = join(root, "Work/TASKS.md"),
     file = join(root, "Work/api/A/TASK.md");
   mkdirSync(join(root, "Work/api/A"), { recursive: true });
@@ -746,4 +748,67 @@ test("a failed plugin lookup does not count as disabling GitLab MR", async t => 
   assert.equal((await h.operations.tasks_appearance()).mrEnabled, false);
   Object.assign(h.plugins, { list: async () => { throw Error("offline"); } });
   assert.equal((await h.operations.tasks_appearance()).mrEnabled, true);
+});
+
+test("close targets the displayed thread without changing the saved default", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const threadId = h.thread.id;
+  Object.assign(h.thread, { environmentPath: "/service", environmentHostId: "local" });
+  assert.deepEqual(await h.operations.tasks_worktrees({ scope, ids: [threadId] }), { [threadId]: "/service" });
+  await h.sendClose({ scope, threadId, items: tasks, worktree: "/service" });
+  assert.equal(h.tries[0].threadId, threadId);
+  assert.equal((await h.tasks()).account, "");
+  const jobId = h.jobId();
+  const result = await h.task({ action: "begin_close", jobId });
+  assert.equal(result.root, h.config.companionRoot);
+});
+
+test("reject a worktree on a different host without sending anything", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  Object.assign(h.thread, { environmentHostId: "remote" });
+  await assert.rejects(h.sendClose({ scope, threadId: h.thread.id, items: tasks }));
+  Object.assign(h.thread, { environmentPath: "/service" });
+  await assert.rejects(h.sendClose({ scope, threadId: h.thread.id, items: tasks, worktree: "/service" }));
+  assert.equal(h.tries.length, 0);
+});
+
+test("recheck the worktree before dispatch even after a successful lookup", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const threadId = h.thread.id;
+  Object.assign(h.thread, { environmentPath: "/service", environmentHostId: "local" });
+  await assert.rejects(h.sendClose({ scope, threadId, items: tasks }));
+  h.setOnStoreJob(() => { Object.assign(h.thread, { environmentPath: "/other" }); });
+  await assert.rejects(h.sendClose({ scope, threadId, items: tasks, worktree: "/service" }));
+  assert.equal(h.tries.length, 0);
+  assert.deepEqual((await h.tasks()).closing, []);
+});
+
+test("missing checkout is neither offered nor used to close a task", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const threadId = h.thread.id;
+  Object.assign(h.thread, { environmentPath: "/removed", environmentHostId: "local" });
+  h.hosts.pathsExist = async ({ paths }) => ({ existence: { [paths[0]]: paths[0] !== "/removed" } });
+  assert.deepEqual(await h.operations.tasks_worktrees({ scope, ids: [threadId] }), {});
+  await assert.rejects(h.sendClose({ scope, threadId, items: tasks, worktree: "/removed" }));
+  assert.equal(h.tries.length, 0);
+});
+
+test("only the machine with the registry can close tasks when multiple machines are connected", async t => {
+  const { h, index } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const threadId = h.thread.id;
+  const [local] = await h.hosts.list();
+  h.hosts.list = async () => [{ ...local, id: "other" }, local];
+  const request = { scope, threadId, items: tasks };
+  await assert.rejects(h.sendClose(request));
+  assert.equal(h.tries.length, 0);
+  h.hosts.pathsExist = async ({ hostId, paths }) => ({
+    existence: { [paths[0]]: hostId === "local" && [index, h.config.companionRoot].includes(paths[0]) },
+  });
+  await h.sendClose(request);
+  assert.equal(h.tries[0].threadId, threadId);
 });

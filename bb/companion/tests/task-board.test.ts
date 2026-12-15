@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   activity,
+  taskSections,
+  closeTarget,
   indexThreads,
   badges,
   resolveThreads,
@@ -46,6 +48,10 @@ test("deduplicate exact addresses, respect group priority and reject unrelated l
   assert.deepEqual(
     badges("A-1", links, [], [], true).map(b => b.url),
     [mr, jira],
+  );
+  assert.deepEqual(
+    badges("A-1", [...links, mr + "2"], [], [], true).map(b => b.url),
+    [mr, jira, mr + "2"],
   );
 });
 
@@ -213,4 +219,70 @@ test("disabled GitLab only permits Jira-only rows, missing snapshots still block
   assert.equal(resolveMrs(["t"], [], owners, null).known, true);
   assert.equal(resolveMrs(["t"], [mrUrl(mr)], owners, null).known, false);
   assert.equal(resolveMrs(["t"], [], owners, {}).known, false);
+});
+
+test("closing uses the nearest common Companion parent or the task thread", () => {
+  const local = { path: "/companion" };
+  const work = { path: "/service" };
+  const threads = [
+    { id: "top", status: "idle", environment: local },
+    { id: "parent", status: "idle", environment: local, parentThreadId: "top" },
+    { id: "a", status: "idle", environment: work, parentThreadId: "parent" },
+    { id: "b", status: "idle", environment: local, parentThreadId: "parent" },
+    { id: "other", status: "idle", environment: work },
+  ];
+  threads.push(
+    { id: "author", parentThreadId: "other", status: "idle", environment: work },
+    { id: "review", parentThreadId: "other", status: "idle", environment: work },
+  );
+  const target = (...groups: string[][]) => closeTarget(groups, threads, local.path)?.id;
+  assert.equal(target(["b"]), "b");
+  assert.equal(target(["a"]), "parent");
+  assert.equal(target(["a"], ["b"]), "parent");
+  assert.equal(target(["a", "b"]), "parent");
+  assert.equal(target(["other"]), "other");
+  assert.equal(target(["other", "author"]), "other");
+  assert.equal(target(["author"], ["review"]), "other");
+  assert.equal(target(["author"]), "author");
+  assert.equal(target(["b"], ["other"]), undefined);
+  assert.equal(target(["a", "other"]), undefined);
+  assert.equal(target(["b"], []), undefined);
+  threads[1].status = "active";
+  assert.equal(target(["a"]), "top");
+});
+
+test("never dispatch to hidden, archived, queued or waiting threads", () => {
+  const idle = { id: "a", status: "idle", environment: { path: "/root" } };
+  for (const flags of [
+    { isArchived: true },
+    { isHidden: true },
+    { queuedWork: "waiting" },
+    { hasPendingInteraction: true },
+    { status: "starting" },
+    { environment: null },
+  ]) {
+    assert.equal(closeTarget([["a"]], [{ ...idle, ...flags }], "/root"), undefined);
+  }
+});
+
+test("attention rows appear once before projects and keep project order when filtered", () => {
+  const a = { task: { project: "api" }, live: { reason: "" } };
+  const b = { task: { project: "web" }, live: { reason: "Вопрос" } };
+  const c = { task: { project: "api" }, live: { reason: "Ошибка" } };
+  assert.deepEqual(
+    [...taskSections([a, b, c], true)],
+    [
+      ["", [b, c]],
+      ["api", [a]],
+    ],
+  );
+  assert.deepEqual(
+    [...taskSections([a, b, c], false)],
+    [
+      ["api", [a, c]],
+      ["web", [b]],
+    ],
+  );
+  assert.deepEqual([...taskSections([a], true)], [["api", [a]]]);
+  assert.deepEqual([...taskSections([c], true)], [["", [c]]]);
 });

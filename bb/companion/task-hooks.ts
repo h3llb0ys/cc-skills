@@ -268,3 +268,7 @@ export function useBoard() {
     },
   };
 }
+
+export type BoardModel = ReturnType<typeof useBoard>;
+export type Row = BoardModel["rows"][number];
+export type Thread = BoardModel["threads"][number];

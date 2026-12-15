@@ -25,7 +25,11 @@ const id = z.string().min(1).max(255);
 const selected = z.object({ id, version: id });
 const common = { scope: id, threadId: id };
 export const change = z.object({ ...common, action: z.enum(["account", "bind", "detach"]), id: id.optional() });
-export const closeRequest = z.object({ ...common, items: z.array(selected).min(1).max(100) });
+export const closeRequest = z.object({
+  ...common,
+  items: z.array(selected).min(1).max(100),
+  worktree: z.string().min(1).optional(),
+});
 export const taskInput = z.object({
   action: z.enum(["context", "sync", "begin_close", "finish_close"]),
   scope: id.optional(),

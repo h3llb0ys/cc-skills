@@ -49,11 +49,11 @@ export function taskService(
     await kv.set("tasks:" + c.scope, state);
     bb.rpc.experimental_invalidate([taskTag]);
   }
-  async function lookup(c: Context, ids: string[]) {
+  async function lookup(c: Context, ids: string[], includeHidden = true) {
     const result = [];
     for (let offset = 0; offset < ids.length; offset += 200) {
       const threadIds = ids.slice(offset, offset + 200);
-      const opts = { projectId: c.project, includeHidden: true, threadIds, limit: threadIds.length };
+      const opts = { projectId: c.project, includeHidden, threadIds, limit: threadIds.length };
       const visible = await threads.list(opts);
       result.push(...visible);
       const missing = threadIds.filter(id => !visible.some(t => t.id === id));
@@ -146,12 +146,37 @@ export function taskService(
     await save(c, state);
     return checked;
   }
-  async function destination(c: Context, threadId: string, idle: boolean) {
-    const [thread] = await lookup(c, [threadId]);
+  async function registryHost(root: string) {
+    const hosts = (await bb.sdk.hosts.list()).filter(
+      h => h.status === "connected" && h.machineProviderId === null,
+    );
+    // A manually connected machine can also have no provider. Never guess between two registries.
+    const path = join(root, "Work/TASKS.md");
+    const matches = await Promise.all(hosts.map(async ({ id }) => {
+      const { existence } = await bb.sdk.hosts.pathsExist({ hostId: id, paths: [path] });
+      return existence[path] ? id : null;
+    }));
+    const found = matches.filter(Boolean);
+    return found.length === 1 ? found[0] : undefined;
+  }
+  async function worktrees(c: Context, threads: Awaited<ReturnType<typeof lookup>>) {
+    const hostId = await registryHost(c.root);
+    if (!hostId) return {};
+    const entries = threads.flatMap(t =>
+      !t.archivedAt && !t.deletedAt && t.environmentHostId === hostId && t.environmentPath && isAbsolute(t.environmentPath)
+        ? [[t.id, t.environmentPath] as const]
+        : [],
+    );
+    if (!entries.length) return {};
+    const paths = [...new Set(entries.map(([, path]) => path))];
+    const { existence } = await bb.sdk.hosts.pathsExist({ hostId, paths });
+    return Object.fromEntries(entries.filter(([, path]) => existence[path]));
+  }
+  async function destination(c: Context, { threadId, worktree }: CloseRequest, idle: boolean) {
+    const [thread] = await lookup(c, [threadId], !idle);
     if (
       !thread ||
-      thread.archivedAt ||
-      thread.environmentPath !== c.root ||
+      (await worktrees(c, [thread]))[threadId] !== (worktree ?? c.root) ||
       (idle &&
         (thread.status !== "idle" ||
           thread.queuedWork !== "none" ||
@@ -165,16 +190,11 @@ export function taskService(
     const c = await context(input.scope);
     const state = await load(c);
     const { items, threadId } = input;
-    if (
-      state.job ||
-      state.account !== threadId ||
-      !items.length ||
-      new Set(items.map(i => i.id)).size !== items.length
-    )
+    if (state.job || !items.length || new Set(items.map(i => i.id)).size !== items.length)
       throw Error("Проверь адресата и выбор задач");
     const rows = available(await readTasks(c.root, c.scope), items);
     if (rows.length !== items.length) throw Error("Список изменился или есть активные подзадачи. Обнови выбор");
-    await destination(c, threadId, true);
+    await destination(c, input, true);
     const job: Job = {
       ...input,
       jobId: randomUUID(),
@@ -185,7 +205,7 @@ export function taskService(
     state.results = [];
     await save(c, state);
     try {
-      await destination(c, threadId, true);
+      await destination(c, input, true);
       await threads.send({
         threadId,
         mode: "start",
@@ -210,7 +230,7 @@ export function taskService(
     if (input.action === "begin_close" || input.action === "finish_close") {
       const job = state.job;
       if (!job || job.threadId !== threadId || job.jobId !== input.jobId) throw Error("Нет такого поручения");
-      await destination(c, threadId, false);
+      await destination(c, job, false);
       const rows = await readTasks(c.root, c.scope);
       if (input.action === "begin_close") {
         if (job.issued || Date.now() - job.created > 600000) throw Error("Поручение уже получено или устарело");
@@ -272,15 +292,18 @@ export function taskService(
       return url.origin + url.pathname.replace(/\/+$/, "");
   }
   return {
+    tasks_worktrees: async ({ scope, ids }: { scope: string; ids: string[] }) => {
+      const c = await context(scope);
+      const result = await worktrees(c, await lookup(c, ids, false));
+      await context(scope);
+      return result;
+    },
     tasks_preview: async ({ scope, id, file }: { scope: string; id: string; file: string }) => {
       const c = await context(scope);
       await document(c.root, id, file);
       const path = join(c.root, "Work", id, file);
-      const hosts = (await bb.sdk.hosts.list()).filter(
-        h => h.status === "connected" && h.machineProviderId === null,
-      );
-      if (hosts.length !== 1) return null;
-      const hostId = hosts[0].id;
+      const hostId = await registryHost(c.root);
+      if (!hostId) return null;
       const { existence } = await bb.sdk.hosts.pathsExist({ hostId, paths: [path] });
       await context(scope);
       return existence[path] ? { hostId, path } : null;
