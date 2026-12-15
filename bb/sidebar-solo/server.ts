@@ -1,6 +1,7 @@
 import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import {
+  canReplaceSolo,
   computeRestoredHiddenGroups,
   computeSoloHiddenGroups,
   decodeStoredState,
@@ -33,12 +34,14 @@ export const rpcContract = defineRpcContract({
   getState: { input: z.null(), output: soloStateViewSchema, tags: () => [soloStateTag] },
   setSolo: {
     input: z.object({
+      treeOwner: z.string().min(1).max(512).optional(),
+      previousTreeOwner: z.string().min(1).max(512).optional(),
       threadIds: z.array(threadIdSchema).min(1, 'Выберите хотя бы один тред').max(2000),
       keepGroups: z.array(groupKeySchema).min(1, 'Нет доступных групп для выбранных тредов').max(500),
     }),
     output: soloStateViewSchema,
   },
-  stopSolo: { input: z.null(), output: soloStateViewSchema },
+  stopSolo: { input: z.object({ treeOwner: z.string().min(1) }).nullable(), output: soloStateViewSchema },
 });
 
 export default function plugin(bb: BbPluginApi) {
@@ -114,6 +117,7 @@ export default function plugin(bb: BbPluginApi) {
     const availableGroups = groups ?? (await listAvailableGroups(resolvedPrefs.organizationMode));
     return {
       active: stored.active || stored.savedHiddenGroups !== null,
+      treeOwner: stored.treeOwner ?? null,
       soloThreads: stored.soloThreads,
       lastSoloThreads: stored.lastSoloThreads,
       organizationMode: resolvedPrefs.organizationMode,
@@ -135,6 +139,9 @@ export default function plugin(bb: BbPluginApi) {
 
     setSolo: input => serialize(async () => {
       const [stored, prefs] = await Promise.all([readStored(), readThreadListPrefs()]);
+      if (!canReplaceSolo(stored, input.treeOwner, input.previousTreeOwner)) {
+        throw new Error('Сначала выйди из текущего Solo.');
+      }
       const availableGroups = await listAvailableGroups(prefs.organizationMode);
       const availableKeys = availableGroups.map(g => g.key);
       const availableSet = new Set(availableKeys);
@@ -154,9 +161,10 @@ export default function plugin(bb: BbPluginApi) {
 
       const nextStored: StoredSoloState = {
         active: true,
+        treeOwner: input.treeOwner ?? null,
         soloThreads,
         savedHiddenGroups: baseline,
-        lastSoloThreads: soloThreads,
+        lastSoloThreads: input.treeOwner ? stored.lastSoloThreads : soloThreads,
       };
       await bb.storage.kv.set(storageKey, nextStored);
       notifyChanged();
@@ -164,8 +172,9 @@ export default function plugin(bb: BbPluginApi) {
       return buildView(nextStored, { organizationMode: prefs.organizationMode, hiddenGroups: nextHidden }, availableGroups);
     }),
 
-    stopSolo: () => serialize(async () => {
+    stopSolo: input => serialize(async () => {
       const [stored, prefs] = await Promise.all([readStored(), readThreadListPrefs()]);
+      if (input && input.treeOwner !== stored.treeOwner) throw new Error("Фокус уже изменился.");
       const restoredHidden = computeRestoredHiddenGroups(stored, prefs.hiddenGroups);
       if (stored.active || stored.savedHiddenGroups !== null) {
         await writeHiddenGroups(restoredHidden);

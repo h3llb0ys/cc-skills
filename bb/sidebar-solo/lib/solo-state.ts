@@ -23,6 +23,7 @@ export type GroupItem = z.infer<typeof groupItemSchema>;
 
 export const storedSoloStateSchema = z.object({
   active: z.boolean(),
+  treeOwner: z.string().max(512).nullable().optional(),
   soloThreads: z.array(threadIdSchema).max(2000).default([]),
   savedHiddenGroups: z.array(groupKeySchema).max(10000).nullable(),
   lastSoloThreads: z.array(threadIdSchema).max(2000).default([]),
@@ -32,6 +33,7 @@ export type StoredSoloState = z.infer<typeof storedSoloStateSchema>;
 
 export const soloStateViewSchema = z.object({
   active: z.boolean(),
+  treeOwner: z.string().max(512).nullable().optional(),
   soloThreads: z.array(threadIdSchema),
   lastSoloThreads: z.array(threadIdSchema),
   organizationMode: z.string(),
@@ -94,6 +96,7 @@ export function decodeStoredState(raw: unknown): StoredSoloState {
   if (!parsed.success) return { ...emptyStoredState };
   return {
     active: parsed.data.active,
+    ...(parsed.data.treeOwner ? { treeOwner: parsed.data.treeOwner } : {}),
     soloThreads: uniqueKeys(parsed.data.soloThreads),
     savedHiddenGroups: parsed.data.savedHiddenGroups ? uniqueKeys(parsed.data.savedHiddenGroups) : null,
     lastSoloThreads: uniqueKeys(parsed.data.lastSoloThreads),
@@ -204,4 +207,32 @@ export function resolveKeepGroupsForThreads(
     if (groupKey) groups.push(groupKey);
   }
   return uniqueKeys(groups);
+}
+
+export function withDescendants(roots: readonly string[], parents: ReadonlyMap<string, string | null>) {
+  const children = new Map<string, string[]>();
+  for (const [id, parent] of parents) {
+    if (!parent) continue;
+    const list = children.get(parent) ?? [];
+    list.push(id);
+    children.set(parent, list);
+  }
+  const visible = new Set(roots);
+  for (const id of visible) {
+    for (const child of children.get(id) ?? []) visible.add(child);
+  }
+  return [...visible];
+}
+
+export function visibleSoloThreads(state: Pick<SoloStateView, 'active' | 'soloThreads' | 'treeOwner'> | null | undefined, index: SidebarThreadIndex) {
+  if (!state?.active) return [];
+  const ids = state.treeOwner ? withDescendants(state.soloThreads, index.parentOfThread) : state.soloThreads;
+  return ids.filter(id => index.groupOfThread.has(id));
+}
+
+export function canReplaceSolo(state: StoredSoloState, owner?: string, previous?: string) {
+  if (previous && state.treeOwner !== previous) return false;
+  if (!state.active && state.savedHiddenGroups === null) return true;
+  if ((state.treeOwner ?? null) === (owner ?? null)) return true;
+  return Boolean(previous && owner && previous.includes('/') && owner.startsWith(previous.split('/')[0] + '/'));
 }

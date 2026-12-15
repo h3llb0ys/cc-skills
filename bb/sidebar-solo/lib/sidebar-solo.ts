@@ -1,5 +1,6 @@
 import {
   groupKeySchema,
+  visibleSoloThreads,
   pickState,
   resolveKeepGroupsForThreads,
   type PickState,
@@ -216,8 +217,7 @@ export function mountSidebarSolo(doc: Document) {
   }
 
   function liveSoloThreads(): string[] {
-    const raw = state?.active ? state.soloThreads : [];
-    return raw.filter(id => threadIndex.groupOfThread.has(id));
+    return visibleSoloThreads(state, threadIndex);
   }
 
   function submitSoloThreads(threadIds: readonly string[]): boolean {
@@ -286,7 +286,7 @@ export function mountSidebarSolo(doc: Document) {
 
     const label = doc.createElement('span');
     label.className = 'bb-solo-banner-label';
-    label.textContent = picking ? 'Выбор Solo' : 'Soloing';
+    label.textContent = picking ? 'Выбор Solo' : state?.treeOwner ? 'Solo · ' + state.treeOwner.split('/').pop() : 'Soloing';
 
     const counter = doc.createElement('span');
     counter.className = 'bb-solo-banner-count';
@@ -302,8 +302,8 @@ export function mountSidebarSolo(doc: Document) {
         createButton(doc, 'Отмена', 'bb-solo-btn', busy, cancelPicking),
       );
     } else {
+      if (!state?.treeOwner) actions.append(createButton(doc, 'Настроить', 'bb-solo-btn', busy, enterPicking));
       actions.append(
-        createButton(doc, 'Настроить', 'bb-solo-btn', busy, enterPicking),
         createButton(doc, 'Stop Soloing', 'bb-solo-btn', busy, () => dispatchAction({ type: 'stopSolo' })),
       );
     }
@@ -380,7 +380,7 @@ export function mountSidebarSolo(doc: Document) {
     const showInlinePicker = picking && Boolean(state?.active) && (state?.availableGroups.length ?? 0) > 0;
     const pickedSig = showInlinePicker ? [...picked].sort().join(',') : '';
     const groupsSig = showInlinePicker ? (state?.availableGroups.map(g => g.key).join(',') ?? '') : '';
-    const nextKey = `${picking}|${Boolean(state?.active)}|${count}|${total}|${busy}|${pickedSig}|${groupsSig}`;
+    const nextKey = `${state?.treeOwner}|${picking}|${Boolean(state?.active)}|${count}|${total}|${busy}|${pickedSig}|${groupsSig}`;
 
     if (nextKey !== lastBannerKey) {
       const focusedKey =
@@ -566,7 +566,7 @@ export function mountSidebarSolo(doc: Document) {
 
   function renderContextMenu(sidebar: HTMLElement) {
     for (const item of menuItems) if (!item.isConnected) menuItems.delete(item);
-    if (!activeMenu?.trigger.isConnected) return;
+    if (state?.treeOwner || !activeMenu?.trigger.isConnected) return;
 
     const menuId = activeMenu.trigger.getAttribute('aria-controls');
     const menu = menuId ? doc.getElementById(menuId) : null;
@@ -661,7 +661,7 @@ export function mountSidebarSolo(doc: Document) {
     const active = picking || Boolean(state?.active);
     triggerBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
     triggerBtn.dataset.soloActive = active ? 'true' : 'false';
-    triggerBtn.disabled = busy;
+    triggerBtn.disabled = busy || !!state?.treeOwner;
     if (triggerBtn.parentElement !== header) header.append(triggerBtn);
 
     renderBanner(sidebar);
@@ -805,6 +805,12 @@ export function mountSidebarSolo(doc: Document) {
   return {
     update(next: SoloStateView | null, index: SidebarThreadIndex = emptyIndex, isBusy = false) {
       state = next;
+      if (state?.treeOwner) {
+        picking = false;
+        picked.clear();
+        for (const item of menuItems) item.remove();
+        menuItems.clear();
+      }
       threadIndex = index;
       busy = isBusy;
       refresh();

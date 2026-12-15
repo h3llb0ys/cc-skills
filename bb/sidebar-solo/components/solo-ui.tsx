@@ -7,6 +7,7 @@ import {
 } from '@get-bb/plugin-sdk/app';
 import { rpcContract } from '../server';
 import {
+  visibleSoloThreads,
   buildSidebarThreadIndex,
   pickState,
   resolveKeepGroupsForThreads,
@@ -175,7 +176,9 @@ export function SoloSettings() {
     );
   }
 
-  const activeSoloCount = data.soloThreads.filter(id => threadIndex.groupOfThread.has(id)).length;
+  const activeThreads = visibleSoloThreads(data, threadIndex);
+  const displaySelection = data.treeOwner ? activeThreads : selected;
+  const activeSoloCount = activeThreads.length;
   const resumableLast = data.lastSoloThreads.filter(id => threadIndex.groupOfThread.has(id));
   const resumableKeepGroups = resolveKeepGroupsForThreads(resumableLast, threadIndex);
   const selectedKeepGroups = resolveKeepGroupsForThreads(selected, threadIndex);
@@ -220,11 +223,12 @@ export function SoloSettings() {
         </div>
       </div>
 
+      {data.treeOwner && <div>Фокус задачи {data.treeOwner.split('/').pop()} · Для ручного выбора выйди из Solo.</div>}
       <div className="bb-solo-settings-list">
         {data.availableGroups.map(group => {
           const groupThreads = threadIndex.byGroup.get(group.key) ?? [];
           if (groupThreads.length === 0) return null;
-          const pickedCount = groupThreads.filter(t => selected.includes(t.id)).length;
+          const pickedCount = groupThreads.filter(t => displaySelection.includes(t.id)).length;
           const gState = pickState(pickedCount, groupThreads.length);
           return (
             <div key={group.key} className="bb-solo-settings-group">
@@ -232,7 +236,7 @@ export function SoloSettings() {
                 type="button"
                 className="bb-solo-settings-row bb-solo-settings-group-row"
                 aria-pressed={gState === 'all'}
-                disabled={busy}
+                disabled={busy || !!data.treeOwner}
                 onClick={() => toggleGroup(group.key)}
               >
                 <span className="bb-solo-settings-dot" data-state={gState}>
@@ -242,14 +246,14 @@ export function SoloSettings() {
                 <span className="bb-solo-settings-kind">{pickedCount}/{groupThreads.length}</span>
               </button>
               {groupThreads.map(thread => {
-                const tState: PickState = selected.includes(thread.id) ? 'all' : 'none';
+                const tState: PickState = displaySelection.includes(thread.id) ? 'all' : 'none';
                 return (
                   <button
                     key={thread.id}
                     type="button"
                     className="bb-solo-settings-row bb-solo-settings-thread-row"
                     aria-pressed={tState === 'all'}
-                    disabled={busy}
+                    disabled={busy || !!data.treeOwner}
                     onClick={() => toggleThread(thread.id)}
                   >
                     <span className="bb-solo-settings-dot" data-state={tState}>
@@ -268,14 +272,14 @@ export function SoloSettings() {
         <button
           type="button"
           className="bb-solo-btn bb-solo-btn-primary"
-          disabled={busy || selected.length === 0 || selectedKeepGroups.length === 0}
+          disabled={busy || !!data.treeOwner || selected.length === 0 || selectedKeepGroups.length === 0}
           onClick={() =>
             void runAction(
               () => rpc.call('setSolo', { threadIds: selected, keepGroups: selectedKeepGroups }),
               'Не удалось включить Solo',
             )}
         >
-          Применить Solo ({selected.length})
+          Применить Solo ({displaySelection.length})
         </button>
       </div>
 

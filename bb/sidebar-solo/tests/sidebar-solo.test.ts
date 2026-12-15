@@ -184,3 +184,22 @@ test('inserts Solo menu item on both section heading and thread row without brea
 
   controller.dispose();
 });
+
+test('task focus disables manual picking even if the picker was open when focus arrived', () => {
+  const dom = createSidebarDom();
+  const doc = dom.window.document;
+  const controller = mountSidebarSolo(doc);
+  controller.update(inactiveState, sampleIndex);
+  const trigger = doc.querySelector<HTMLButtonElement>('[data-sidebar-solo-trigger]')!;
+  trigger.click();
+  controller.update({ ...inactiveState, active: true, soloThreads: ['t1'], treeOwner: 'scope/project/DEV-1' }, sampleIndex);
+  assert.equal(trigger.disabled, true);
+  trigger.click();
+  const banner = doc.querySelector('[data-sidebar-solo-banner]')!;
+  assert.match(banner.textContent ?? '', /DEV-1/);
+  assert.doesNotMatch(banner.textContent ?? '', /Настроить|Готово/);
+  assert.match(banner.textContent ?? '', /Stop Soloing/);
+  controller.update(inactiveState, sampleIndex);
+  assert.equal(trigger.disabled, false);
+  controller.dispose();
+});

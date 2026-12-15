@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSidebarThreadIndex,
+  canReplaceSolo,
+  visibleSoloThreads,
   computeRestoredHiddenGroups,
   computeSoloHiddenGroups,
   decodeStoredState,
@@ -81,4 +83,36 @@ test('groupKeySchema rejects empty prefix ids and accepts valid keys', () => {
   assert.equal(groupKeySchema.safeParse('threads').success, true);
   assert.equal(groupKeySchema.safeParse('section:sec_1').success, true);
   assert.equal(groupKeySchema.safeParse('machine:no-machine').success, true);
+});
+
+test('tree focus follows new descendants, never siblings or loops', async () => {
+  const { withDescendants } = await import('../lib/solo-state');
+  const parents = new Map([['root','parent'],['sibling','parent'],['child','root']]);
+  assert.deepEqual(withDescendants(['root'],parents),['root','child']);
+  parents.set('new','child');
+  parents.set('root','new');
+  assert.deepEqual(withDescendants(['root','child'],parents),['root','child','new']);
+});
+
+test('task focus survives reopening and keeps the previous manual selection', () => {
+  const snapshot = {
+    active: true,
+    treeOwner: 'scope/project/DEV-1',
+    soloThreads: ['thr_root'],
+    lastSoloThreads: ['thr_manual'],
+    savedHiddenGroups: ['section:archive'],
+  };
+  assert.deepEqual(decodeStoredState(snapshot), snapshot);
+});
+
+test('task focus counts children and only switches with a matching owner in the same scope', () => {
+  const index = buildSidebarThreadIndex(sampleThreads, 'chronological');
+  const state = { ...emptyStoredState, active: true, soloThreads: ['t1'], treeOwner: 'scope/project/A' };
+  assert.deepEqual(visibleSoloThreads(state, index), ['t1', 't2']);
+  assert.deepEqual(visibleSoloThreads({ ...state, treeOwner: null }, index), ['t1']);
+  assert.equal(canReplaceSolo(state), false);
+  assert.equal(canReplaceSolo(state, 'scope/project/B', 'scope/project/C'), false);
+  assert.equal(canReplaceSolo(state, 'other/project/B', state.treeOwner), false);
+  assert.equal(canReplaceSolo(state, 'scope/project/B', state.treeOwner), true);
+  assert.equal(canReplaceSolo({ ...state, treeOwner: null }, state.treeOwner), false);
 });
