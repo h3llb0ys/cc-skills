@@ -2,7 +2,7 @@ import { jiraDetail, jiraLinks, jiraKey, matchesJira, type JiraIssue } from "./t
 import { randomUUID } from "node:crypto";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { isAbsolute, join } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
 import {
   hasWork,
   taskInput,
@@ -16,7 +16,7 @@ import { closedMarker, digest, document, readTasks } from "./tasks";
 
 type Settings = { project?: string; companionRoot: string };
 type Serialize = <T>(key: string, work: () => Promise<T>) => Promise<T>;
-type State = Pick<BoardData, "bindings" | "detached" | "account" | "results" | "resultThread"> & { job?: Job };
+type State = Pick<BoardData, "bindings" | "detached" | "account" | "results" | "resultThread" | "retry"> & { job?: Job };
 type Context = { scope: string; project: string; root: string };
 
 function stillRunning(thread: { status: string; queuedWork?: string | null; hasPendingInteraction?: boolean }) {
@@ -90,6 +90,7 @@ export function taskService(
       closing: state.job?.items.map(i => i.id) ?? [],
       results: state.results,
       resultThread: state.resultThread,
+      retry: state.retry && available(tasks, state.retry).length === state.retry.length ? state.retry : undefined,
       threads: (found ?? []).map(t => ({
         id: t.id,
         displayTitle: t.title || t.titleFallback || t.id,
@@ -142,6 +143,7 @@ export function taskService(
     for (const result of checked) if (result.closed) forget(state, result.id);
     state.results = checked.map(result => result.message);
     state.resultThread = job.threadId;
+    if (!job.issued) state.retry = job.items;
     delete state.job;
     await save(c, state);
     return checked;
@@ -203,6 +205,7 @@ export function taskService(
     };
     state.job = job;
     state.results = [];
+    delete state.retry;
     await save(c, state);
     try {
       await destination(c, input, true);
@@ -272,17 +275,40 @@ export function taskService(
     return { status };
   }
 
+  function execute(input: TaskInput, { threadId, projectId, signal }: PluginCliContext) {
+    return locked(async () => {
+      if (!threadId || !projectId) throw Error("Запусти команду из треда BB в проекте Companion");
+      if (signal?.aborted) throw Error("Отменено");
+      return JSON.stringify(await handle(input, threadId, projectId));
+    });
+  }
   bb.agents.registerTool({
     name: "companion_task",
     parameters: taskInput,
     description:
       "For explicitly undertaken Companion tasks only. Before editing call context, use its root and scope. After saving Work files call sync with scope, project (Work heading) and key. Never sync for a mention or read-only request. begin_close and finish_close only for a matching Companion job.",
-    execute: (input, ctx) =>
-      locked(async () => {
-        if (ctx.signal?.aborted) throw Error("Отменено");
-        return JSON.stringify(await handle(input, ctx.threadId, ctx.projectId));
-      }),
+    execute,
   });
+  bb.cli.register(defineCli({
+    name: "companion",
+    summary: "Работа с задачами Companion из текущего треда BB",
+    commands: {
+      task: cliCommand({
+        summary: "Вызвать companion_task, если инструмент отсутствует в сессии",
+        options: {
+          input: { type: "string", required: true, stdin: true, description: "JSON с action и параметрами companion_task" },
+        },
+        async run({ options }, ctx) {
+          const input = taskInput.strict().parse(JSON.parse(options.input));
+          if (!ctx.threadId) throw Error("Команда доступна только из треда BB");
+          const thread = await threads.get({ threadId: ctx.threadId, signal: ctx.signal });
+          if (thread.archivedAt || thread.deletedAt || (ctx.projectId && ctx.projectId !== thread.projectId))
+            throw Error("Тред недоступен или принадлежит другому проекту");
+          return { exitCode: 0, stdout: await execute(input, { ...ctx, projectId: thread.projectId }) };
+        },
+      }),
+    },
+  }));
   const pluginSettings = (pluginId: string) => bb.sdk.plugins.getSettings({ pluginId }).catch(() => null);
   async function jiraInstance() {
     const base = (await pluginSettings("jira-boards"))?.values.baseUrl;

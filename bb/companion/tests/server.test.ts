@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginCliContext, PluginCliRegistration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { BoardData, BoardAction, CloseRequest } from "../task-contract";
 import plugin from "../server";
@@ -43,12 +43,14 @@ async function harness(providerId = "claude") {
     rules_get(args: { keys: string[] }): Promise<Record<string, z.infer<typeof ruleStatus> | null>>;
   };
   let taskTool!: typeof tool;
+  let cli!: PluginCliRegistration;
   let tool!: { execute(args: object, context: object): Promise<string | { isError: boolean }> };
   const invalidated: string[][] = [];
   let onSend: (() => void) | undefined;
   let onStoreJob: (() => void) | undefined;
   const api = {
     pluginId: "companion",
+    cli: { register(command: PluginCliRegistration) { cli = command; } },
     providers: {
       experimental_contributeEnv(id: string, resolve: typeof resolveEnv) {
         assert.equal(id, "codex");
@@ -140,6 +142,12 @@ async function harness(providerId = "claude") {
     hosts: api.sdk.hosts,
     change: (input: BoardAction) => operations.tasks_action(input),
     sendClose: (input: CloseRequest) => operations.tasks_close(input),
+    cli: async (input: object, ctx: PluginCliContext = { threadId: thread.id, projectId: thread.projectId }) => {
+      assert.equal(cli.name, "companion");
+      const result = await cli.run(["task", "--input", JSON.stringify(input)], ctx);
+      if (result.exitCode !== 0) throw Error(result.stderr);
+      return JSON.parse(result.stdout!);
+    },
     task: async (input: object, id = thread.id) => {
       const out = await taskTool.execute(input, { threadId: id, projectId: thread.projectId });
       if (typeof out !== "string") throw Error("Rejected");
@@ -534,6 +542,68 @@ test("one dispatch, one executor and evidence for each closed task", async t => 
   await h.task(finish);
   assert.match((await h.tasks()).results[0], /закрыта/);
   await assert.rejects(h.task(finish));
+});
+
+test("an old session can claim and finish the board job by CLI exactly once", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const threadId = h.thread.id;
+  assert.deepEqual(await h.cli({ action: "context" }, { threadId }), await h.task({ action: "context" }));
+  await h.sendClose({ scope, threadId, items });
+  const message = h.tries[0].input[0];
+  assert.ok(message.type === "text");
+  const begin = JSON.parse(message.text.match(/bb companion task --input '([^']+)'/)![1]);
+  assert.deepEqual(begin, { action: "begin_close", jobId: h.jobId() });
+  assert.match(message.text, /bb companion task --input-stdin/);
+  await assert.rejects(h.cli(begin, {}));
+  await assert.rejects(h.cli(begin, { threadId, projectId: "elsewhere" }));
+  await assert.rejects(h.cli(begin, { threadId: "other" }));
+  await assert.rejects(h.cli({ ...begin, threadId }));
+  await assert.rejects(h.cli({ ...begin, jobId: "not-an-id" }));
+  const batch = await h.cli(begin);
+  assert.equal(batch.root, h.config.companionRoot);
+  assert.equal(batch.items[0].id, "api/A");
+  await assert.rejects(h.task(begin));
+  const finish = { action: "finish_close", jobId: begin.jobId, results: [{ id: "api/A", closed: true, note: "ok" }] };
+  await assert.rejects(h.cli({ ...finish, results: [] }));
+  await assert.rejects(h.cli(finish, { threadId: "other" }));
+  writeFileSync(file, "# A\nЗакрыта в Companion: 2026-12-16");
+  writeFileSync(index, "## api\n");
+  assert.equal((await h.cli(finish))[0].closed, true);
+  await assert.rejects(h.cli(finish));
+  assert.equal((await h.tasks()).retry, undefined);
+});
+
+test("CLI cannot reclaim a tool job or close it without file evidence", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  await h.sendClose({ scope, threadId: h.thread.id, items });
+  const jobId = h.jobId();
+  const begin = { action: "begin_close", jobId };
+  await h.task(begin);
+  await assert.rejects(h.cli(begin));
+  const checked = await h.cli({ action: "finish_close", jobId, results: [{ id: "api/A", closed: true, note: "" }] });
+  assert.equal(checked[0].closed, false);
+  assert.equal((await h.tasks()).retry, undefined);
+});
+
+test("only unclaimed, unchanged batches can be selected again, never resent automatically", async t => {
+  const { h, file } = await taskFixture(t);
+  const { scope, tasks: items } = await h.tasks();
+  const request = { scope, threadId: h.thread.id, items: items.map(({ id, version }) => ({ id, version })) };
+  await h.sendClose(request);
+  const old = h.jobId();
+  await h.idle();
+  const result = await h.tasks();
+  assert.match(result.results[0], /не получил список задач/);
+  assert.deepEqual(result.retry, request.items);
+  assert.equal(h.tries.length, 1);
+  await h.sendClose(request);
+  assert.equal((await h.tasks()).retry, undefined);
+  await assert.rejects(h.cli({ action: "begin_close", jobId: old }));
+  await h.idle();
+  writeFileSync(file, "# Изменённая задача");
+  assert.equal((await h.tasks()).retry, undefined);
 });
 
 test("reject changed version, active child and busy destination before dispatch", async t => {

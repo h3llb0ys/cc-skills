@@ -60,6 +60,7 @@ export const data = z.object({
   closing: strings,
   results: strings,
   resultThread: z.string(),
+  retry: z.array(selected).optional(),
   threads: z.array(fallback),
 });
 export type BoardAction = z.infer<typeof change>;

@@ -292,6 +292,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
   };
   const picking = rows.find(r => r.task.id === picker);
   const status = data.results.join("\n");
+  const retry = data.retry;
   return (
     <div
       ref={list}
@@ -412,6 +413,18 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
       {status && !hiddenResults.includes(status) && (
         <div className="cb-notice" role="status">
           {status}
+          {!!retry?.length && !chosen.length && (
+            <button
+              disabled={busy}
+              title="Восстановить выбор и проверить адресата перед отправкой"
+              onClick={() => {
+                update({ filter: 0, query: "", collapsed: [] });
+                select(retry.map(item => item.id));
+              }}
+            >
+              Выбрать повторно
+            </button>
+          )}
           <ToolButton
             icon={MessageSquareText}
             label="Открыть тред с результатом"
