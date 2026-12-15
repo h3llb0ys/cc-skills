@@ -90,7 +90,7 @@ export function taskService(
       closing: state.job?.items.map(i => i.id) ?? [],
       results: state.results,
       resultThread: state.resultThread,
-      retry: state.retry && available(tasks, state.retry).length === state.retry.length ? state.retry : undefined,
+      ...(state.retry && available(tasks, state.retry).length === state.retry.length ? { retry: state.retry } : {}),
       threads: (found ?? []).map(t => ({
         id: t.id,
         displayTitle: t.title || t.titleFallback || t.id,

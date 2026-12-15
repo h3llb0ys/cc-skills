@@ -136,7 +136,12 @@ async function harness(providerId = "claude") {
     env: (projectId: string | null, threadId: string | null = thread.id) =>
       resolveEnv({ threadId, projectId, hostId: "host" }),
     tools: (id: string) => agentConfig({ project: { id } }).tools,
-    tasks: () => operations.tasks_get(null),
+    tasks: async () => {
+      const board = await operations.tasks_get(null);
+      // BB rejects non-JSON values even for optional RPC fields.
+      assert.deepEqual(board, JSON.parse(JSON.stringify(board)));
+      return board;
+    },
     operations,
     plugins: api.sdk.plugins,
     hosts: api.sdk.hosts,
