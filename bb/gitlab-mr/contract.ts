@@ -71,6 +71,12 @@ export const rpc = defineRpcContract({
     input: z.object({ keys: z.array(threadId) }), output: z.record(threadId, snapshot),
     keyTags: id => [snapshotTag(id)],
   },
+  refreshLinks: {
+    input: z.object({ threadIds: z.array(threadId).min(1).max(50) }), output: z.null(),
+  },
+  watchLinks: {
+    input: z.object({ keys: z.array(threadId) }), output: z.record(threadId, z.literal(true)),
+  },
   watch: {
     input: keys, output: z.record(threadId, z.literal(true)),
   },

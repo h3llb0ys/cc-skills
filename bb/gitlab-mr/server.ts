@@ -160,13 +160,9 @@ export default function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function refresh(threadId: string, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const thread = await bb.sdk.threads.get({ threadId, signal });
-    const hosts = hostList((await settings.get()).gitlabHosts);
-    lastHostsKey = [...hosts].sort().join('\0');
+  function connectionCheck() {
     const connections = new Map<string, Promise<boolean>>();
-    function connected(hostId: string) {
+    return (hostId: string) => {
       const current = connections.get(hostId);
       if (current) return current;
       const lookup = bb.sdk.hosts.get({ hostId }).then(
@@ -175,7 +171,15 @@ export default function plugin(bb: BbPluginApi) {
       );
       connections.set(hostId, lookup);
       return lookup;
-    }
+    };
+  }
+
+  async function refresh(threadId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const thread = await bb.sdk.threads.get({ threadId, signal });
+    const hosts = hostList((await settings.get()).gitlabHosts);
+    lastHostsKey = [...hosts].sort().join('\0');
+    const connected = connectionCheck();
 
     let discovered: {
       active: Snapshot['active'];
@@ -212,7 +216,7 @@ export default function plugin(bb: BbPluginApi) {
     }
 
     signal.throwIfAborted();
-    const linksToRefresh = await transact(threadId, async () => {
+    await transact(threadId, async () => {
       signal.throwIfAborted();
       const current = await read(threadId);
       const next: Snapshot = {
@@ -245,47 +249,44 @@ export default function plugin(bb: BbPluginApi) {
       }
       signal.throwIfAborted();
       await save(threadId, next, current);
-      return next.links;
+      await updateLinks(threadId, next, signal, connected);
     });
+  }
 
-    const refreshedEntries = await mapConcurrent(linksToRefresh, DETAILS_CONCURRENCY, async link => {
+  // Read and apply in the same per-thread queue as discovery and manual selection.
+  function refreshLinks(threadId: string, signal: AbortSignal, connected = connectionCheck()) {
+    return transact(threadId, async () => {
+      signal.throwIfAborted();
+      await updateLinks(threadId, await read(threadId), signal, connected);
+    });
+  }
+
+  async function updateLinks(threadId: string, current: Snapshot, signal: AbortSignal, connected: ReturnType<typeof connectionCheck>) {
+    if (!current.links.length) return;
+    const hosts = hostList((await settings.get()).gitlabHosts);
+    lastHostsKey = hosts.sort().join('\0');
+    const refreshed = await mapConcurrent(current.links, DETAILS_CONCURRENCY, async link => {
       signal.throwIfAborted();
       try {
-        const currentHosts = hostList((await settings.get()).gitlabHosts);
-        signal.throwIfAborted();
-        if (!currentHosts.includes(link.hostname) || !await connected(link.hostId)) {
-          return { key: mrKey(link), link: { ...link, stale: true } };
+        const { hostname, project, projectId, iid, hostId } = link;
+        if (hosts.includes(hostname) && await connected(hostId)) {
+          const mr = { hostname, project, projectId, iid };
+          const details = await host.call('details', { mr }, { hostId, signal });
+          return { ...details, hostId, stale: false };
         }
-        const mr = { hostname: link.hostname, project: link.project, projectId: link.projectId, iid: link.iid };
-        const current = await host.call('details', { mr }, { hostId: link.hostId, signal });
-        const afterHosts = hostList((await settings.get()).gitlabHosts);
-        if (!afterHosts.includes(link.hostname) || !afterHosts.includes(current.hostname)) {
-          return { key: mrKey(link), link: { ...link, stale: true } };
-        }
-        return { key: mrKey(link), link: { ...current, hostId: link.hostId, stale: false } };
       } catch (error) {
         if (signal.aborted) throw error;
         bb.log.warn(`GitLab details failed (${errorCategory(error)}) for ${mrKey(link)}.`);
-        return { key: mrKey(link), link: { ...link, stale: true } };
       }
+      return { ...link, stale: true };
     });
 
+    const allowed = hostList((await settings.get()).gitlabHosts);
     signal.throwIfAborted();
-    const byKey = new Map(refreshedEntries.map(entry => [entry.key, entry.link]));
-    await transact(threadId, async () => {
-      signal.throwIfAborted();
-      const latestHosts = hostList((await settings.get()).gitlabHosts);
-      const current = await read(threadId);
-      signal.throwIfAborted();
-      const mergedLinks = current.links.map(link => {
-        const updated = byKey.get(mrKey(link));
-        if (!updated) return link;
-        if (!latestHosts.includes(updated.hostname)) return { ...link, stale: true };
-        return updated;
-      });
-      await save(threadId, { ...current, links: mergedLinks }, current);
-    });
-    if (linksToRefresh.some(link => link.headPipeline)) bb.rpc.experimental_invalidate([pipelineTag(threadId)]);
+    const links = refreshed.map((link, i) => allowed.includes(link.hostname) && allowed.includes(current.links[i].hostname)
+      ? link : { ...current.links[i], stale: true });
+    await save(threadId, { ...current, links }, current);
+    if (links.some(link => link.headPipeline)) bb.rpc.experimental_invalidate([pipelineTag(threadId)]);
   }
 
   async function resolvePipeline({ threadId, key, pipelineId }: PipelineRequest, rpcSignal: AbortSignal) {
@@ -315,6 +316,16 @@ export default function plugin(bb: BbPluginApi) {
       }
       return Object.fromEntries(keys.map(threadId => [threadId, byThread.get(threadId) ?? empty()]));
     },
+    async refreshLinks({ threadIds }, { experimental_signal }) {
+      const signal = AbortSignal.any([experimental_signal, hostsChanged.signal]);
+      const connected = connectionCheck();
+      for (const id of new Set(threadIds)) {
+        signal.throwIfAborted();
+        await refreshLinks(id, signal, connected);
+      }
+      return null;
+    },
+    watchLinks: ({ keys }) => Object.fromEntries(keys.map(threadId => [threadId, true as const])),
     watch: ({ keys }) => Object.fromEntries(keys.map(threadId => [threadId, true as const])),
     async pipelineStages(input, { experimental_signal: signal }) {
       const { args, options } = await resolvePipeline(input, signal);
@@ -354,14 +365,19 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.rpc.experimental_whileWatched('watch', async (watchRead, signal) => {
-    if (!('key' in watchRead) || !/^thr_[a-zA-Z0-9_-]+$/.test(watchRead.key)) return;
-    const threadId = watchRead.key;
+  for (const method of ['watch', 'watchLinks'] as const) {
+    bb.rpc.experimental_whileWatched(method, async (read, signal) => {
+      if ('key' in read) await watch(read.key, signal, method === 'watch' ? refresh : refreshLinks);
+    });
+  }
+
+  async function watch(threadId: string, signal: AbortSignal, update: typeof refresh) {
+    if (!/^thr_[a-zA-Z0-9_-]+$/.test(threadId)) return;
     while (!signal.aborted) {
       const hostsSignal = hostsChanged.signal;
       const runSignal = AbortSignal.any([signal, hostsSignal]);
       try {
-        await refresh(threadId, runSignal);
+        await update(threadId, runSignal);
       } catch (error) {
         if (hostsSignal.aborted && !signal.aborted) continue;
         if (!signal.aborted) bb.log.warn(`Не удалось обновить MR открытого треда (${errorCategory(error)}).`);
@@ -382,5 +398,5 @@ export default function plugin(bb: BbPluginApi) {
         }
       }
     }
-  });
+  }
 }

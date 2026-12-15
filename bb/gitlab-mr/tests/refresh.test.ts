@@ -23,10 +23,12 @@ function fixture() {
   let metadataWrites = 0;
   let discoveryReads = 0;
   let detailReads = 0;
+  let refreshLinks!: (input: { threadIds: string[] }, context: { experimental_signal: AbortSignal }) => Promise<null>;
   let readSnapshots!: (input: { keys: string[] }) => Promise<Record<string, Snapshot>>;
   const batches: string[][] = [];
   let select!: (input: { threadId: string; key: string }, context: { experimental_signal: AbortSignal }) => Promise<boolean>;
   let watch!: (read: { key: string }, signal: AbortSignal) => Promise<void>;
+  let watchLinks!: typeof watch;
   let minutes = 0;
   let gitlabHosts = repo.hostname;
   let settingsChanged!: () => void;
@@ -40,15 +42,16 @@ function fixture() {
     details,
     current: () => value,
     metadataWrites: () => metadataWrites,
+    refreshLinks: () => refreshLinks({ threadIds: [threadId, threadId] }, { experimental_signal: new AbortController().signal }),
     snapshot: (keys: string[]) => readSnapshots({ keys }),
     batches,
     requests: () => [discoveryReads, detailReads],
     choose: (mr: MergeRequest) => select({ threadId, key: mrKey(mr) }, { experimental_signal: new AbortController().signal }),
     interval: (value: number) => { minutes = value; settingsChanged(); },
     setHosts: (value: string) => { gitlabHosts = value; },
-    enter: () => {
+    enter: (linksOnly = false) => {
       const controller = new AbortController();
-      const done = watch({ key: threadId }, controller.signal);
+      const done = (linksOnly ? watchLinks : watch)({ key: threadId }, controller.signal);
       return async () => { controller.abort(); await done; };
     },
   };
@@ -99,11 +102,15 @@ function fixture() {
       hosts: { get: async () => ({ status: 'connected', lifecycle: { phase: 'active' } }) },
     },
     rpc: {
-      register: (_contract: unknown, handlers: { choose: typeof select; snapshot: typeof readSnapshots }) => {
+      register: (_contract: unknown, handlers: { refreshLinks: typeof refreshLinks; choose: typeof select; snapshot: typeof readSnapshots }) => {
+        refreshLinks = handlers.refreshLinks;
         select = handlers.choose;
         readSnapshots = handlers.snapshot;
       },
-      experimental_whileWatched: (_name: string, handler: typeof watch) => { watch = handler; },
+      experimental_whileWatched: (name: string, handler: typeof watch) => {
+        if (name === 'watchLinks') watchLinks = handler;
+        else watch = handler;
+      },
       experimental_invalidate: () => {},
     },
     log: { warn: () => {} },
@@ -354,4 +361,52 @@ test('validates registered RPC contract inputs and outputs', async () => {
   assert.deepEqual(result.thr_one.links, []);
   assert.throws(() => rpc.snapshot.input.parse({ keys: ['bad-id'] }));
   assert.throws(() => rpc.choose.input.parse({ threadId: 'bad-id', key: 'x' }));
+});
+
+test('manual refresh checks saved MRs once without discovering or linking a different checkout', async () => {
+  const env = fixture();
+  const leave = env.enter();
+  await eventually(() => assert.equal(env.requests()[1], 1));
+  await leave();
+  env.candidates = [second];
+  env.details.set(mrKey(first), { ...first, state: 'merged' });
+  await env.refreshLinks();
+  assert.deepEqual(env.requests(), [1, 2]);
+  assert.deepEqual(env.current()?.links.map(m => [m.iid, m.state]), [[12, 'merged']]);
+});
+
+test('board watches only saved links and does not discover a different branch', async () => {
+  const env = fixture();
+  const leave = env.enter();
+  await eventually(() => assert.equal(env.requests()[1], 1));
+  await leave();
+  env.candidates = [second];
+  env.details.set(mrKey(first), { ...first, pipeline: 'passed' });
+  const unwatch = env.enter(true);
+  try {
+    await eventually(() => assert.equal(env.current()?.links[0]?.pipeline, 'passed'));
+    assert.deepEqual(env.requests(), [1, 2]);
+  } finally {
+    await unwatch();
+  }
+});
+
+test('overlapping saved-link reads preserve the successful refresh after an earlier failure', async () => {
+  const env = fixture();
+  const leave = env.enter();
+  await eventually(() => assert.equal(env.requests()[1], 1));
+  await leave();
+  env.details.set(mrKey(first), { ...first, state: 'merged' });
+  let fail = true;
+  env.onDetails = async () => {
+    if (fail) {
+      fail = false;
+      throw new Error('offline');
+    }
+    await older;
+  };
+  const older = env.refreshLinks();
+  await Promise.all([older, env.refreshLinks()]);
+  assert.equal(env.current()?.links[0].state, 'merged');
+  assert.equal(env.current()?.links[0].stale, false);
 });
