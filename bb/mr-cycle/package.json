@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-mr-cycle",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,8 +8,8 @@
     "bbPluginSdk": ">=0.6.132"
   },
   "bb": {
-    "name": "MR cycle",
-    "description": "Shows the mr-cycle skill's stages in the thread: progress bar, stage checklist, checks and a sidebar badge.",
+    "name": "MR Cycle · Task Pipeline",
+    "description": "Run a code cycle or a full task in separate BB turns, with queued reviews, plan approval and per-stage evidence.",
     "branding": {
       "icon": "ListChecks"
     },
@@ -21,15 +21,20 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.132",
+    "@get-bb/plugin-sdk": "0.6.255",
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.2.0",
+    "cron-parser": "^5.10.7",
     "hono": "^4.13.18",
+    "jsdom": "^27.4.0",
+    "react-dom": "^19.3.1",
     "typescript": "^5.7.0",
     "vitest": "^3.2.0"
   }

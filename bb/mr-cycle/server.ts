@@ -1,14 +1,49 @@
+import { once } from "node:events";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
-import { COMMANDS, runCli } from "./cli";
+import { commands, execute } from "./commands";
+import { card, isActive, nextStops, jsonData, reportSchema, type Card, type Run } from "./pipeline";
+import { runner } from "./runner";
 import { rpcContract } from "./contract";
 import { metadataStore } from "./store";
 
 export default async function plugin(bb: BbPluginApi) {
   const store = metadataStore(bb);
+  const engine = runner(bb);
   const now = () => new Date().toISOString();
+  async function byAuthor<T>(keys: string[], pick: (r: Run) => T): Promise<Record<string, T | null>> {
+    return engine.read((rows) => {
+      const result: Record<string, T | null> = Object.fromEntries(keys.map((id) => [id, null]));
+      for (const run of rows) {
+        if (run.author && !run.stopped && result[run.author] === null) result[run.author] = pick(run);
+      }
+      return result;
+    });
+  }
 
   bb.rpc.register(rpcContract, {
+    runs: () => engine.read((rows) => rows.map(card)),
+    history: ({ id }) => engine.read((rows) => jsonData(rows.find((r) => r.id === id)?.history ?? [])),
+    by_coordinator: ({ keys }) =>
+      engine.read((rows) => {
+        const grouped = new Map(keys.map((id) => [id, [] as Card[]]));
+        const seen = new Set<string>();
+        for (const r of rows) {
+          const key = JSON.stringify([r.project, r.request.key]);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const group = grouped.get(r.coordinator);
+          if (group && r.author !== r.coordinator && (isActive(r) || nextStops(r).length)) group.push(card(r));
+        }
+        return Object.fromEntries(grouped);
+      }),
+    by_author: ({ keys }) => byAuthor(keys, card),
+    row_status: ({ keys }) =>
+      byAuthor(keys, ({ step, updated, paused, kind }) => ({ step, updated, paused, kind })),
+    launch: async ({ coordinator, request }) => card(await engine.launch(request, coordinator)),
+    change: async (input) => card(await engine.command(input)),
+    profile: () => engine.profile(),
+    save_profile: (cfg) => engine.save(cfg),
     cycle_get: ({ keys }) => store.readMany(keys),
     cycle_dismiss: ({ threadId }) =>
       store.update(threadId, (cycle) =>
@@ -18,10 +53,34 @@ export default async function plugin(bb: BbPluginApi) {
       ),
   });
 
+  bb.background.service("recover", {
+    async start(signal) {
+      await engine.recover(signal);
+      if (!signal.aborted) await once(signal, "abort");
+    },
+  });
+  bb.events.on("thread.idle", ({ thread }) => engine.idle(thread.id));
+  bb.events.on("thread.failed", ({ thread }) => engine.fail(thread.id));
+  bb.events.on("thread.archived", ({ thread }) => engine.fail(thread.id, "Тред архивирован.", true));
+  bb.events.on("thread.deleted", ({ thread }) => engine.fail(thread.id, "Тред удалён.", true));
+
+  bb.agents.registerTool({
+    name: "mr_cycle_result",
+    description:
+      "Submit one MR Cycle or Task Pipeline stage report for the assigned token. Only use when instructed by this plugin.",
+    parameters: reportSchema,
+    execute: async (result, ctx) => {
+      try {
+        return await engine.report(ctx.threadId, result);
+      } catch (error) {
+        return { isError: true, content: [{ type: "text" as const, text: String(error) }] };
+      }
+    },
+  });
   bb.cli.register({
     name: "mr-cycle",
-    summary: "Track the mr-cycle skill's stages in the current thread",
-    commands: COMMANDS,
-    run: (argv, ctx) => runCli(store, argv, ctx.threadId, now),
+    summary: "Track MR Cycle or run Task Pipeline in separate turns",
+    commands,
+    run: (argv, ctx) => execute(engine, store, argv, ctx.threadId, ctx.projectId),
   });
 }

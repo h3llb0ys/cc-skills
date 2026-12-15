@@ -1,12 +1,43 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
+import { cardSchema, commandSchema, launchSchema, profileSchema, runSchema } from "./pipeline";
 import { cycleSchema } from "./model";
 
 export const cycleTag = (threadId: string) => `cycle:${threadId}`;
 
 // Shared by server.ts and app.tsx: the frontend needs the runtime contract for keyed reads.
+export const historyTag = (id: string) => "history:" + id;
+export const boardTag = "pipeline";
 export const rpcContract = defineRpcContract({
+  runs: { input: z.null(), output: z.array(cardSchema), tags: () => [boardTag] },
+  history: {
+    input: z.object({ id: z.string() }),
+    output: runSchema.shape.history,
+    tags: ({ id }) => [historyTag(id)],
+  },
+  row_status: {
+    input: z.object({ keys: z.array(z.string()).max(2000) }),
+    output: z.record(
+      z.string(),
+      runSchema.pick({ step: true, updated: true, paused: true, kind: true }).nullable(),
+    ),
+    keyTags: () => [boardTag],
+  },
+  by_coordinator: {
+    input: z.object({ keys: z.array(z.string()).max(2000) }),
+    output: z.record(z.string(), z.array(cardSchema)),
+    keyTags: () => [boardTag],
+  },
+  by_author: {
+    input: z.object({ keys: z.array(z.string()).max(2000) }),
+    output: z.record(z.string(), cardSchema.nullable()),
+    keyTags: () => [boardTag],
+  },
+  launch: { input: z.object({ coordinator: z.string().min(1), request: launchSchema }), output: cardSchema },
+  change: { input: commandSchema, output: cardSchema },
+  profile: { input: z.null(), output: profileSchema, tags: () => [boardTag] },
+  save_profile: { input: profileSchema, output: profileSchema },
   cycle_get: {
     input: z.object({ keys: z.array(z.string()).max(2000) }),
     output: z.record(z.string(), cycleSchema.nullable()),

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Inventory of the MR diff for the simplification, style, test and comment stages: every line is a
 # candidate that needs a verdict. Go code only; mocks and generated code are skipped.
-#   inventory.sh [base]   base defaults to the merge-base with origin/main (or main)
+#   inventory.sh [base]   default base from merge-base.sh
 set -u
 
-top=$(git rev-parse --show-toplevel)
-cd "$top"
-base=${1:-$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)}
+base=${1:-$(bash "$(dirname "$0")/merge-base.sh")} || exit 1
+cd "$(git rev-parse --show-toplevel)" || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

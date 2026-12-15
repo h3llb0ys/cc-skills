@@ -1,0 +1,158 @@
+import { expect, it, vi } from "vitest";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import plugin from "./server";
+import { begin, profileSchema, launchSchema, cardSchema, runSchema } from "./pipeline";
+
+it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle event and CLI", async () => {
+  const thread = makeThreadResponse({
+    id: "thr_author",
+    projectId: "proj_one",
+    environmentId: "env_one",
+    status: "idle",
+  });
+  const send = vi.fn(async () => ({ ok: true, delivery: "sent", messageSequence: 1 }) as const);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "mr-cycle",
+    sdk: { threads: { get: async () => thread, send } },
+  });
+  const api = harness.behavior;
+  try {
+    await plugin(bb);
+    const run = cardSchema.parse(
+      await api.callRpc("launch", {
+        coordinator: thread.id,
+        request: { mode: "cycle", key: "test", goal: "Check" },
+      }),
+    );
+    expect(send).toHaveBeenCalledOnce();
+    expect(await api.callRpc("by_author", { keys: [thread.id] })).toMatchObject({ thr_author: { id: run.id } });
+    const saved = runSchema.parse(await bb.storage.kv.get("run:" + run.id));
+    expect(JSON.stringify(run)).not.toContain(saved.pending!.token);
+    expect(await api.callRpc("row_status", { keys: [thread.id, "thr_empty"] })).toMatchObject({
+      thr_author: { step: "0", kind: "work", paused: false },
+      thr_empty: null,
+    });
+    const result = await api.callAgentTool(
+      "mr_cycle_result",
+      {
+        token: saved.pending!.token,
+        outcome: "done",
+        summary: "ok",
+        proof: "unit",
+        rules: "testing",
+        revision: "a".repeat(64),
+        workspace: "/work",
+        baseline: "main",
+      },
+      { threadId: thread.id, projectId: thread.projectId },
+    );
+    expect(JSON.stringify(result)).toContain("сохранён");
+    expect(send).toHaveBeenCalledOnce();
+    await api.emitThreadEvent("thread.idle", { thread, lastAssistantText: "done" });
+    const list = await api.callRpc("runs", null);
+    expect(list).toMatchObject([{ step: "1", repeatable: ["0"] }]);
+    expect(JSON.stringify(list)).not.toContain(saved.pending!.token);
+    expect(await api.callRpc("history", { id: run.id })).toMatchObject([{ step: "0", report: { proof: "unit" } }]);
+    expect(send).toHaveBeenCalledTimes(2);
+    const status = await api.runCli(["status", run.id]);
+    expect(JSON.parse(status.stdout!)).toMatchObject({ step: "1", awaiting: thread.id });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("reconciles an offline completion on service start and ignores a late idle event", async () => {
+  const thread = makeThreadResponse({
+    id: "thr_author",
+    projectId: "proj_one",
+    environmentId: "env_one",
+    status: "idle",
+  });
+  const send = vi.fn(async () => ({ ok: true, delivery: "sent", messageSequence: 1 }) as const);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "mr-cycle",
+    sdk: { threads: { get: async () => thread, send } },
+  });
+  const api = harness.behavior;
+  try {
+    const run = begin(
+      "old",
+      thread.projectId,
+      thread.id,
+      launchSchema.parse({ key: "old", goal: "resume" }),
+      profileSchema.parse({}),
+    );
+    run.pending = {
+      token: "saved",
+      actor: thread.id,
+      report: {
+        token: "saved",
+        outcome: "done",
+        summary: "ok",
+        proof: "unit",
+        workspace: "/work",
+        baseline: "main",
+        revision: "a".repeat(64),
+      },
+    };
+    await bb.storage.kv.set("run:old", JSON.parse(JSON.stringify(run)));
+    await plugin(bb);
+    const service = api.runService("recover");
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    await api.emitThreadEvent("thread.idle", { thread, lastAssistantText: "late" });
+    expect(await api.callRpc("runs", null)).toMatchObject([{ step: "1" }]);
+    expect(send).toHaveBeenCalledOnce();
+    service.controller.abort();
+    await service.done;
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("groups only active delegated runs and the latest resumable milestone per key", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "mr-cycle" });
+  const seed = begin(
+    "base",
+    "proj_one",
+    "thr_parent",
+    launchSchema.parse({
+      key: "A",
+      goal: "research",
+      mode: "task",
+      authorThread: "thr_author",
+      criteria: ["one"],
+    }),
+    profileSchema.parse({ stop: "research" }),
+  );
+  const rows = [
+    { ...seed, id: "obsolete", step: "done" },
+    { ...seed, id: "active", pending: { actor: seed.author, token: "private" } },
+    { ...seed, id: "milestone", step: "done", request: { ...seed.request, key: "B" } },
+    {
+      ...seed,
+      id: "finished",
+      step: "done",
+      profile: { ...seed.profile, stop: "local" },
+      request: { ...seed.request, key: "C" },
+    },
+    { ...seed, id: "stopped", stopped: true, request: { ...seed.request, key: "D" } },
+    {
+      ...seed,
+      id: "own",
+      author: seed.coordinator,
+      profile: { ...seed.profile, mode: "cycle" },
+      request: { ...seed.request, key: "E" },
+    },
+    { ...seed, id: "other", coordinator: "thr_else", request: { ...seed.request, key: "F" } },
+  ];
+  try {
+    for (const [updated, r] of rows.entries())
+      await bb.storage.kv.set("run:" + r.id, JSON.parse(JSON.stringify({ ...r, updated })));
+    await plugin(bb);
+    const result = await harness.behavior.callRpc("by_coordinator", { keys: [seed.coordinator, "thr_empty"] });
+    expect(result).toMatchObject({ thr_parent: [{ id: "milestone" }, { id: "active" }], thr_empty: [] });
+    expect(JSON.stringify(result)).not.toContain("private");
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});

@@ -1,0 +1,153 @@
+import { useState } from "react";
+import { missingParticipant, names, nextStops, stopLabels, type Command, type Card, type Step } from "../pipeline";
+
+type Actions = { disabled: boolean; act: (input: Omit<Command, "id">) => Promise<void> };
+export function ContinueTask({ run, act, disabled }: Actions & { run: Card }) {
+  const stops = nextStops(run);
+  const [stop, setStop] = useState(stops[0]);
+  const plan = run.profile.stop === "plan";
+  const label = plan ? (run.approval ? "Перейти к реализации" : "Согласовать и реализовать") : "Продолжить работу";
+  return (
+    <section>
+      {plan && <b>Редакция плана · {run.revision?.slice(0, 10)}</b>}
+      {run.lastSummary && <p>{run.lastSummary}</p>}
+      {!plan && (
+        <label>
+          До какого этапа
+          <select value={stop} onChange={(e) => setStop(e.target.value as typeof stop)}>
+            {stops.map((s) => (
+              <option key={s} value={s}>
+                {stopLabels[s]}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="pc-flex">
+        <button
+          type="button"
+          className="pc-primary"
+          disabled={disabled || (plan && !run.revision)}
+          onClick={() =>
+            void act({
+              action: "continue",
+              stop,
+              value: "Пользователь выбрал в BB «" + label + "»" + (plan ? "" : " · " + stopLabels[stop]),
+              ...(plan ? { revision: run.revision } : {}),
+            })
+          }
+        >
+          {label}
+        </button>
+        <span className="pc-sub">{plan ? "Локально, без публикации" : "Автор и история сохранятся"}</span>
+      </div>
+    </section>
+  );
+}
+
+export function Question({ issue, disabled, act }: Actions & { issue: NonNullable<Card["issue"]> }) {
+  const [answer, setAnswer] = useState("");
+  return (
+    <section>
+      <b>{issue.question}</b>
+      <p>Зависит от ответа — {issue.blocked}</p>
+      <p>Можно продолжить — {issue.independent}</p>
+      <form
+        className="pc-flex"
+        onSubmit={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void act({ action: "answer", value: answer });
+        }}
+      >
+        <input
+          required
+          placeholder="Решение по вопросу"
+          value={answer}
+          onChange={(e) => setAnswer(e.target.value)}
+        />
+        <button className="pc-primary" disabled={disabled || !answer.trim()}>
+          Ответить
+        </button>
+      </form>
+    </section>
+  );
+}
+
+const labels = {
+  repeat: "Повторить этап",
+  retry: "Повторить потерянный запрос",
+  transfer: "Передать управление",
+  author: "Сменить автора",
+  reviewer: "Сменить ревьюера",
+  finish: "Остановить процесс",
+};
+type Action = keyof typeof labels;
+export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
+  const options = run.repeatable;
+  const missing = missingParticipant(run);
+  const [choice, setChoice] = useState<Action>(missing ?? "repeat");
+  const [value, setValue] = useState("");
+  const actions = (Object.keys(labels) as Action[]).filter((action) => {
+    if (action === "repeat") return !run.pending && options.length > 0;
+    if (run.step === "done") return false;
+    if (action === "retry") return !!run.pending && !run.pending.submitted;
+    return action === "finish" || !run.pending || action === missing;
+  });
+  const action = actions.includes(choice) ? choice : actions[0];
+  const target = ["transfer", "author", "reviewer"].includes(action);
+  return (
+    <form
+      className="pc-stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const step = new FormData(e.currentTarget).get("step") as Step | null;
+        void act(step ? { action, value, step } : { action, value });
+      }}
+    >
+      <select
+        aria-label="Действие"
+        value={action}
+        onChange={(e) => {
+          setChoice(e.target.value as Action);
+          setValue("");
+        }}
+      >
+        {actions.map((k) => (
+          <option key={k} value={k}>
+            {k === missing ? "Привязать созданный тред " + (k === "author" ? "автора" : "ревьюера") : labels[k]}
+          </option>
+        ))}
+      </select>
+      {action === "repeat" && (
+        <select name="step" aria-label="Этап" defaultValue={options.at(-1)}>
+          {options.map((step) => (
+            <option key={step} value={step}>
+              {names[step]}
+            </option>
+          ))}
+        </select>
+      )}
+      <input
+        required
+        placeholder={
+          target
+            ? "ID треда thr_…"
+            : action === "retry"
+              ? "Что проверено перед повтором?"
+              : action === "finish"
+                ? "Причина остановки"
+                : "Основание или указания"
+        }
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+      />
+      {action === "finish" && <p>Новые поручения не поступят. Текущий ход продолжится до завершения.</p>}
+      {action === "reviewer" && !missing && <p>При ревью контекст выбранного треда будет очищен.</p>}
+      <button className="pc-outline" disabled={disabled || !value.trim()}>
+        Подтвердить действие
+      </button>
+    </form>
+  );
+}

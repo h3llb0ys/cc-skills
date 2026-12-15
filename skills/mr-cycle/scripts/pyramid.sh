@@ -2,13 +2,14 @@
 # Test-pyramid inventory of the MR diff for the pyramid stage: functions the MR declared or changed that
 # no test calls directly, and their statements no test runs. Go code only; mocks and generated code are
 # skipped. Extra arguments go to `go test` (build tags as in the project's unit-test target).
-#   pyramid.sh [base] [go test flags...]   base defaults to the merge-base with origin/main (or main)
+#   pyramid.sh [base] [go test flags...]   default base from merge-base.sh
 set -u
 
-top=$(git rev-parse --show-toplevel)
-cd "$top"
-base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)
-case "${1:-}" in -* | '') ;; *) base=$1 && shift ;; esac
+case "${1:-}" in
+  -* | '') base=$(bash "$(dirname "$0")/merge-base.sh") || exit 1 ;;
+  *) base=$1; shift ;;
+esac
+cd "$(git rev-parse --show-toplevel)" || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

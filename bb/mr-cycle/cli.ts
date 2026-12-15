@@ -227,6 +227,7 @@ export async function runCli(
   argv: readonly string[],
   contextThreadId: string | undefined,
   now: () => string,
+  managed?: (threadId: string) => Promise<boolean>,
 ): Promise<PluginCliResult> {
   try {
     const parsed = parseArgs(argv);
@@ -257,6 +258,11 @@ export async function runCli(
 
       return { exitCode: 0, stdout: cycle === null ? "No MR cycle in this thread." : describe(cycle) };
     }
+    if (await managed?.(threadId))
+      return {
+        exitCode: 1,
+        stderr: "Идёт управляемый цикл. Используйте status и report. Ручная отметка этапов недоступна.",
+      };
     if (command === "clear") {
       await store.update(threadId, () => ({ next: null, write: true, result: undefined }));
 

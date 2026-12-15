@@ -1,0 +1,297 @@
+import { useEffect, useState, type ComponentProps } from "react";
+import {
+  experimental_FileLink as FileLink,
+  experimental_Icon as Icon,
+  experimental_useSidebarThreads,
+  useBbNavigate,
+  useRpc,
+  experimental_useRpcQuery,
+} from "@get-bb/plugin-sdk/app";
+import { rpcContract } from "../contract";
+import { names, nextStops, canAssist, isActive, type Command, type Card } from "../pipeline";
+import { ContinueTask, Question, TaskMenu } from "./task-actions";
+
+// The banner can be mounted inside the composer. Its controls must never submit a message.
+function Button(props: ComponentProps<"button">) {
+  return <button {...props} type="button" />;
+}
+
+export function status(r: Card) {
+  if (r.stopped) return "Остановлено";
+  if (nextStops(r).length)
+    return { research: "Исследование готово", spec: "Спецификация готова", plan: "План готов", local: "Готово" }[
+      r.profile.stop
+    ];
+  if (r.error) return "Сбой";
+  if (r.paused) return "Пауза";
+  if (r.step === "done")
+    return r.profile.mode === "task" && r.profile.stop === "local" ? "Локально готово" : "Готово";
+  if (r.kind === "review") return r.pending ? "На ревью" : "В очереди";
+  if (r.kind === "resolve") return "Разбор ревью";
+  return names[r.step];
+}
+
+function Documents({ run }: { run: Card }) {
+  const { threads } = experimental_useSidebarThreads();
+  const environmentId = threads.find((t) => t.id === run.author)?.environment?.id;
+  return (
+    <div className="pc-links">
+      {run.links.map((path) => {
+        const prefix = run.workspace && run.workspace + "/";
+        const local = prefix && path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
+        return local && environmentId ? (
+          <FileLink key={path} target={{ kind: "workspace", environmentId, path: local }}>
+            {local}
+          </FileLink>
+        ) : (
+          <span key={path}>{path}</span>
+        );
+      })}
+    </div>
+  );
+}
+
+function Progress({ run }: { run: Card }) {
+  const stage = Math.floor(Number(run.step));
+  if (!Number.isFinite(stage)) return null;
+  return (
+    <span className="pc-progress" title={names[run.step]}>
+      {Math.min(stage, 9)}/9
+      <span>
+        {Array.from({ length: 9 }, (_, i) => (
+          <i key={i} data-state={stage > i ? "done" : stage === i ? "current" : ""} />
+        ))}
+      </span>
+    </span>
+  );
+}
+
+export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: boolean }) {
+  const [view, setView] = useState(expanded ? "detail" : "");
+  useEffect(() => {
+    if (expanded) setView((current) => current || "detail");
+  }, [expanded]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const nav = useBbNavigate();
+  const rpc = useRpc<typeof rpcContract>();
+  const done = !isActive(r);
+  const code = /^\d/.test(r.step);
+  const plan = r.step === "approval";
+  const extend = nextStops(r).length > 0;
+  const assist = canAssist(r);
+  const toggle = (to: string) => {
+    setView(view === to ? "" : to);
+    setError("");
+  };
+  async function act(input: Omit<Command, "id">) {
+    setBusy(true);
+    setError("");
+    try {
+      await rpc.call("change", { ...input, id: r.id });
+      setView(expanded ? "detail" : "");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <article className="pc pc-card" aria-busy={busy}>
+      <div className="pc-row">
+        <Button className="pc-main" aria-expanded={!!view} title={r.request.goal} onClick={() => toggle("detail")}>
+          <i
+            className="pc-dot"
+            data-state={done ? "done" : r.paused || r.error || r.issue || plan ? "attention" : "active"}
+          />
+          <strong>{r.request.key}</strong>
+          <span className="pc-label">{r.paused || !code || r.kind !== "work" ? status(r) : "Реализация"}</span>
+          <Progress run={r} />
+          <span className="pc-hint">
+            {r.round ? `${names[r.step]} · раунд ${r.round}` : code ? names[r.step] : r.request.goal}
+          </span>
+        </Button>
+        {extend && (
+          <Button className="pc-next" onClick={() => toggle("continue")}>
+            Продолжить
+            <Icon name="ArrowRight" />
+          </Button>
+        )}
+        {assist && (
+          <Button className="pc-warn" onClick={() => toggle("help")}>
+            {r.assistance === "uncertain" ? "Сверить тред" : r.assistance ? "Отправлено" : "Разобраться"}
+          </Button>
+        )}
+        {r.issue && (
+          <Button className="pc-warn" title={r.issue.question} onClick={() => toggle("question")}>
+            <Icon name="CircleHelp" />1<span> вопрос</span>
+          </Button>
+        )}
+        {plan && !done && (
+          <Button className="pc-warn" onClick={() => toggle("plan")}>
+            План
+          </Button>
+        )}
+        {!done && !r.afterAnswer && (!assist || !r.paused) && (
+          <Button
+            disabled={busy}
+            title={r.paused ? "Продолжить" : "Пауза после текущего хода"}
+            onClick={() => void act({ action: r.paused ? "resume" : "pause" })}
+          >
+            <Icon name={r.paused ? "Play" : "Pause"} />
+          </Button>
+        )}
+        {!r.stopped && (
+          <Button title="Управление" onClick={() => toggle("menu")}>
+            <Icon name="Ellipsis" />
+          </Button>
+        )}
+        <Button title={view ? "Свернуть" : "Развернуть"} onClick={() => toggle(view || "detail")}>
+          <Icon name={view ? "ChevronUp" : "ChevronDown"} />
+        </Button>
+      </div>
+      {(error || ((!assist || view) && (r.error || r.warning))) && (
+        <div role="status" className="pc-error">
+          {error || r.error || r.warning}
+        </div>
+      )}
+      {view && (
+        <div className="pc-details">
+          <strong>{r.request.goal}</strong>
+          <div className="pc-sub">
+            {extend ? status(r) : names[r.step]}
+            {r.round ? " · раунд " + r.round : ""} · {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+            {r.pending?.submitted ? " · отчёт получен, ждём конца хода" : ""}
+          </div>
+          {r.issue && <Question key={r.issue.question} issue={r.issue} act={act} disabled={busy || done} />}
+          {r.author && r.links.length > 0 && <Documents run={r} />}
+          {extend && view !== "menu" && <ContinueTask key={r.profile.stop} run={r} act={act} disabled={busy} />}
+          {assist && view !== "menu" && (
+            <section>
+              <b>
+                {r.assistance === "uncertain"
+                  ? "Доставка не подтверждена"
+                  : r.assistance
+                    ? "Запрос отправлен координатору"
+                    : "Проверка у координатора"}
+              </b>
+              <p>
+                {r.assistance === "uncertain"
+                  ? "Проверьте тред координатора. Повторный запрос автоматически не отправляется."
+                  : "Координатор сверит историю, файлы и разрешения. Если продолжать безопасно, он возобновит работу."}
+              </p>
+              <div className="pc-flex">
+                {!r.assistance && (
+                  <Button className="pc-primary" disabled={busy} onClick={() => void act({ action: "assist" })}>
+                    Разобраться и продолжить
+                  </Button>
+                )}
+                <Button onClick={() => setView("menu")}>Вручную</Button>
+                {r.paused && !r.needsRepeat && (!r.pending || r.pending.submitted) && (
+                  <Button disabled={busy} onClick={() => void act({ action: "resume" })}>
+                    Я проверил, продолжить
+                  </Button>
+                )}
+              </div>
+            </section>
+          )}
+          {plan && !done && view !== "menu" && (
+            <section>
+              <b>Проверенный план · {r.revision?.slice(0, 10)}</b>
+              <p>{r.lastSummary}</p>
+              <div className="pc-flex">
+                <Button
+                  className="pc-primary"
+                  disabled={busy || !!r.issue}
+                  onClick={() =>
+                    void act({
+                      action: "approve",
+                      value: "Пользователь подтвердил план в BB",
+                      revision: r.revision,
+                    })
+                  }
+                >
+                  Согласовать план
+                </Button>
+                <Button onClick={() => setView("menu")}>Вернуть на доработку</Button>
+              </div>
+            </section>
+          )}
+          {view === "menu" && !r.stopped && (
+            <TaskMenu
+              key={[r.step, r.kind, r.round, !!r.pending, !!r.pending?.submitted].join("-")}
+              run={r}
+              act={act}
+              disabled={busy}
+            />
+          )}
+          {view === "detail" && <History run={r} />}
+          <div className="pc-flex pc-nav">
+            {Object.entries({
+              Координатор: r.coordinator !== r.author ? r.coordinator : undefined,
+              Автор: r.author,
+              Ревьюер: r.reviewer,
+            }).map(
+              ([label, id]) =>
+                id && (
+                  <Button key={label} onClick={() => nav.toThread(id)}>
+                    {label}
+                  </Button>
+                ),
+            )}
+            <Button onClick={() => nav.toPluginPanel("pipeline")}>Все задачи</Button>
+          </div>
+        </div>
+      )}
+    </article>
+  );
+}
+
+function History({ run: r }: { run: Card }) {
+  const { data: history = [], error } = experimental_useRpcQuery({
+    contract: rpcContract,
+    method: "history",
+    input: { id: r.id },
+  });
+  return (
+    <>
+      {r.workspace && (
+        <div className="pc-sub">
+          {r.workspace} · {r.baseline}
+        </div>
+      )}
+      {r.request.criteria.map((criterion, i) => (
+        <div key={i}>
+          {i + 1}. {criterion}
+        </div>
+      ))}
+      {r.answers.map((x, i) => (
+        <p key={i}>{x}</p>
+      ))}
+      {r.approval && <p>Основание реализации — {r.approval}</p>}
+      {error && <p role="alert">{String(error)}</p>}
+      {history.length > 0 && (
+        <div className="pc-history">
+          {history.map((h) => (
+            <details key={h.report.token}>
+              <summary>
+                {names[h.step]} {h.kind === "review" ? "· ревью" : h.kind === "resolve" ? "· разбор" : ""}{" "}
+                {h.round || ""} · {h.report.outcome} <code>{h.report.revision?.slice(0, 8)}</code>
+              </summary>
+              <p>{h.report.summary}</p>
+              <p>{h.report.proof}</p>
+              <p className="pc-sub">{h.report.rules}</p>
+              {h.report.evidence?.map((e, i) => (
+                <p key={i}>
+                  {i + 1}. {e}
+                </p>
+              ))}
+              {h.warning && <p className="pc-error">{h.warning}</p>}
+            </details>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,1037 @@
+import { describe, expect, it, vi } from "vitest";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { launchSchema, profileSchema, type Run, type Report } from "./pipeline";
+import { runner } from "./runner";
+import { execute } from "./commands";
+import type { CycleStore } from "./store";
+
+const a = "a".repeat(64),
+  b = "b".repeat(64);
+const author = "thr_author",
+  reviewer = "thr_reviewer",
+  parent = "thr_parent";
+
+function harness() {
+  const values = new Map<string, unknown>();
+  const working = new Set<string>();
+  const noEnvironment = new Set<string>();
+  const failed = new Set<string>();
+  const providers = new Map<string, string>();
+  const lookupErrors = new Map<string, number>();
+  const queued = new Set<string>();
+  const get = async ({ threadId }: { threadId: string }) => {
+    const status = lookupErrors.get(threadId);
+    if (status) throw Object.assign(new Error("lookup " + status), { status });
+    return {
+      id: threadId,
+      status: failed.has(threadId) ? "error" : working.has(threadId) ? "active" : "idle",
+      projectId: "proj_one",
+      environmentId: noEnvironment.has(threadId) ? null : "env_one",
+      queuedMessageCount: queued.has(threadId) ? 1 : 0,
+      providerId: providers.get(threadId) ?? "acp-antigravity-cli",
+    };
+  };
+  const send = vi.fn(async ({ threadId, mode }: { threadId: string; mode: string }) => {
+    if (mode === "start") {
+      working.add(threadId);
+      failed.delete(threadId);
+    }
+    return { delivery: "sent", ok: true };
+  });
+  const spawn = vi.fn(async (_input: { pluginMetadata?: Record<string, unknown> }) => ({ id: "thr_child" }));
+  const getPluginMetadata = vi.fn(async ({ threadId }: { threadId: string }) =>
+    threadId === "thr_child" ? (spawn.mock.calls.at(-1)?.[0].pluginMetadata ?? {}) : {},
+  );
+  const clearContext = vi.fn(async (): Promise<{ ok: boolean; progress?: string }> => ({
+    ok: true,
+    progress: "complete",
+  }));
+  const bb = {
+    storage: {
+      kv: {
+        get: async (key: string) => structuredClone(values.get(key)),
+        set: async (key: string, value: unknown) => values.set(key, structuredClone(value)),
+        list: async (prefix: string) => [...values.keys()].filter((k) => k.startsWith(prefix)),
+      },
+    },
+    sdk: { threads: { send, spawn, clearContext, get, getPluginMetadata } },
+    rpc: { experimental_invalidate: () => {} },
+  } as unknown as BbPluginApi;
+  let engine = runner(bb);
+  const state = (id?: string) => engine.read((rows) => structuredClone(rows.find((r) => !id || r.id === id)!));
+  const start = (key = "X", who = author) =>
+    engine.launch(launchSchema.parse({ key, goal: "API", reviewerThread: reviewer }), who);
+  async function submit(r: Run, data: Partial<Report> = {}) {
+    const role = r.pending!;
+    return engine.report(role.actor!, {
+      token: role.token,
+      summary: "Checked",
+      proof: "Test",
+      rules: "rules/testing.md",
+      revision: r.revision ?? a,
+      before: r.revision,
+      outcome: r.kind === "review" ? "lgtm" : "done",
+      ...(r.step === "0"
+        ? { workspace: r.workspace ?? "/work", baseline: r.baseline ?? "main", planRevision: r.plan?.revision }
+        : {}),
+      ...(["verify", "accept"].includes(r.step)
+        ? { evidence: r.request.criteria.map((c) => c + " - unit test ok") }
+        : {}),
+      productionChanged: false,
+      ...data,
+    });
+  }
+  async function idle(id: string) {
+    working.delete(id);
+    await engine.idle(id);
+  }
+  async function next(data: Partial<Report> = {}, id?: string) {
+    const r = await state(id);
+    await submit(r, data);
+    await idle(r.pending!.actor!);
+    return state(id);
+  }
+  return {
+    get engine() {
+      return engine;
+    },
+    reload() {
+      engine = runner(bb);
+    },
+    state,
+    start,
+    submit,
+    idle,
+    next,
+    send,
+    spawn,
+    clearContext,
+    working,
+    noEnvironment,
+    failed,
+    providers,
+    lookupErrors,
+    queued,
+  };
+}
+
+describe("separate turns", () => {
+  it("only accepts one matching receipt from the assigned thread and waits for idle", async () => {
+    const h = harness();
+    h.working.add(author);
+    const r = await h.start();
+    expect(h.send).not.toHaveBeenCalled();
+    await h.idle(author);
+    const running = await h.state();
+    await expect(
+      h.engine.report(parent, { token: running.pending!.token, summary: "bad", outcome: "done" }),
+    ).rejects.toThrow();
+    await expect(h.submit(running, { proof: undefined })).rejects.toThrow(/доказательств/);
+    await h.idle(author);
+    expect((await h.state()).step).toBe("0");
+    await h.submit(running);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(await h.submit(running)).toMatch(/уже/);
+    const illegal = await execute(h.engine, {} as CycleStore, ["stage", "1", "done"], author);
+    expect(illegal.exitCode).toBe(1);
+    h.reload();
+    await Promise.all([h.idle(author), h.idle(author)]);
+    expect(await h.submit(running)).toMatch(/уже/);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect((await h.state()).step).toBe("1");
+    expect((await h.start()).id).toBe(r.id);
+    expect(h.send).toHaveBeenCalledTimes(2);
+  });
+  it("runs a complete cycle, with two fresh reviews and three distinct test passes", async () => {
+    const h = harness();
+    await h.start();
+    const seen: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      const current = await h.state();
+      seen.push(current.step + "-" + current.kind);
+      await h.next();
+    }
+    expect(seen).toEqual([
+      "0-work",
+      "1-work",
+      "2-work",
+      "3-work",
+      "4-work",
+      "5-work",
+      "6-work",
+      "6-review",
+      "6-resolve",
+      "6-review",
+      "6-resolve",
+      "7.1-work",
+      "7.2-work",
+      "7.3-work",
+      "8-work",
+      "9-work",
+    ]);
+    expect(h.clearContext).toHaveBeenCalledTimes(2);
+    expect((await h.state()).step).toBe("done");
+    expect(h.send).toHaveBeenCalledTimes(16);
+  });
+  it("queues reviews across authors, rejects stale verdicts and only sends round 3 after a second fix", async () => {
+    const h = harness();
+    const first = await h.start(),
+      second = await h.start("Y", "thr_two");
+    for (const id of [first.id, second.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
+    expect((await h.state(second.id)).pending).toBeUndefined();
+    await expect(h.submit(await h.state(first.id), { revision: b })).rejects.toThrow(/Редакция/);
+    await h.next({}, first.id);
+    expect((await h.state(second.id)).pending?.actor).toBe(reviewer);
+    await h.next({}, first.id);
+    await h.next({}, second.id);
+    await h.next({ outcome: "changes" }, first.id);
+    await h.next({ revision: b }, first.id);
+    expect(await h.state(first.id)).toMatchObject({ kind: "review", round: 3, revision: b });
+    await h.next({}, first.id);
+    await h.next({ revision: a }, first.id);
+    expect(await h.state(first.id)).toMatchObject({ step: "7.1" });
+  });
+  it("rechecks the pyramid when comments change executable code", async () => {
+    const h = harness();
+    await h.start();
+    for (let i = 0; i < 14; i++) await h.next();
+    expect((await h.next({ productionChanged: true, revision: b })).step).toBe("7.1");
+    await expect(h.next({ before: a })).rejects.toThrow(/редакцию/);
+  });
+  it("keeps a completed stage on pause, only dispatching on resume", async () => {
+    const h = harness();
+    const r = await h.start();
+    await h.engine.command({ id: r.id, action: "pause" });
+    expect(await h.next()).toMatchObject({ paused: true, step: "1" });
+    expect(h.send).toHaveBeenCalledTimes(1);
+    await h.engine.command({ id: r.id, action: "resume" });
+    expect(h.send).toHaveBeenCalledTimes(2);
+  });
+  it("does not resend after loss of send acknowledgement or reload", async () => {
+    const h = harness();
+    h.send.mockRejectedValueOnce(new Error("lost"));
+    const r = await h.start();
+    h.reload();
+    await h.idle(author);
+    expect((await h.state()).error).toMatch(/lost/);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    await expect(h.engine.command({ id: r.id, action: "resume" })).rejects.toThrow(/retry/);
+    await h.engine.command({ id: r.id, action: "retry", value: "checked history" });
+    expect(h.send).toHaveBeenCalledTimes(2);
+    await expect(h.submit(r)).rejects.toThrow();
+  });
+});
+
+describe("task profile", () => {
+  it("requires a real approval after independent reviews and stops on the last chosen artifact", async () => {
+    const h = harness();
+    const begin = await h.engine.launch(
+      launchSchema.parse({
+        key: "T",
+        mode: "task",
+        criteria: ["one"],
+        goal: "fix",
+        authorThread: author,
+        reviewerThread: reviewer,
+      }),
+      parent,
+    );
+    await h.next({ workspace: "/work", baseline: "main" });
+    await h.next({ revision: undefined });
+    for (const kind of ["spec", "plan"]) {
+      expect((await h.state()).step).toBe(kind);
+      await h.next({ artifact: "/work/" + kind });
+      await h.next({ outcome: "changes" });
+      await h.next({ revision: b });
+      await h.next();
+      await h.next();
+    }
+    expect(await h.state()).toMatchObject({ step: "approval", revision: b });
+    // The two review rounds of each document share a context within this task.
+    expect(h.clearContext).toHaveBeenCalledOnce();
+    const approve = { id: begin.id, action: "approve", value: "User #42", revision: b } as const;
+    await expect(h.engine.command({ ...approve, revision: a })).rejects.toThrow();
+    await expect(h.engine.command(approve, author)).rejects.toThrow();
+    await h.engine.command(approve, parent);
+    expect(await h.state()).toMatchObject({ step: "0", approval: "User #42" });
+    for (let i = 0; i < 17; i++) await h.next();
+    expect((await h.state()).pending?.actor).toBe(parent);
+    await h.next();
+    expect((await h.state()).step).toBe("done");
+  });
+  it("requires an explicit author, reuses active work and honors research-only", async () => {
+    const h = harness();
+    const req = launchSchema.parse({ key: "X", goal: "read", criteria: ["a"], mode: "task", stop: "research" });
+    await expect(h.engine.launch(req, parent)).rejects.toThrow();
+    await h.engine.save(profileSchema.parse({ author: { model: "from-profile" } }));
+    const create = { ...req, authorThread: "new", author: { model: "override" } };
+    await Promise.all([h.engine.launch(create, parent), h.engine.launch(create, parent)]);
+    expect(h.spawn).toHaveBeenCalledTimes(1);
+    expect(h.spawn).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "override", parentNotifications: "stuck" }),
+    );
+    await h.next({ workspace: "/work", baseline: "abc" });
+    expect((await h.next()).step).toBe("done");
+  });
+});
+
+describe("durable tasks", () => {
+  async function task(stop: "local" | "research" = "local") {
+    const h = harness();
+    const run = await h.engine.launch(
+      launchSchema.parse({
+        key: "Task",
+        mode: "task",
+        stop,
+        criteria: ["one"],
+        goal: "fix",
+        authorThread: author,
+        reviewerThread: reviewer,
+        companion: "/home/companion",
+        approved: "User #1",
+        approvedRevision: a,
+      }),
+      parent,
+    );
+    await h.next({ workspace: "/work", baseline: "main" });
+    return { h, id: run.id };
+  }
+
+  async function reviewedPlan(revision = a) {
+    const { h } = await task();
+    await h.next();
+    for (const step of ["spec", "plan"]) {
+      await h.next({ artifact: "/work/" + step, revision });
+      for (let i = 0; i < 4; i++) await h.next();
+    }
+    return h;
+  }
+
+  it("only carries approval across the exact plan hash and asks the author to verify it", async () => {
+    const h = await reviewedPlan();
+    const r = await h.state();
+    expect(r).toMatchObject({ step: "0", approval: "User #1", plan: { path: "/work/plan", revision: a } });
+    await expect(h.submit(r, { planRevision: b })).rejects.toThrow(/плана/);
+    await h.next();
+    expect((await h.state()).step).toBe("1");
+  });
+
+  it("withdraws approval on repeat and checks the new plan digest", async () => {
+    const h = await reviewedPlan();
+    const { id } = await h.next({ outcome: "stale" });
+    const restart = await h.engine.command({ id, action: "repeat", step: "plan", value: "changed plan" });
+    expect(restart.approval).toBeUndefined();
+    expect(restart.plan).toBeUndefined();
+    await h.next({ artifact: "/work/plan", revision: b });
+    for (let i = 0; i < 4; i++) await h.next();
+    expect(await h.state()).toMatchObject({ step: "approval", revision: b });
+  });
+
+  it("needs one result per criterion, even if the previous checks were green", async () => {
+    const h = await reviewedPlan();
+    for (let i = 0; i < 16; i++) await h.next();
+    expect((await h.state()).step).toBe("verify");
+    await expect(h.next({ evidence: [] })).rejects.toThrow(/каждого критерия/);
+    await h.next();
+    await expect(h.next({ evidence: undefined })).rejects.toThrow(/каждого критерия/);
+    await h.next();
+    expect((await h.state()).step).toBe("done");
+  });
+
+  it("does not ping twice or redo a completed milestone when an open question is answered", async () => {
+    const { h, id } = await task("research");
+    await expect(h.next({ outcome: "blocked", question: "Which?" })).rejects.toThrow(/независимую/);
+    await h.next({ question: "Which?", blocked: "contract", independent: "storage" });
+    expect(await h.state()).toMatchObject({ paused: true, issue: { question: "Which?" } });
+    await expect(h.engine.command({ id, action: "resume" })).rejects.toThrow(/вопрос/);
+    const calls = h.send.mock.calls.length;
+    await h.engine.command({ id, action: "answer", value: "user answered" }, parent);
+    await h.idle(author);
+    expect((await h.state()).step).toBe("done");
+    expect(h.send).toHaveBeenCalledTimes(calls);
+  });
+
+  it("keeps the original approval from applying to a different plan", async () => {
+    const h = await reviewedPlan(b);
+    expect(await h.state()).toMatchObject({ step: "approval", revision: b });
+  });
+
+  it("restores long evidence from storage and accepts the current token exactly once", async () => {
+    const h = harness();
+    const r = await h.start();
+    for (let i = 0; i < 32; i++) {
+      await h.next({ summary: "д".repeat(1300), proof: "т".repeat(1700), outcome: "blocked" });
+      await h.engine.command({ action: "resume", id: r.id });
+    }
+    h.reload();
+    const before = await h.state();
+    expect(before.history).toHaveLength(32);
+    expect(before.history[0].report.summary).toHaveLength(1300);
+    await h.next();
+    h.reload();
+    expect((await h.state()).history).toHaveLength(33);
+    expect(await h.submit(before)).toMatch(/уже/);
+  });
+});
+
+describe("recovery and control", () => {
+  it("requires a deliberate repeat on stale, rejects the obsolete receipt and applies a role override", async () => {
+    const h = harness();
+    const r = await h.start();
+    const stage = await h.next();
+    await h.next({ outcome: "stale", summary: "rebase" });
+    await expect(h.engine.command({ id: r.id, action: "resume" })).rejects.toThrow(/устарела/);
+    await h.engine.command({
+      id: r.id,
+      action: "override",
+      forRole: "author",
+      role: { model: "target", reasoningLevel: "high" },
+    });
+    await h.engine.command({ id: r.id, action: "repeat", step: "0", value: "rechecked" });
+    expect(h.send).toHaveBeenLastCalledWith(expect.objectContaining({ model: "target", reasoningLevel: "high" }));
+    expect(await h.submit(stage)).toMatch(/уже/);
+    expect((await h.state()).pending?.report).toBeUndefined();
+  });
+
+  it("stops future turns and does not let a late idle or report resume them", async () => {
+    const h = harness();
+    const r = await h.start();
+    await h.engine.command({ id: r.id, action: "finish", value: "cancelled" });
+    expect((await h.state()).answers).toContain("Остановка — cancelled");
+    await h.idle(author);
+    await expect(h.submit(r)).rejects.toThrow(/устаревший/);
+    expect(h.send).toHaveBeenCalledOnce();
+  });
+
+  it("requires a completed context reset before sending review material", async () => {
+    const h = harness();
+    await h.start();
+    h.clearContext.mockResolvedValueOnce({ ok: true, progress: "in-progress" });
+    for (let i = 0; i < 7; i++) await h.next();
+    expect(await h.state()).toMatchObject({
+      paused: true,
+      kind: "review",
+      error: expect.stringMatching(/контекста/),
+    });
+    expect(h.send).toHaveBeenCalledTimes(7);
+  });
+
+  it("recovers from an archived reviewer with an explicitly chosen replacement", async () => {
+    const h = harness();
+    const r = await h.start();
+    for (let i = 0; i < 7; i++) await h.next();
+    const review = await h.state();
+    await h.engine.fail(reviewer, "gone", true);
+    await h.engine.command({ id: r.id, action: "reviewer", value: "thr_other" });
+    await h.engine.command({ id: r.id, action: "resume" });
+    await expect(h.submit(review)).rejects.toThrow();
+    expect((await h.state()).pending?.actor).toBe("thr_other");
+  });
+
+  it("blocks loss of manual pause and prevents taking over an active author", async () => {
+    const h = harness();
+    const r = await h.start();
+    await h.engine.command({ id: r.id, action: "pause" });
+    await h.next({ question: "Which?", blocked: "x", independent: "y" });
+    await h.engine.command({ id: r.id, action: "answer", value: "A" });
+    expect((await h.state()).paused).toBe(true);
+    await h.start("Other", "thr_other");
+    await expect(h.engine.command({ id: r.id, action: "transfer", value: "thr_other" })).rejects.toThrow(/занят/);
+    await h.engine.command({ id: r.id, action: "transfer", value: parent });
+    expect((await h.state(r.id)).coordinator).toBe(parent);
+  });
+});
+
+it("reuses the dedicated reviewer across tasks and clears on a task switch even for documents", async () => {
+  const h = harness();
+  const request = (key: string, authorThread: string) =>
+    launchSchema.parse({
+      key,
+      authorThread,
+      mode: "task",
+      stop: "spec",
+      goal: "analysis",
+      criteria: ["case"],
+      reviewer: { model: "gemini-from-chat", reasoningLevel: "high" },
+    });
+  const first = await h.engine.launch(request("one", author), parent);
+  const second = await h.engine.launch(request("two", "thr_second"), parent);
+  for (const id of [first.id, second.id]) {
+    await h.next({ workspace: "/work", baseline: "main" }, id);
+    await h.next({}, id);
+    await h.next({ artifact: "/work/document" }, id);
+  }
+  expect(h.spawn).toHaveBeenCalledOnce();
+  expect(h.spawn).toHaveBeenCalledWith(
+    expect.objectContaining({
+      model: "gemini-from-chat",
+      reasoningLevel: "high",
+      providerId: "acp-antigravity-cli",
+      parentNotifications: "off",
+    }),
+  );
+  expect((await h.state(second.id)).pending).toBeUndefined();
+  await h.next({ outcome: "changes", summary: "look here" }, first.id);
+  expect(h.clearContext).toHaveBeenCalledOnce();
+  expect((await h.state(second.id)).pending?.actor).toBe("thr_child");
+  expect(h.send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      threadId: author,
+      input: [expect.objectContaining({ text: expect.stringContaining("look here") })],
+    }),
+  );
+  expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: parent }));
+});
+
+it("rereads only the selected phases and honors strict and warning gates", async () => {
+  const h = harness();
+  await h.engine.save(profileSchema.parse({ refresh: ["review"], gates: { rules: "block", proof: "warn" } }));
+  await h.start();
+  await h.next({ rules: undefined, proof: undefined });
+  expect((await h.state()).warning).toContain("доказательств");
+  await expect(h.engine.command({ id: (await h.state()).id, action: "assist" })).rejects.toThrow(/Нет сбоя/);
+  await expect(h.next({ rules: undefined })).rejects.toThrow(/правилах/);
+  await h.next();
+  expect((await h.state()).step).toBe("2");
+  expect((await h.state()).warning).toBeUndefined();
+});
+
+it("does not settle a reported turn that subsequently failed without reconciliation", async () => {
+  const h = harness();
+  const r = await h.start();
+  await h.submit(r);
+  await h.engine.fail(author, "failed");
+  await h.idle(author);
+  expect((await h.state()).step).toBe("0");
+  expect(h.send).toHaveBeenCalledOnce();
+  await h.engine.command({ id: r.id, action: "resume" });
+  expect((await h.state()).step).toBe("1");
+  expect(h.send).toHaveBeenCalledTimes(2);
+});
+
+describe("handoffs", () => {
+  const question = { question: "Which field?", blocked: "contract", independent: "storage" };
+  it("does not deliver the same question twice or reopen it after a concurrent answer", async () => {
+    const h = harness();
+    const run = await h.engine.launch(
+      launchSchema.parse({
+        mode: "task",
+        key: "T",
+        goal: "implementation",
+        criteria: ["field"],
+        authorThread: author,
+      }),
+      parent,
+    );
+    await h.next({ ...question, workspace: "/work", baseline: "main" });
+    await h.next(question);
+    await h.engine.command({ id: run.id, action: "answer", value: "status" }, parent);
+    const after = await h.next({ ...question, artifact: "/work/spec" });
+    expect(h.send.mock.calls.filter(([msg]) => msg.threadId === parent)).toHaveLength(1);
+    expect(after.issue).toBeUndefined();
+  });
+
+  it("dispatches the next waiting request when the active reviewer is archived", async () => {
+    const h = harness();
+    const first = await h.start();
+    const second = await h.engine.launch(
+      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+      "thr_two",
+    );
+    for (const id of [first.id, second.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
+    await h.engine.fail(reviewer, "gone", true);
+    expect((await h.state(second.id)).pending?.actor).toBe("thr_other");
+    expect((await h.state(first.id)).paused).toBe(true);
+  });
+
+  it("checks the reviewer's initial snapshot even when the final hash matches", async () => {
+    const h = harness();
+    await h.start();
+    for (let i = 0; i < 7; i++) await h.next();
+    await expect(h.next({ before: b, revision: a })).rejects.toThrow(/редакцию/);
+  });
+
+  it("does not let an author restart a run paused by its coordinator", async () => {
+    const h = harness();
+    const { id } = await h.engine.launch(
+      launchSchema.parse({ key: "T", goal: "work", authorThread: author }),
+      parent,
+    );
+    await h.engine.command({ id, action: "pause" }, parent);
+    await h.next();
+    await expect(h.engine.command({ id, action: "resume" }, author)).rejects.toThrow(/координатор/);
+    expect((await h.state()).paused).toBe(true);
+  });
+
+  it("does not deliver another assignment to a thread with an outstanding receipt", async () => {
+    const h = harness();
+    const first = await h.start();
+    await h.idle(author);
+    const other = await h.engine.launch(
+      launchSchema.parse({
+        key: "T",
+        mode: "task",
+        goal: "test",
+        authorThread: "thr_two",
+        reviewerThread: reviewer,
+        criteria: ["c"],
+        approvedRevision: a,
+        approved: "yes",
+      }),
+      author,
+    );
+    const next = (data: Partial<Report> = {}) => h.next(data, other.id);
+    await next({ workspace: "/work", baseline: "main" });
+    await next();
+    for (const step of ["spec", "plan"]) {
+      await next({ artifact: "/work/" + step });
+      for (let i = 0; i < 4; i++) await next();
+    }
+    for (let i = 0; i < 17; i++) await next();
+    expect((await h.state(other.id)).step).toBe("accept");
+    expect((await h.state(other.id)).pending).toBeUndefined();
+    await h.engine.command({ id: first.id, action: "finish" });
+    expect((await h.state(other.id)).pending?.actor).toBe(author);
+  });
+});
+
+it("waits for a fresh final report after a product question and preserves a coordinator pause", async () => {
+  const h = harness();
+  const { id } = await h.start();
+  for (let i = 0; i < 15; i++) await h.next();
+  await h.engine.command({ id, action: "pause" });
+  await h.next({ question: "Include fixtures?", blocked: "scope", independent: "verification" });
+  await h.engine.command({ id, action: "answer", value: "yes" });
+  expect(await h.state()).toMatchObject({ paused: true, step: "9" });
+  await h.engine.command({ id, action: "resume" });
+  expect((await h.state()).pending?.actor).toBe(author);
+  expect((await h.next()).step).toBe("done");
+});
+
+it("does not reserve the review slot if clearing context fails before delivery", async () => {
+  const h = harness();
+  await h.start();
+  h.clearContext.mockRejectedValueOnce(new Error("provider unavailable"));
+  for (let i = 0; i < 7; i++) await h.next();
+  const run = await h.state();
+  expect(run.pending).toBeUndefined();
+  expect(run.paused).toBe(true);
+  await h.engine.command({ id: run.id, action: "resume" });
+  expect((await h.state()).pending?.actor).toBe(reviewer);
+  expect(h.send.mock.calls.filter(([msg]) => msg.threadId === reviewer)).toHaveLength(1);
+});
+
+it("can resume a spawn that never started because the environment was unavailable", async () => {
+  const h = harness();
+  h.noEnvironment.add(parent);
+  const started = await h.engine.launch(
+    launchSchema.parse({ key: "T", mode: "task", criteria: ["case"], goal: "research", authorThread: "new" }),
+    parent,
+  );
+  expect(started.pending).toBeUndefined();
+  expect(started.paused).toBe(true);
+  expect(h.spawn).not.toHaveBeenCalled();
+  h.noEnvironment.clear();
+  await h.engine.command({ id: started.id, action: "resume" });
+  expect(h.spawn).toHaveBeenCalledOnce();
+  expect((await h.state()).pending?.actor).toBe("thr_child");
+});
+
+it("releases a failed review slot without automatically accepting a saved verdict", async () => {
+  const h = harness();
+  const first = await h.start();
+  const other = await h.engine.launch(
+    launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+    "thr_two",
+  );
+  for (const id of [first.id, other.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
+  const review = await h.state(first.id);
+  await h.submit(review);
+  h.failed.add(reviewer);
+  await h.engine.fail(reviewer, "failed");
+  h.reload();
+  expect(await h.state(first.id)).toMatchObject({
+    paused: true,
+    kind: "review",
+    pending: { report: { outcome: "lgtm" } },
+  });
+  expect((await h.state(other.id)).pending?.actor).toBe("thr_other");
+  await h.engine.command({ id: first.id, action: "resume" });
+  const recovered = await h.state(first.id);
+  expect(recovered).toMatchObject({ kind: "resolve", pending: { actor: author } });
+  expect(await h.submit(review)).toMatch(/уже/);
+  expect(recovered.history.filter((h) => h.kind === "review")).toHaveLength(1);
+});
+
+it("retries a failed turn only after reconciliation and respects queued messages", async () => {
+  const h = harness();
+  const r = await h.start();
+  h.failed.add(author);
+  await h.engine.fail(author, "failed");
+  h.queued.add(author);
+  await h.engine.command({ id: r.id, action: "retry", value: "no report, checked history" });
+  expect(h.send).toHaveBeenCalledOnce();
+  h.queued.clear();
+  await h.idle("thr_other");
+  expect(h.send).toHaveBeenCalledTimes(2);
+  expect((await h.state()).pending?.token).not.toBe(r.pending!.token);
+  await expect(h.submit(r)).rejects.toThrow();
+});
+
+it("recovers lost idle and queued work after a restart without duplicating live or unconfirmed turns", async () => {
+  const h = harness();
+  const r = await h.start();
+  await h.submit(r);
+  h.working.add("thr_two");
+  await h.start("Y", "thr_two");
+  h.reload();
+  await h.engine.recover();
+  expect(h.send).toHaveBeenCalledOnce();
+  h.working.clear();
+  h.reload();
+  await h.engine.recover();
+  expect((await h.state(r.id)).step).toBe("1");
+  expect(h.send).toHaveBeenCalledTimes(3);
+  h.working.clear();
+  h.reload();
+  await Promise.all([h.engine.recover(), h.idle(author)]);
+  expect((await h.state(r.id)).warning).toMatch(/Нет отчёта/);
+  expect(h.send).toHaveBeenCalledTimes(3);
+});
+
+it("checks existing participants before launch, dropping defaults for a different provider", async () => {
+  const h = harness();
+  await h.engine.save(
+    profileSchema.parse({ reviewer: { providerId: "gemini", model: "g", reasoningLevel: "high" } }),
+  );
+  h.providers.set(reviewer, "codex");
+  const req = { key: "X", goal: "code", reviewerThread: reviewer };
+  await expect(
+    h.engine.launch(launchSchema.parse({ ...req, reviewer: { providerId: "gemini" } }), author),
+  ).rejects.toThrow(/провайдер/);
+  expect(h.send).not.toHaveBeenCalled();
+  await h.start();
+  h.clearContext.mockResolvedValueOnce({ ok: true });
+  for (let i = 0; i < 7; i++) await h.next();
+  expect((await h.state()).pending?.actor).toBe(reviewer);
+  const last = h.send.mock.calls.at(-1)![0];
+  expect(last).not.toHaveProperty("model");
+  expect(last).not.toHaveProperty("reasoningLevel");
+});
+
+it("checks the agreed file and hash in code-only mode via CLI", async () => {
+  const h = harness();
+  const cli = (...args: string[]) => execute(h.engine, {} as CycleStore, args, author, "proj_one");
+  const req = { mode: "cycle", key: "test", goal: "code", approvedRevision: a, approved: "User #1" };
+  expect((await cli("run", JSON.stringify(req))).exitCode).toBe(1);
+  const result = await cli("run", JSON.stringify({ ...req, sources: ["/work/plan"] }));
+  expect(result.exitCode).toBe(0);
+  expect(h.send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: [expect.objectContaining({ text: expect.stringContaining("/work/plan = " + a) })],
+    }),
+  );
+  const { id, pending } = await h.state();
+  const report = {
+    token: pending!.token,
+    outcome: "done",
+    summary: "ok",
+    proof: "ok",
+    workspace: "/work",
+    baseline: "main",
+    revision: b,
+  };
+  expect((await cli("report", JSON.stringify({ ...report, planRevision: b }))).exitCode).toBe(1);
+  expect((await cli("report", JSON.stringify({ ...report, planRevision: a }))).exitCode).toBe(0);
+  await cli("control", JSON.stringify({ id, action: "pause" }));
+  await h.idle(author);
+  expect(await h.state()).toMatchObject({ step: "1", paused: true });
+  expect((await cli("help")).stdout).toContain("mr-cycle report");
+  expect(JSON.parse((await cli("profile")).stdout!).mode).toBe("cycle");
+});
+
+it("replaces a deleted cached reviewer but never spawns on a transient lookup failure", async () => {
+  const h = harness();
+  const queue = async (key: string) => {
+    const r = await h.engine.launch(launchSchema.parse({ key, goal: "code" }), author);
+    for (let i = 0; i < 6; i++) await h.next({}, r.id);
+    return r.id;
+  };
+  const id = await queue("first");
+  await h.next();
+  await h.engine.command({ id, action: "finish" });
+  const next = await queue("second");
+  h.lookupErrors.set("thr_child", 503);
+  expect((await h.next({}, next)).error).toMatch(/lookup 503/);
+  expect(h.spawn).toHaveBeenCalledOnce();
+  h.lookupErrors.set("thr_child", 404);
+  h.spawn.mockResolvedValueOnce({ id: "thr_new" });
+  await h.engine.command({ id: next, action: "resume" });
+  expect((await h.state(next)).pending?.actor).toBe("thr_new");
+  expect(h.spawn).toHaveBeenCalledTimes(2);
+});
+
+it("cannot reopen a run whose reviewer is now writing code", async () => {
+  const h = harness();
+  const r = await h.start();
+  for (let i = 0; i < 16; i++) await h.next();
+  await h.engine.launch(launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }), reviewer);
+  await expect(h.engine.command({ id: r.id, action: "repeat", step: "0", value: "again" })).rejects.toThrow(
+    /участника/,
+  );
+});
+
+describe("delivery reconciliation", () => {
+  it("releases the queue after an ambiguous send, keeping the original actor reserved", async () => {
+    const h = harness();
+    const first = await h.start();
+    const second = await h.engine.launch(
+      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+      "thr_two",
+    );
+    for (let i = 0; i < 6; i++) await h.next({}, first.id);
+    h.send.mockRejectedValueOnce(new Error("lost"));
+    const failed = await h.next({}, first.id);
+    expect(failed.pending?.actor).toBe(reviewer);
+    for (let i = 0; i < 7; i++) await h.next({}, second.id);
+    expect((await h.state(second.id)).pending?.actor).toBe("thr_other");
+    await h.submit(failed);
+    await h.engine.command({ id: first.id, action: "resume" });
+    expect((await h.state(first.id)).kind).toBe("resolve");
+  });
+
+  it("adopts only the matching child after losing a spawn acknowledgement without sending twice", async () => {
+    const h = harness();
+    h.spawn.mockRejectedValueOnce(new Error("lost"));
+    const r = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code", authorThread: "new" }), parent);
+    h.reload();
+    await h.engine.recover();
+    await expect(h.engine.command({ id: r.id, action: "reviewer", value: reviewer })).rejects.toThrow();
+    await expect(h.engine.command({ id: r.id, action: "author", value: "thr_other" })).rejects.toThrow();
+    const attached = await h.engine.command({ id: r.id, action: "author", value: "thr_child" });
+    expect(attached.pending).toEqual({ actor: "thr_child", token: r.pending!.token, missingReport: true });
+    expect(h.spawn).toHaveBeenCalledOnce();
+    expect(h.send).not.toHaveBeenCalled();
+    await h.next();
+    expect((await h.state()).step).toBe("1");
+  });
+
+  it.each(["resume", "recover"])("permits replacing a deleted actor after a lost event via %s", async (path) => {
+    const h = harness();
+    const first = await h.start();
+    h.lookupErrors.set(author, 404);
+    if (path === "recover") {
+      h.reload();
+      await h.engine.recover();
+    } else await h.engine.command({ id: first.id, action: "resume" });
+    expect((await h.state()).pending).toBeUndefined();
+    await h.engine.command({ id: first.id, action: "author", value: "thr_other" });
+    await h.engine.command({ id: first.id, action: "resume" });
+    expect((await h.state()).pending?.actor).toBe("thr_other");
+    await expect(h.submit(first)).rejects.toThrow();
+  });
+
+  it("keeps a failed child paused when its spawn acknowledgement was lost, releasing the review queue", async () => {
+    const h = harness();
+    const { id } = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code" }), author);
+    for (let i = 0; i < 6; i++) await h.next();
+    h.spawn.mockRejectedValueOnce(new Error("lost"));
+    const lost = await h.next();
+    h.failed.add("thr_child");
+    await h.engine.fail("thr_child", "failed");
+    const attached = await h.engine.command({ id, action: "reviewer", value: "thr_child" });
+    expect(attached).toMatchObject({
+      paused: true,
+      error: expect.stringMatching(/Ошибка/),
+      pending: { token: lost.pending!.token, actor: "thr_child" },
+    });
+    h.reload();
+    await h.engine.recover();
+    expect((await h.state(id)).paused).toBe(true);
+    const other = await h.start("Y", "thr_two");
+    for (let i = 0; i < 7; i++) await h.next({}, other.id);
+    expect((await h.state(other.id)).pending?.actor).toBe(reviewer);
+    expect(h.spawn).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes a new preflight failure from a stale revision already handled by repeat", async () => {
+    const h = harness();
+    const { id } = await h.start();
+    await h.next({ outcome: "stale", summary: "rebase" });
+    h.reload();
+    await expect(h.engine.command({ id, action: "resume" })).rejects.toThrow(/устарела/);
+    h.lookupErrors.set(author, 503);
+    const failed = await h.engine.command({ id, action: "repeat", step: "0", value: "new base" });
+    expect(failed.error).toMatch(/503/);
+    h.lookupErrors.clear();
+    h.reload();
+    await h.engine.command({ id, action: "resume" });
+    expect((await h.state()).pending?.actor).toBe(author);
+    expect(h.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates failed lookups when recovering multiple pending runs", async () => {
+    const h = harness();
+    const broken = await h.start();
+    const ready = await h.start("Y", "thr_two");
+    await h.submit(ready);
+    h.working.clear();
+    h.lookupErrors.set(author, 503);
+    h.reload();
+    await h.engine.recover();
+    expect(await h.state(broken.id)).toMatchObject({ paused: true, pending: { token: broken.pending!.token } });
+    expect((await h.state(ready.id)).step).toBe("1");
+    expect(h.send).toHaveBeenCalledTimes(3);
+  });
+
+  it("records the context switch and consumes a single-turn override before sending", async () => {
+    const h = harness();
+    async function spec(key: string, authorThread: string) {
+      const { id } = await h.engine.launch(
+        launchSchema.parse({
+          mode: "task",
+          key,
+          goal: "work",
+          criteria: ["case"],
+          authorThread,
+          reviewerThread: reviewer,
+        }),
+        parent,
+      );
+      await h.next({ workspace: "/work", baseline: "main" }, id);
+      await h.next({}, id);
+      return id;
+    }
+    const first = await spec("X", author);
+    const second = await spec("Y", "thr_two");
+    await h.next({ artifact: "/work/specX" }, first);
+    await h.next({}, first);
+    await h.engine.command({ id: second, action: "override", role: { model: "once" } });
+    h.send.mockRejectedValueOnce(new Error("lost"));
+    const lost = await h.next({ artifact: "/work/specY" }, second);
+    expect(h.send).toHaveBeenLastCalledWith(expect.objectContaining({ model: "once" }));
+    h.reload();
+    await h.submit(lost);
+    await h.engine.command({ id: second, action: "resume" });
+    expect(h.send.mock.calls.at(-1)![0]).not.toHaveProperty("model");
+    await h.next({}, first);
+    expect(h.clearContext).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("coordinator controls", () => {
+  async function milestone(stop: "plan" | "research" | "spec" = "research") {
+    const h = harness();
+    const { id } = await h.engine.launch(
+      launchSchema.parse({
+        mode: "task",
+        stop,
+        key: "A",
+        criteria: ["A"],
+        goal: "fix",
+        authorThread: author,
+        reviewerThread: reviewer,
+      }),
+      parent,
+    );
+    await h.next({ workspace: "/work", baseline: "main" });
+    await h.next();
+    for (const step of ["spec", "plan"]) {
+      if ((await h.state()).step === "done") break;
+      await h.next({ artifact: "/work/" + step });
+      for (let i = 0; i < 4; i++) await h.next();
+    }
+    return { h, id };
+  }
+
+  it("extends a milestone once, keeping the original author, reviewer, approvals and receipts across reloads", async () => {
+    const { h, id } = await milestone();
+    const extend = { id, action: "continue", stop: "plan", value: "user: до плана" } as const;
+    await expect(h.engine.command(extend, author)).rejects.toThrow(/координатор/);
+    await expect(h.engine.command({ ...extend, stop: "research" }, parent)).rejects.toThrow();
+    const r = await h.engine.command(extend, parent);
+    expect(r).toMatchObject({ id, step: "spec", author, reviewer, workspace: "/work", profile: { stop: "plan" } });
+    expect(r.history).toHaveLength(2);
+    await expect(h.engine.command(extend, parent)).rejects.toThrow();
+    for (const step of ["spec", "plan"]) {
+      await h.next({ artifact: "/work/" + step });
+      for (let i = 0; i < 4; i++) await h.next();
+    }
+    h.reload();
+    expect((await h.state()).step).toBe("done");
+    const startCode = { ...extend, stop: "local", value: "user: ok, реализуй" } as const;
+    await expect(h.engine.command(startCode, parent)).rejects.toThrow(/плана/);
+    await expect(h.engine.command({ ...startCode, revision: b }, parent)).rejects.toThrow(/плана/);
+    const code = await h.engine.command({ ...startCode, revision: a }, parent);
+    expect(code).toMatchObject({
+      id,
+      step: "0",
+      approval: startCode.value,
+      plan: { path: "/work/plan", revision: a },
+      pending: { actor: author },
+    });
+    await expect(h.next({ planRevision: b })).rejects.toThrow(/плана/);
+    expect(h.spawn).not.toHaveBeenCalled();
+  });
+
+  it("continues after spec through plan review and still requires approval before code", async () => {
+    const { h, id } = await milestone("spec");
+    await h.engine.command({ id, action: "continue", stop: "local", value: "go" }, parent);
+    await h.next({ artifact: "/work/plan" });
+    for (let i = 0; i < 4; i++) await h.next();
+    expect(await h.state()).toMatchObject({ step: "approval" });
+    expect((await h.state()).pending).toBeUndefined();
+  });
+
+  it("refuses to reopen work with a busy author or a completed code cycle", async () => {
+    const { h, id } = await milestone("plan");
+    const other = await h.start("B");
+    await expect(
+      h.engine.command({ id, action: "continue", stop: "local", value: "ok", revision: a }, parent),
+    ).rejects.toThrow(/активный/);
+    for (let i = 0; i < 16; i++) await h.next({}, other.id);
+    await expect(
+      h.engine.command({ id: other.id, action: "continue", stop: "local", value: "ok" }),
+    ).rejects.toThrow();
+  });
+
+  it("requests one coordinator investigation across clicks and reload, without resending the assignment", async () => {
+    const h = harness();
+    const r = await h.engine.launch(launchSchema.parse({ key: "T", goal: "code", authorThread: author }), parent);
+    const input = { id: r.id, action: "assist" } as const;
+    await expect(h.engine.command(input)).rejects.toThrow();
+    await h.engine.fail(author, "lost");
+    await expect(h.engine.command(input, author)).rejects.toThrow(/координатор/);
+    await Promise.all([h.engine.command(input), h.engine.command(input)]);
+    h.reload();
+    await h.engine.command(input);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ threadId: parent, mode: "queue-if-active" }),
+    );
+    expect(await h.state()).toMatchObject({
+      assistance: "sent",
+      paused: true,
+      pending: { token: r.pending!.token },
+    });
+    await h.idle(author);
+    await h.engine.command({ id: r.id, action: "retry", value: "verified" }, parent);
+    expect((await h.state()).assistance).toBeFalsy();
+  });
+  it("keeps an uncertain assistance delivery across reload without retrying", async () => {
+    const h = harness();
+    const r = await h.engine.launch(launchSchema.parse({ key: "T", goal: "code", authorThread: author }), parent);
+    await h.engine.fail(author, "lost");
+    h.send.mockRejectedValueOnce(new Error("lost acknowledgement"));
+    const input = { id: r.id, action: "assist" } as const;
+    await h.engine.command(input);
+    h.reload();
+    await h.engine.command(input);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    expect(await h.state()).toMatchObject({
+      assistance: "uncertain",
+      paused: true,
+      pending: { token: r.pending!.token },
+    });
+  });
+});
