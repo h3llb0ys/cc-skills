@@ -8,7 +8,9 @@ import {
   experimental_useRpcQuery,
 } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { names, nextStops, canAssist, isActive, stageProgress, type Command, type Card } from "../pipeline";
+import { stepLabel } from "../routes";
+import { RunRoute } from "./run-route";
+import { nextStops, canAssist, isActive, stageProgress, type Command, type Card } from "../pipeline";
 import { ContinueTask, Question, TaskMenu } from "./task-actions";
 
 // The banner can be mounted inside the composer. Its controls must never submit a message.
@@ -27,10 +29,11 @@ function status(r: Card) {
   if (r.stopped) return "Остановлено";
   if (r.step === "done") return r.profile.mode === "cycle" ? "Готово" : completed[r.profile.stop];
   if (r.error) return "Сбой";
+  if (r.atBreakpoint) return "Перед этапом";
   if (r.paused) return "Пауза";
   if (r.kind === "review") return r.pending ? "На ревью" : "В очереди";
   if (r.kind === "resolve") return "Разбор ревью";
-  return names[r.step];
+  return stepLabel(r, r.step);
 }
 
 function Documents({ run }: { run: Card }) {
@@ -62,15 +65,15 @@ function Progress({ run }: { run: Card }) {
     run.pending && !run.pending.submitted && !run.pending.missingReport && !run.paused && !run.error;
   const title = complete
     ? `Пройдено этапов · ${position}`
-    : `Этап ${current} из ${route.length} · ${names[run.step]}`;
+    : `Этап ${current} из ${route.length} · ${stepLabel(run, run.step)}`;
   return (
     <span className="pc-progress" title={title} data-waiting={waiting || undefined}>
       {complete ? position : `Этап ${position}`}
-      <span aria-hidden="true">
+      <span aria-hidden="true" style={route.length > 30 ? { gap: 0 } : undefined}>
         {route.map((step, i) => (
           <i
             key={step}
-            title={`${i + 1}. ${names[step]}`}
+            title={`${i + 1}. ${stepLabel(run, step)}`}
             data-state={i < index ? "done" : i === index ? "current" : "pending"}
           />
         ))}
@@ -95,7 +98,8 @@ export function TaskCard({
   const rpc = useRpc<typeof rpcContract>();
   const done = !isActive(r);
   const label = status(r);
-  const hint = !done && (r.paused || r.error) ? names[r.step] : r.request.goal;
+  const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
+  const hint = !done && (r.paused || r.error) ? stepLabel(r, r.step) : r.request.goal;
   const plan = r.step === "approval";
   const extend = nextStops(r).length > 0;
   const assist = canAssist(r);
@@ -137,7 +141,7 @@ export function TaskCard({
               <strong>{r.request.key}</strong>
               <span className="pc-label">{label}</span>
               <Progress run={r} />
-              <span className="pc-hint">{r.round ? `${names[r.step]} · раунд ${r.round}` : hint}</span>
+              <span className="pc-hint">{r.round ? `${stepLabel(r, r.step)} · раунд ${r.round}` : hint}</span>
             </Button>
             {extend && (
               <Button className="pc-next" onClick={() => toggle("continue")}>
@@ -193,7 +197,7 @@ export function TaskCard({
             <>
               <div className="pc-board-meta">
                 <span>
-                  {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+                  {modeName}
                   {r.round ? " · раунд " + r.round : ""}
                 </span>
                 <Progress run={r} />
@@ -204,9 +208,8 @@ export function TaskCard({
             <>
               <strong>{r.request.goal}</strong>
               <div className="pc-sub">
-                {extend ? label : names[r.step]}
-                {r.round ? " · раунд " + r.round : ""} ·{" "}
-                {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+                {extend ? label : stepLabel(r, r.step)}
+                {r.round ? " · раунд " + r.round : ""} · {modeName}
                 {r.pending?.submitted ? " · отчёт получен, ждём конца хода" : ""}
               </div>
             </>
@@ -280,6 +283,23 @@ export function TaskCard({
               </div>
             </section>
           )}
+          {view !== "menu" && (
+            <div className="pc-flex">
+              <Button className="pc-outline" onClick={() => toggle("route")}>
+                {view === "route"
+                  ? "Закрыть этапы"
+                  : r.atBreakpoint
+                    ? "Проверить поручение"
+                    : "Этапы и вводные"}
+              </Button>
+              {r.atBreakpoint && (
+                <span className="pc-sub">
+                  Запланированная пауза. После правок примените изменения и продолжите запуск.
+                </span>
+              )}
+            </div>
+          )}
+          {view === "route" && <RunRoute key={r.id} run={r} act={act} disabled={busy} />}
           {view === "menu" && !r.stopped && (
             <TaskMenu
               key={[r.step, r.kind, r.round, !!r.pending, !!r.pending?.submitted].join("-")}
@@ -347,8 +367,10 @@ function History({ run: r }: { run: Card }) {
           {history.map((h) => (
             <details key={h.report.token}>
               <summary>
-                {names[h.step]} {h.kind === "review" ? "· ревью" : h.kind === "resolve" ? "· разбор" : ""}{" "}
-                {h.round || ""} · {h.report.outcome} <code>{h.report.revision?.slice(0, 8)}</code>
+                {h.title ?? stepLabel(r, h.step)}{" "}
+                {h.kind === "review" ? "· ревью" : h.kind === "resolve" ? "· разбор" : ""} {h.round || ""} ·{" "}
+                {h.report.outcome === "skipped" ? "Пропущен" : h.report.outcome}{" "}
+                <code>{h.report.revision?.slice(0, 8)}</code>
               </summary>
               <p>{h.report.summary}</p>
               {h.report.workCommit && (

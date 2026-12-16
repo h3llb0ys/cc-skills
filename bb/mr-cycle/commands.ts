@@ -1,7 +1,17 @@
 import type { PluginCliResult } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { COMMANDS, runCli } from "./cli";
-import { commandSchema, launchSchema, names, reportSchema, isActive, type Run } from "./pipeline";
+import {
+  commandSchema,
+  launchSchema,
+  catalog,
+  listModes,
+  stageProgress,
+  reportSchema,
+  isActive,
+  type Run,
+} from "./pipeline";
+import { builtIn, stepLabel } from "./routes";
 import type { Runner } from "./runner";
 import type { CycleStore } from "./store";
 
@@ -10,6 +20,7 @@ const extra = [
   ["status", "[id]", "Состояние управляемого запуска"],
   ["report", "<JSON>", "Отчёт текущего исполнителя"],
   ["control", "<JSON>", "Управление запуском"],
+  ["modes", "[id]", "Список режимов Task Pipeline"],
   ["profile", "", "Посмотреть настройки"],
 ].map(([name, args, summary]) => ({ name, usage: `bb mr-cycle ${name} ${args}`.trim(), summary }));
 export const commands = [...COMMANDS, ...extra];
@@ -20,7 +31,10 @@ function summary({ request, profile, answers, plan, history, pending, ...state }
     ...state,
     key: request.key,
     stop: profile.stop,
-    label: names[state.step],
+    label: stepLabel(state, state.step),
+    recipe: detail ? (state.recipe ?? builtIn(profile.mode, profile.refresh)) : undefined,
+    modeId: state.recipe?.id ?? profile.mode,
+    position: stageProgress({ ...state, profile })?.position,
     awaiting: pending?.actor,
     submitted: !!pending?.report,
     ...(registration && { workCommit: registration.workCommit, workSkip: registration.workSkip }),
@@ -38,6 +52,15 @@ export async function execute(
 ): Promise<PluginCliResult> {
   const [cmd, value] = argv;
   try {
+    if (cmd === "modes") {
+      const cfg = await engine.profile();
+      if (value) {
+        const entry = catalog(cfg).find((m) => m.id === value || m.name === value);
+        if (!entry) throw Error("Режим не найден.");
+        return json(entry);
+      }
+      return json(listModes(cfg));
+    }
     if (cmd === "profile") return json(await engine.profile());
     if (cmd === "status") {
       return await engine.read((rows) => {
@@ -53,7 +76,8 @@ export async function execute(
     if (["run", "control", "report"].includes(cmd)) {
       if (!actor || argv.length !== 2) throw Error("Нужны тред BB и один аргумент JSON.");
       const input = JSON.parse(value);
-      if (cmd === "report") return { exitCode: 0, stdout: await engine.report(actor, reportSchema.parse(input)) };
+      if (cmd === "report")
+        return { exitCode: 0, stdout: await engine.report(actor, reportSchema.parse(input)) };
       const r =
         cmd === "run"
           ? await engine.launch(launchSchema.parse(input), actor)

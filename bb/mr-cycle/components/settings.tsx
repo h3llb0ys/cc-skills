@@ -7,6 +7,7 @@ import {
   useRpc,
   useSdk,
 } from "@get-bb/plugin-sdk/app";
+import { ModeLibrary } from "./route-editor";
 import { rpcContract } from "../contract";
 import {
   jsonData,
@@ -15,6 +16,8 @@ import {
   refreshLabels,
   stopLabels,
   type Profile,
+  type SettingsData,
+  settingsSchema,
   type Refresh,
   type Role,
 } from "../pipeline";
@@ -64,7 +67,7 @@ function GateHelp({ gate }: { gate: Gate }) {
   );
 }
 
-function Model({ title, role, update }: { title: string; role: Role; update: (next: Role) => void }) {
+export function Model({ title, role, update }: { title: string; role: Role; update: (next: Role) => void }) {
   const { providers } = experimental_useProviders();
   const sdk = useSdk();
   const [models, setModels] = useState<Awaited<ReturnType<typeof sdk.providers.models>>["models"]>([]);
@@ -137,11 +140,24 @@ function Model({ title, role, update }: { title: string; role: Role; update: (ne
   );
 }
 
-export function Mode({ value, change }: { value: Profile["mode"]; change: (v: Profile["mode"]) => void }) {
+export function Mode({
+  value,
+  change,
+  presets,
+}: {
+  value: string;
+  change: (v: string) => void;
+  presets?: SettingsData["presets"];
+}) {
   return (
-    <select value={value} onChange={(e) => change(e.target.value as Profile["mode"])}>
+    <select value={value} onChange={(e) => change(e.target.value)}>
       <option value="cycle">MR Cycle · только код</option>
       <option value="task">Task Pipeline · вся задача</option>
+      {presets?.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.name}
+        </option>
+      ))}
     </select>
   );
 }
@@ -161,13 +177,23 @@ export function Settings() {
   const id = useId();
   const { data, error } = experimental_useRpcQuery({ contract: rpcContract, method: "profile", input: null });
   const rpc = useRpc<typeof rpcContract>();
-  const [draft, setDraft] = useState<Profile>();
+  const [draft, setDraft] = useState<SettingsData>();
   const [showDefaults, setShowDefaults] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const p = showDefaults ? profileSchema.parse({}) : (draft ?? data);
+  const current = draft ?? data;
+  const conflict = draft && data && draft.version !== data.version;
+  const p = showDefaults
+    ? {
+        ...profileSchema.parse({}),
+        presets: current?.presets,
+        version: current?.version,
+        defaultId: undefined,
+      }
+    : current;
   if (!p) return <p>{error ? String(error) : "Загрузка настроек…"}</p>;
-  function edit(changes: Partial<Profile>) {
+  const preset = p.presets?.find((x) => x.id === p.defaultId);
+  function edit(changes: Partial<SettingsData>) {
     setShowDefaults(false);
     setNotice("");
     setDraft({ ...p!, ...changes });
@@ -177,9 +203,20 @@ export function Settings() {
       className="pc pc-stack pc-settings"
       onSubmit={async (e) => {
         e.preventDefault();
+        if (conflict) return;
         setBusy(true);
         try {
-          setDraft(await rpc.call("save_profile", jsonData(p)));
+          const missing = p.presets?.find(
+            (m) => !m.name.trim() || m.stages.some((s) => !s.prompt.trim() || !s.title.trim()),
+          );
+          if (missing)
+            throw Error(
+              "Заполните название режима, названия этапов и промпты. Проверьте «" +
+                (missing.name || "Новый режим") +
+                "».",
+            );
+          await rpc.call("save_profile", jsonData(settingsSchema.parse(p)));
+          setDraft(undefined);
           setShowDefaults(false);
           setNotice("Настройки сохранены для новых запусков.");
         } catch (e) {
@@ -195,9 +232,15 @@ export function Settings() {
       <div className="pc-flex pc-fields">
         <label>
           Режим по умолчанию
-          <Mode value={p.mode} change={(mode) => edit({ mode })} />
+          <Mode
+            value={p.defaultId ?? p.mode}
+            presets={p.presets}
+            change={(v) =>
+              edit(v === "task" || v === "cycle" ? { mode: v, defaultId: undefined } : { defaultId: v })
+            }
+          />
         </label>
-        {p.mode === "task" && (
+        {(preset?.base ?? p.mode) === "task" && (
           <label>
             Точка остановки
             <Stop value={p.stop} change={(stop) => edit({ stop })} />
@@ -205,10 +248,13 @@ export function Settings() {
         )}
       </div>
       <p className="pc-sub">
-        {p.mode === "cycle"
-          ? "MR Cycle начинается с реализации согласованного плана и заканчивается отчётом по коду."
-          : stopHelp[p.stop]}
+        {preset
+          ? "Выбран режим «" + preset.name + "». Этапов: " + preset.stages.length
+          : p.mode === "cycle"
+            ? "MR Cycle начинается с реализации согласованного плана и заканчивается отчётом по коду."
+            : stopHelp[p.stop]}
       </p>
+      <ModeLibrary cfg={p} edit={edit} />
       <label>
         Корень Companion на машине автора
         <input
@@ -222,7 +268,9 @@ export function Settings() {
         локальным коммитом в main Companion. При пустом пути действуют инструкции рабочего окружения.
       </p>
       <h3>Роли</h3>
-      <p className="pc-sub">Настройки задачи из чата важнее профиля. Провайдер существующего треда фиксирован.</p>
+      <p className="pc-sub">
+        Настройки задачи из чата важнее профиля. Провайдер существующего треда фиксирован.
+      </p>
       {(Object.keys(roles) as (keyof typeof roles)[]).map((k) => (
         <Model key={k} title={roles[k]} role={p[k]} update={(v) => edit({ [k]: v })} />
       ))}
@@ -278,11 +326,27 @@ export function Settings() {
         ))}
       </Tooltip.Provider>
       <p className="pc-sub">
-        При любом выборе ревью запускается по плану. Для пропуска повторного раунда автор должен указать причину.
-        Согласование плана, проверка версии и разрешения остаются обязательными.
+        При любом выборе ревью запускается по плану. Для пропуска повторного раунда автор должен указать
+        причину. Согласование плана, проверка версии и разрешения остаются обязательными.
       </p>
       <div className="pc-flex">
-        <button disabled={busy} className="pc-primary">
+        {conflict && (
+          <div role="alert">
+            Настройки изменились в другом окне. Скопируйте нужные правки перед загрузкой.
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setDraft(undefined);
+                setShowDefaults(false);
+                setNotice("");
+              }}
+            >
+              Отменить свои правки и загрузить актуальные настройки
+            </button>
+          </div>
+        )}
+        <button disabled={busy || conflict} className="pc-primary">
           Сохранить
         </button>
         <button
@@ -291,7 +355,11 @@ export function Settings() {
           disabled={busy}
           onClick={() => {
             setShowDefaults(!showDefaults);
-            setNotice(showDefaults ? "" : "Выбраны значения по умолчанию. Для применения нажмите «Сохранить».");
+            setNotice(
+              showDefaults
+                ? ""
+                : "Выбраны значения по умолчанию. Созданные режимы сохранятся. Для применения нажмите «Сохранить».",
+            );
           }}
         >
           {showDefaults ? "Отменить сброс" : "Сбросить настройки"}

@@ -1,13 +1,6 @@
+import { stepLabel } from "../routes";
 import { useState } from "react";
-import {
-  missingParticipant,
-  names,
-  nextStops,
-  stopLabels,
-  type Command,
-  type Card,
-  type Step,
-} from "../pipeline";
+import { missingParticipant, nextStops, stopLabels, type Command, type Card, type Step } from "../pipeline";
 
 type Actions = { disabled: boolean; act: (input: Omit<Command, "id">) => Promise<void> };
 export function ContinueTask({ run, act, disabled }: Actions & { run: Card }) {
@@ -151,7 +144,7 @@ export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
         <select name="step" aria-label="Этап" defaultValue={options.at(-1)}>
           {options.map((step) => (
             <option key={step} value={step}>
-              {names[step]}
+              {stepLabel(run, step)}
             </option>
           ))}
         </select>

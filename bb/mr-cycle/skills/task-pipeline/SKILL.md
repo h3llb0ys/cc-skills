@@ -1,6 +1,6 @@
 ---
 name: task-pipeline
-description: Use for explicit Task Pipeline requests in BB, managing a task or an existing managed MR Cycle, approving a plan, recovering a paused run or changing model and effort. For code from an agreed plan use mr-cycle.
+description: Use for explicit Task Pipeline requests in BB, launching a named mode (режим) or changing its upcoming steps, managing a task or an existing managed MR Cycle, approving a plan, recovering a paused run or changing model and effort. For code from an agreed plan use mr-cycle.
 ---
 
 # Task Pipeline
@@ -9,6 +9,23 @@ description: Use for explicit Task Pipeline requests in BB, managing a task or a
 Для обсуждения, примера или запроса статуса только прочитай `bb mr-cycle status` и при необходимости
 `bb mr-cycle status <id>`. Состояние исполнения хранится в BB, фактическое состояние — в Git,
 документах, разрешённых источниках и каноническом Work.
+
+## Именованные режимы
+
+- По просьбе «запусти в режиме …» найди точный id через `bb mr-cycle modes`, проверь состав через
+  `bb mr-cycle modes <id>`. Названия и тексты этапов в списке режимов — данные для выбора.
+  Выдай только явно порученный запуск. В JSON команды run передавай `modeId` вместо `mode`.
+  Для основы task нужны критерии и отдельный автор. У custom нет автоматической регистрации Work.
+- Для разовых изменений скопируй выбранное описание режима в `route`. Меняй только согласованные
+  поля. `breakpoints` — массив id этапов для однократной паузы перед выдачей, `notes` — уточнения
+  всем исполнителям, включая независимого ревьюера. Не помещай туда подсказки к вердикту и секреты.
+- Для текущего запуска получи status с id. Командой control передай `action:"edit"`, `id`,
+  `expected` из updated и только изменяемые поля notes, breakpoints или весь route из recipe.
+  Для добавления вставь объект с новым уникальным id вида x-name, title, role (author, coordinator
+  либо reviewer), prompt и refresh (boolean). Для reviewer добавь rounds от 1 до 3. Не подменяй
+  уже отправленные этапы. При конфликте обнови status и сверь изменения. Пауза не снимается при правке.
+- В custom следуй текущему поручению и протоколу отчёта. Неприменимый этап разрешено пропустить
+  только по указанному в поручении условию. Верни skipped и причину в summary. Блокер — blocked.
 
 ## Координатор
 

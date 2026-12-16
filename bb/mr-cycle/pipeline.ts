@@ -1,56 +1,29 @@
 import { z } from "zod";
-import { STAGES } from "./model";
-
-// Keep order explicit: numeric object keys would sort ahead of setup.
-const workflow = [
-  ["setup", "Окружение", "setup"],
-  ["research", "Исследование", "research"],
-  ["spec", "Спецификация", "spec"],
-  ["plan", "План", "plan"],
-  ["approval", "Согласование плана", "plan"],
-  ["0", STAGES[0], "code"],
-  ["1", STAGES[1], "review"],
-  ["2", STAGES[2], "code"],
-  ["3", STAGES[3], "code"],
-  ["4", STAGES[4], "tests"],
-  ["5", STAGES[5], "review"],
-  ["6", STAGES[6], "review"],
-  ["7.1", "Пирамида · снизу", "tests"],
-  ["7.2", "Пирамида · сверху", "tests"],
-  ["7.3", "Пирамида · мутации", "tests"],
-  ["8", STAGES[8], "code"],
-  ["9", STAGES[9], "verify"],
-  ["verify", "Верификация", "verify"],
-  ["accept", "Приёмка координатором", "verify"],
-  ["done", "Готово", "verify"],
-] as const satisfies readonly (readonly [string, string, Refresh])[];
-export const steps = workflow.map(([id]) => id);
-export type Step = (typeof steps)[number];
-export const names = Object.fromEntries(workflow.map(([id, label]) => [id, label])) as Record<Step, string>;
-const refreshByStep = Object.fromEntries(workflow.map(([id, , refresh]) => [id, refresh])) as Record<
-  Step,
-  Refresh
->;
-
+import {
+  refreshByStep,
+  refreshLabels,
+  type Refresh,
+  type Step,
+  type Recipe,
+  recipeSchema,
+  stageId,
+  stageSchema,
+  customId,
+  builtIn,
+  stepLabel,
+  getStage,
+  isReviewStage,
+  routeIds,
+  validateRoute,
+  canSkip,
+} from "./routes";
+export { steps, names, refreshLabels, type Refresh, type Step } from "./routes";
 export const stopLabels = {
   research: "Исследование",
   spec: "Спецификация",
   plan: "Проверенный план",
   local: "Локальная готовность",
 };
-export const refreshLabels = {
-  setup: "При запуске",
-  research: "Перед исследованием",
-  spec: "Перед спецификацией",
-  plan: "Перед планом",
-  review: "Перед каждым ревью",
-  code: "Перед кодом",
-  tests: "Перед тестами",
-  fix: "При разборе замечаний",
-  verify: "Перед проверками",
-  resume: "При возобновлении",
-};
-export type Refresh = keyof typeof refreshLabels;
 export const gateLabels = {
   rules: "Перечитывание правил",
   proof: "Доказательства проверок",
@@ -61,7 +34,11 @@ const line = (max: number) => z.string().trim().min(1).max(max);
 const hash = z.string().regex(/^[a-f0-9]{64}$/, "Нужен полный SHA-256");
 export const thread = z.string().regex(/^thr_[a-zA-Z0-9_-]{1,120}$/);
 const role = z
-  .object({ providerId: line(128).optional(), model: line(180).optional(), reasoningLevel: line(80).optional() })
+  .object({
+    providerId: line(128).optional(),
+    model: line(180).optional(),
+    reasoningLevel: line(80).optional(),
+  })
   .strict();
 export type Role = z.infer<typeof role>;
 export function withRole(base: Role, override?: Role): Role {
@@ -100,9 +77,35 @@ export const profileSchema = z.object({
 });
 export type Profile = z.infer<typeof profileSchema>;
 
+export const settingsSchema = profileSchema.extend({
+  presets: z.array(recipeSchema).max(64).optional(),
+  defaultId: customId.optional(),
+  version: z.number().int().nonnegative().optional(),
+});
+export type SettingsData = z.infer<typeof settingsSchema>;
+export function catalog(cfg: SettingsData) {
+  return [builtIn("cycle", cfg.refresh), builtIn("task", cfg.refresh), ...(cfg.presets ?? [])];
+}
+export function listModes(cfg: SettingsData) {
+  return catalog(cfg).map(({ id, name, base, stages }) => ({
+    id,
+    name,
+    base,
+    count: stages.length,
+    isDefault: id === (cfg.defaultId ?? cfg.mode),
+  }));
+}
+const breakpoints = z.array(stageId).max(60);
+const notes = z.string().trim().max(4000);
 export const launchSchema = z
   .object({
     mode: mode.optional(),
+    requestId: line(128).optional(),
+    modeId: line(80).optional(),
+    replaceRoles: z.boolean().optional(),
+    route: recipeSchema.optional(),
+    breakpoints: breakpoints.optional(),
+    notes: notes.optional(),
     key: line(100),
     goal: line(4000),
     stop: stop.optional(),
@@ -125,11 +128,14 @@ export type Launch = z.infer<typeof launchSchema>;
 export const reportSchema = z
   .object({
     token: line(64),
-    outcome: z.enum(["done", "lgtm", "changes", "blocked", "stale"]),
+    outcome: z.enum(["done", "lgtm", "changes", "blocked", "stale", "skipped"]),
     summary: line(1400),
     proof: line(1800).optional(),
     rules: line(600).optional(),
-    workCommit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/, "Укажите полный SHA коммита Companion").optional(),
+    workCommit: z
+      .string()
+      .regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/, "Укажите полный SHA коммита Companion")
+      .optional(),
     workSkip: line(500).optional(),
     before: hash.optional(),
     revision: hash.optional(),
@@ -149,7 +155,7 @@ export const reportSchema = z
   })
   .strict();
 export type Report = z.infer<typeof reportSchema>;
-const stepSchema = z.enum(steps);
+const stepSchema = stageId;
 const kindSchema = z.enum(["work", "review", "resolve"]);
 const documentRef = z.object({ path: z.string(), revision: hash });
 const documentAssignment = z.discriminatedUnion("skill", [
@@ -162,6 +168,11 @@ export const boardOrigin = z.union([
 ]);
 export const runSchema = z.object({
   boardOrigin: boardOrigin.optional(),
+  requestOwner: thread.optional(),
+  recipe: recipeSchema.optional(),
+  breakpoints: breakpoints.optional(),
+  atBreakpoint: z.boolean().optional(),
+  notes: notes.optional(),
   id: z.string(),
   project: z.string(),
   coordinator: thread,
@@ -198,6 +209,7 @@ export const runSchema = z.object({
   history: z.array(
     z.object({
       step: stepSchema,
+      title: z.string().optional(),
       kind: kindSchema,
       round: z.number(),
       actor: thread,
@@ -231,9 +243,11 @@ export function canAssist(
 ) {
   return isActive(r) && !r.heldBy && !r.issue && !!(r.error || r.pending?.missingReport);
 }
-export function missingParticipant(r: Pick<Run, "kind" | "author" | "reviewer"> & { pending?: unknown }) {
+export function missingParticipant(
+  r: Pick<Run, "kind" | "author" | "reviewer"> & { pending?: { actor?: string } },
+) {
   const role = r.kind === "review" ? "reviewer" : "author";
-  return r.pending && !r[role] ? role : undefined;
+  return r.pending && !r.pending.actor && !r[role] ? role : undefined;
 }
 type QueueEntry = { pending?: unknown; paused: boolean; queuedAt?: number };
 export function reviewOrder(a: QueueEntry, b: QueueEntry) {
@@ -247,6 +261,7 @@ export function reviewOrder(a: QueueEntry, b: QueueEntry) {
 export const cardSchema = runSchema
   .omit({
     history: true,
+    recipe: true,
     request: true,
     profile: true,
     pending: true,
@@ -256,20 +271,25 @@ export const cardSchema = runSchema
   .extend({
     request: launchSchema.pick({ key: true, goal: true, criteria: true }).strip(),
     profile: profileSchema.pick({ mode: true, stop: true }),
+    recipe: recipeSchema
+      .extend({ stages: z.array(recipeSchema.shape.stages.element.pick({ id: true, title: true }).strip()) })
+      .optional(),
     position: z.string().optional(),
     label: z.string().optional(),
-    pending: z.object({ submitted: z.boolean(), missingReport: z.boolean().optional() }).optional(),
+    pending: z
+      .object({ actor: thread.optional(), submitted: z.boolean(), missingReport: z.boolean().optional() })
+      .optional(),
     repeatable: z.array(stepSchema),
     lastSummary: z.string().optional(),
   });
 export type Card = z.infer<typeof cardSchema>;
 
 // Step IDs are protocol names. The visible ordinal follows the selected route, including repeats.
-export function stageProgress({ profile, step }: Pick<Card, "profile" | "step">) {
-  const cycle = profile.mode === "cycle";
-  const first = cycle ? "0" : "setup";
-  const last = cycle ? "9" : profile.stop === "local" ? "accept" : profile.stop;
-  const route = steps.slice(steps.indexOf(first), steps.indexOf(last) + 1);
+export function stageProgress(r: Pick<Card, "profile" | "step" | "recipe">) {
+  const { profile, step } = r;
+  const all = routeIds(r);
+  const route =
+    profile.mode === "task" && profile.stop !== "local" ? all.slice(0, all.indexOf(profile.stop) + 1) : all;
   const index = step === "done" ? route.length : route.indexOf(step);
   if (index < 0) return null;
   const current = Math.min(index + 1, route.length);
@@ -281,10 +301,15 @@ export function card(r: Run): Card {
     cardSchema.parse({
       ...r,
       position: stageProgress(r)?.position,
-      label: names[r.step],
-      pending: r.pending && { submitted: !!r.pending.report, missingReport: r.pending.missingReport },
+      label: stepLabel(r, r.step),
+      pending: r.pending && {
+        actor: r.pending.actor,
+        submitted: !!r.pending.report,
+        missingReport: r.pending.missingReport,
+      },
       repeatable: repeatable(r),
-      lastSummary: r.step === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
+      lastSummary:
+        r.step === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
     }),
   );
 }
@@ -304,7 +329,12 @@ export const commandSchema = z.object({
     "reviewer",
     "author",
     "override",
+    "edit",
   ]),
+  route: recipeSchema.optional(),
+  expected: z.number().optional(),
+  breakpoints: breakpoints.optional(),
+  notes: notes.optional(),
   value: line(1200).optional(),
   step: stepSchema.optional(),
   stop: stop.optional(),
@@ -316,13 +346,37 @@ export type Command = z.infer<typeof commandSchema>;
 
 export function repeatable(r: Run) {
   const visited = new Set(r.history.map((h) => h.step));
-  return steps.slice(0, steps.indexOf(r.step) + 1).filter((step) => visited.has(step));
+  const progress = stageProgress(r);
+  return (
+    progress?.route.slice(0, progress.index + 1).filter((id) => id !== "approval" && visited.has(id)) ?? []
+  );
 }
 
-export function begin(id: string, project: string, coordinator: string, request: Launch, defaults: Profile): Run {
-  const profile = { ...defaults, mode: request.mode ?? defaults.mode, stop: request.stop ?? defaults.stop };
+export function begin(
+  id: string,
+  project: string,
+  coordinator: string,
+  input: Launch,
+  defaults: SettingsData,
+): Run {
+  const { route, breakpoints, notes, ...request } = input;
+  const chosen = request.modeId ?? request.mode ?? defaults.defaultId ?? defaults.mode;
+  const saved = catalog(defaults).find((m) => m.id === chosen || m.name === chosen);
+  if (!saved) throw Error("Режим не найден. Проверьте список режимов.");
+  const recipe = route ?? saved;
+  if (recipe.id !== saved.id || recipe.base !== saved.base) throw Error("Выбран другой режим.");
+  validateRoute(recipe);
+  validateStops(recipe, breakpoints);
+  const profile = profileSchema.parse({
+    ...defaults,
+    mode: recipe.base === "task" ? "task" : "cycle",
+    stop: request.stop ?? defaults.stop,
+  });
+  if (request.mode && request.mode !== profile.mode) throw Error("Несовместимый режим запуска.");
+
   for (const key of ["coordinator", "author", "reviewer"] as const) {
-    profile[key] = withRole(defaults[key], request[key]);
+    const override = request[key];
+    profile[key] = request.replaceRoles && override ? override : withRole(defaults[key], override);
   }
   if (request.companion !== undefined) profile.companion = request.companion;
   if (profile.mode === "task" && profile.companion && !profile.companion.startsWith("/"))
@@ -330,7 +384,8 @@ export function begin(id: string, project: string, coordinator: string, request:
   if (profile.mode === "task" && (!request.criteria.length || !request.authorThread))
     throw Error("Для задачи укажите критерии и authorThread (существующий ID или new по явному поручению).");
   const { approved, approvedRevision, sources } = request;
-  if (!!approved !== !!approvedRevision) throw Error("Укажите основание согласования и SHA-256 плана вместе.");
+  if (!!approved !== !!approvedRevision)
+    throw Error("Укажите основание согласования и SHA-256 плана вместе.");
   const pinned = profile.mode === "cycle" && approvedRevision;
   if (pinned && !sources[0]?.startsWith("/"))
     throw Error("Укажите абсолютный путь к согласованному плану первым в sources.");
@@ -338,10 +393,15 @@ export function begin(id: string, project: string, coordinator: string, request:
   const reviewer = request.reviewerThread === "new" ? undefined : request.reviewerThread;
   if (reviewer && (reviewer === author || reviewer === coordinator))
     throw Error("Нужен независимый тред ревьюера.");
-  if (profile.mode === "task" && coordinator === author) throw Error("Для Task Pipeline нужен отдельный автор.");
-  return {
+  if (profile.mode === "task" && coordinator === author)
+    throw Error("Для Task Pipeline нужен отдельный автор.");
+  const run: Run = {
     id,
+    recipe,
+    notes,
+    breakpoints,
     project,
+    requestOwner: request.requestId ? coordinator : undefined,
     coordinator,
     author,
     reviewer,
@@ -350,7 +410,7 @@ export function begin(id: string, project: string, coordinator: string, request:
     baseline: request.baseline,
     plan: pinned ? { path: sources[0], revision: pinned } : undefined,
     approval: pinned ? approved : undefined,
-    step: profile.mode === "cycle" ? "0" : "setup",
+    step: recipe.stages[0].id,
     kind: "work",
     round: 0,
     updated: Date.now(),
@@ -361,6 +421,56 @@ export function begin(id: string, project: string, coordinator: string, request:
     links: [],
     answers: [],
   };
+  pauseBefore(run);
+  return run;
+}
+
+function validateStops(recipe: Recipe, points?: string[]) {
+  if (points?.some((id) => id === "approval" || !recipe.stages.some((s) => s.id === id)))
+    throw Error("Укажите существующий этап для паузы.");
+}
+
+function pauseBefore(r: Run) {
+  r.atBreakpoint = undefined;
+  if (!r.breakpoints?.includes(r.step)) return;
+  r.atBreakpoint = true;
+  r.paused = true;
+  r.heldBy = "coordinator";
+  r.breakpoints = r.breakpoints.filter((id) => id !== r.step);
+}
+
+const stageFields = stageSchema.keyof().options;
+export function editRun(r: Run, input: Command) {
+  if (input.expected !== r.updated) throw Error("Запуск изменился. Откройте маршрут заново.");
+  const old = r.recipe ?? builtIn(r.profile.mode, r.profile.refresh);
+  const next = input.route ?? old;
+  if (next.base !== old.base || next.id !== old.id || next.name !== old.name)
+    throw Error("Нельзя подменить режим запуска.");
+  validateRoute(next);
+  const frozen = lockedCount(r, old);
+  if (
+    old.stages
+      .slice(0, frozen)
+      .some((s, i) => !next.stages[i] || stageFields.some((key) => s[key] !== next.stages[i][key])) ||
+    (old.stages[frozen]?.id === r.step && next.stages[frozen]?.id !== r.step)
+  )
+    throw Error("Выданные поручения изменять нельзя.");
+  const points = input.breakpoints ?? r.breakpoints?.filter((id) => next.stages.some((s) => s.id === id));
+  validateStops(next, points);
+  if (
+    points?.some(
+      (id) => next.stages.findIndex((s) => s.id === id) <= old.stages.findIndex((s) => s.id === r.step),
+    )
+  )
+    throw Error("Пауза доступна только перед следующим этапом.");
+  r.recipe = next;
+  r.breakpoints = points;
+  r.notes = input.notes ?? r.notes;
+}
+
+export function lockedCount(r: Pick<Run, "step" | "atBreakpoint">, recipe: Recipe) {
+  if (r.step === "done") return recipe.stages.length;
+  return recipe.stages.findIndex((s) => s.id === r.step) + (r.atBreakpoint ? 0 : 1);
 }
 
 export const isDocument = (step: Step) => step === "spec" || step === "plan";
@@ -407,8 +517,31 @@ export function checkReport(r: Run, result: Report) {
   if (result.outcome === "blocked" || result.outcome === "stale") {
     return;
   }
+  const warnings: string[] = [];
+  if (result.workSkip) warnings.push("Work без коммита · " + result.workSkip);
+  function missing(name: keyof Profile["gates"], message: string) {
+    if (r.profile.gates[name] === "block") throw Error(message);
+    if (r.profile.gates[name] === "warn") warnings.push(message);
+  }
+  if (result.outcome === "skipped") {
+    if (
+      !canSkip(r) ||
+      result.productionChanged ||
+      result.question ||
+      result.skip ||
+      result.revision !== r.revision ||
+      (r.revision && result.before !== r.revision)
+    )
+      throw Error(
+        "Пропустить можно только неприменимое поручение без изменений. При блокере верните blocked.",
+      );
+    if (!result.rules && needsRules(r)) missing("rules", "Нет отчёта о перечитанных правилах.");
+    return warnings.join(" ") || undefined;
+  }
   if (r.pending.registerWork && !result.workCommit && !result.workSkip)
     throw Error("Укажите полный SHA в workCommit или причину пропуска коммита Companion в workSkip.");
+  if (r.recipe?.base === "custom" && isReviewStage(r) && r.kind === "work" && !result.artifact)
+    throw Error("Укажите источник для ревью в artifact.");
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
   if ((r.step === "setup" || r.step === "0") && !(result.workspace?.startsWith("/") && result.baseline))
@@ -423,26 +556,36 @@ export function checkReport(r: Run, result: Report) {
   const document = isDocument(r.step);
   if (document && r.kind === "work") {
     const path = result.artifact;
-    if (!path?.startsWith("/") || path.split("/").slice(1).some((part) => !part || part === "." || part === ".."))
+    if (
+      !path?.startsWith("/") ||
+      path
+        .split("/")
+        .slice(1)
+        .some((part) => !part || part === "." || part === "..")
+    )
       throw Error("Укажите нормализованный абсолютный путь к документу.");
   }
   if (r.kind !== "work" && result.artifact && result.artifact !== r.artifact)
     throw Error("Артефакт изменился. Верните stale.");
-  if (!["setup", "research"].includes(r.step) && !result.revision) throw Error("Укажите revision.");
+  if (
+    !["setup", "research"].includes(r.step) &&
+    (r.recipe?.base !== "custom" || isReviewStage(r) || r.revision) &&
+    !result.revision
+  )
+    throw Error("Укажите revision.");
   if (reviewing && result.revision !== r.revision) throw Error("Редакция ревью изменилась. Верните stale.");
   if (r.revision && result.before !== r.revision)
     throw Error("Проверьте исходную редакцию. При расхождении верните stale.");
-  if (r.revision && ((r.step === "6" && r.kind === "work") || isReport(r.step)) && result.revision !== r.revision)
+  if (
+    r.revision &&
+    ((isReviewStage(r) && r.kind === "work") || isReport(r.step)) &&
+    result.revision !== r.revision
+  )
     throw Error("Менялся проверяемый diff. Верните stale и повторите затронутые этапы.");
   if (checkProduction(r.step) && result.productionChanged === undefined)
     throw Error("Укажите productionChanged для решения о повторе пирамиды.");
-  if (result.skip && r.kind !== "resolve") throw Error("Пропуск раунда возможен только при разборе вердикта.");
-  const warnings: string[] = [];
-  if (result.workSkip) warnings.push("Work без коммита · " + result.workSkip);
-  function missing(name: keyof Profile["gates"], message: string) {
-    if (r.profile.gates[name] === "block") throw Error(message);
-    if (r.profile.gates[name] === "warn") warnings.push(message);
-  }
+  if (result.skip && r.kind !== "resolve")
+    throw Error("Пропуск раунда возможен только при разборе вердикта.");
   if (!result.proof) missing("proof", "Нет доказательств проверки.");
   if (isFinalCheck(r.step) && result.evidence?.length !== r.request.criteria.length)
     missing("proof", "В evidence укажите результат для каждого критерия по порядку.");
@@ -452,17 +595,23 @@ export function checkReport(r: Run, result: Report) {
 }
 
 export function needsRules(r: Run) {
+  const stage = getStage(r);
+  if (stage && (r.kind === "work" || stage.id.startsWith("x-")))
+    return stage.refresh || (r.resumed && r.profile.refresh.includes("resume"));
   const refresh = r.kind === "work" ? refreshByStep[r.step] : r.kind === "review" ? "review" : "fix";
   return r.profile.refresh.includes(refresh) || (r.resumed && r.profile.refresh.includes("resume"));
 }
 
 export function move(r: Run, next: Step) {
   r.step = next;
+  pauseBefore(r);
   r.round = 0;
   r.kind = "work";
   r.queuedAt = undefined;
   if (next !== "approval") r.artifact = undefined;
-  if (isDocument(next) || next === "0") r.revision = undefined;
+  // Different free-form stages may work on unrelated documents. Pin one revision throughout each review.
+  if (isDocument(next) || next === "0" || (next !== "done" && r.recipe?.base === "custom"))
+    r.revision = undefined;
 }
 function queueReview(r: Run) {
   r.kind = "review";
@@ -479,6 +628,7 @@ export function settle(r: Run) {
   r.assistance = undefined;
   r.history.push({
     step: r.step,
+    title: stepLabel(r, r.step),
     kind: r.kind,
     round: r.round,
     actor: r.pending.actor,
@@ -494,12 +644,13 @@ export function settle(r: Run) {
     r.error = result.summary;
     return;
   }
+  if (result.outcome === "skipped") return advance(r, false);
   if (r.step === "setup" || r.step === "0") {
     r.workspace = result.workspace;
     r.baseline = result.baseline;
   }
   const doc = isDocument(r.step);
-  if (r.kind === "work" && (doc || r.step === "6")) r.artifact = result.artifact;
+  if (r.kind === "work" && (doc || isReviewStage(r))) r.artifact = result.artifact;
   if (r.step !== "research" && r.step !== "setup") r.revision = result.revision;
   r.links = [
     ...new Set([...r.links, ...(result.links ?? []), ...(doc && result.artifact ? [result.artifact] : [])]),
@@ -509,10 +660,15 @@ export function settle(r: Run) {
     r.queuedAt = undefined;
     return;
   }
-  if (doc || r.step === "6") {
+  if (doc || isReviewStage(r)) {
     if (r.kind === "work") return queueReview(r);
     const changed = previous !== result.revision;
-    const repeat = doc ? r.round < r.profile.rounds : r.round < 2 || (r.round === 2 && changed);
+    const rounds = getStage(r)?.rounds;
+    const repeat = rounds
+      ? r.round < rounds
+      : doc
+        ? r.round < r.profile.rounds
+        : r.round < 2 || (r.round === 2 && changed);
     if (repeat && !result.skip) return queueReview(r);
     if (changed) {
       r.warning = "Последние правки после вердикта ревьюер не проверял.";
@@ -523,17 +679,24 @@ export function settle(r: Run) {
       if (r.request.approvedRevision === r.revision) r.approval = r.request.approved;
     }
   }
-  // Research may end with a decision for the coordinator. A final code report must account for that decision.
-  if (r.issue && (r.step === r.profile.stop || isReport(r.step))) {
+  advance(r, !!result.productionChanged);
+}
+function advance(r: Run, productionChanged: boolean) {
+  const route = routeIds(r);
+  const milestone = r.profile.mode === "task" && r.step === r.profile.stop;
+  const last = r.step === route.at(-1);
+  if (r.issue && (milestone || isReport(r.step) || last)) {
     r.paused = true;
-    r.afterAnswer = r.step === r.profile.stop ? "finish" : "resume";
+    r.afterAnswer = milestone || (last && r.recipe?.base === "custom") ? "finish" : "resume";
     return;
   }
-  if (r.step === r.profile.stop || r.step === "accept" || (r.step === "9" && r.profile.mode === "cycle"))
-    return move(r, "done");
+  if (milestone || last) return move(r, "done");
   if (r.step === "plan" && r.approval && !r.issue) return move(r, "0");
-  if (result.productionChanged && checkProduction(r.step)) return move(r, "7.1");
-  move(r, steps[steps.indexOf(r.step) + 1]);
+  const index = route.indexOf(r.step);
+  const firstTest = route.findIndex((id) => id.startsWith("7."));
+  if (productionChanged && checkProduction(r.step) && firstTest >= 0 && firstTest <= index)
+    return move(r, route[firstTest]);
+  move(r, route[index + 1] ?? "done");
   if (r.issue && isReport(r.step)) {
     r.paused = true;
     r.afterAnswer = "resume";

@@ -9,7 +9,8 @@ import {
   jsonData,
   missingParticipant,
   move,
-  profileSchema,
+  settingsSchema,
+  editRun,
   isActive,
   isDocument,
   repeatable,
@@ -17,15 +18,15 @@ import {
   thread,
   settle,
   sourceSpec,
-  steps,
   withRole,
   type Command,
   type Launch,
-  type Profile,
+  type SettingsData,
   type Report,
   type Role,
   type Run,
 } from "./pipeline";
+import { getStage, isReviewStage, isCustom, validateRoute, routeIds, builtIn } from "./routes";
 import { prompt } from "./prompts";
 
 import { boardTag } from "./contract";
@@ -44,7 +45,7 @@ export function runner(bb: BbPluginApi) {
   const { threads } = bb.sdk;
   const { runs, serial, persist } = runStore(bb);
   async function profile() {
-    return profileSchema.parse((await kv.get(PROFILE)) ?? {});
+    return settingsSchema.parse((await kv.get(PROFILE)) ?? {});
   }
   const active = () => [...runs.values()].filter(isActive);
   const forAuthor = (id: string) => active().find((r) => r.author === id);
@@ -69,7 +70,8 @@ export function runner(bb: BbPluginApi) {
     if (requested?.providerId && requested.providerId !== providerId)
       throw Error("У треда другой провайдер. Выберите совместимый тред.");
     const defaults = r.profile[role];
-    if (defaults.providerId && defaults.providerId !== providerId) r.profile[role] = { providerId, ...requested };
+    if (defaults.providerId && defaults.providerId !== providerId)
+      r.profile[role] = { providerId, ...requested };
   }
 
   async function participant(id: string, project: string) {
@@ -86,15 +88,17 @@ export function runner(bb: BbPluginApi) {
       r.step === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
     // Reviewers can be in a different environment with a different edition of the same skill.
     if (r.kind !== "work") {
-      const last = [...r.history].reverse().find(
-        (h) => h.step === r.step && h.report.outcome !== "blocked" && h.report.outcome !== "stale",
-      );
+      const last = [...r.history]
+        .reverse()
+        .find((h) => h.step === r.step && h.report.outcome !== "blocked" && h.report.outcome !== "stale");
       if (last?.report.skillFile) return { document, skillFile: last.report.skillFile };
     }
-    const authorEnv = r.kind === "review" ? (await participant(r.author!, r.project)).environmentId : environmentId;
+    const authorEnv =
+      r.kind === "review" ? (await participant(r.author!, r.project)).environmentId : environmentId;
     const { skills } = await bb.sdk.skills.list({ projectId: r.project, environmentId: authorEnv ?? null });
     const skill =
-      skills.find((s) => s.name === document.skill) ?? skills.find((s) => s.name === "superpowers:" + document.skill);
+      skills.find((s) => s.name === document.skill) ??
+      skills.find((s) => s.name === "superpowers:" + document.skill);
     if (!skill?.filePath)
       throw Error(`В окружении автора не найден /${document.skill}. Проверьте bb skill list --json.`);
     return { document, skillFile: skill.filePath };
@@ -102,7 +106,11 @@ export function runner(bb: BbPluginApi) {
 
   async function dispatch(r: Run) {
     const review = r.kind === "review";
-    const role = review ? "reviewer" : r.step === "accept" ? "coordinator" : "author";
+    const role = review
+      ? "reviewer"
+      : r.step === "accept" || (r.kind === "work" && getStage(r)?.role === "coordinator")
+        ? "coordinator"
+        : "author";
     const config: Role = withRole(r.profile[role], r.nextRole);
     const assigned = r[role];
     let target = assigned ? await participant(assigned, r.project) : undefined;
@@ -131,7 +139,7 @@ export function runner(bb: BbPluginApi) {
       }
     }
     const files = await assignmentFiles(r, target?.environmentId);
-    if (review && actor && (r.step === "6" || (await kv.get("review-task:" + actor)) !== r.id)) {
+    if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor });
       // Older SDK versions returned only { ok: true }.
       if (!reset.ok || ("progress" in reset && reset.progress !== "complete"))
@@ -206,7 +214,7 @@ export function runner(bb: BbPluginApi) {
   }
 
   async function notify(r: Run, message: string) {
-    if (r.author === r.coordinator || r.step === "accept") return;
+    if (r.author === r.coordinator || r.step === "accept" || !r.author) return;
     try {
       await sendToCoordinator(
         r,
@@ -220,14 +228,15 @@ export function runner(bb: BbPluginApi) {
 
   async function complete(r: Run) {
     const result = r.pending!.report!;
-    const accepting = r.step === "accept";
+    const coordinatorTurn = r.pending?.actor === r.coordinator;
     const previousQuestion = r.issue?.question;
     settle(r);
     await persist(r);
     if (r.issue && r.issue.question !== previousQuestion) await notify(r, r.issue.question);
     else if (r.error) await notify(r, r.error);
-    else if (r.step === "approval" && !r.issue) await notify(r, "План готов. Требуется решение пользователя.");
-    else if (r.step === "done" && !accepting) await notify(r, "Завершено. " + result.summary);
+    else if (r.step === "approval" && !r.issue)
+      await notify(r, "План готов. Требуется решение пользователя.");
+    else if (r.step === "done" && !coordinatorTurn) await notify(r, "Завершено. " + result.summary);
   }
 
   async function interrupt(r: Run, message: string, unavailable = false) {
@@ -278,8 +287,27 @@ export function runner(bb: BbPluginApi) {
 
   async function launch(request: Launch, coordinator: string, origin?: Run["boardOrigin"]) {
     const ctx = await get(coordinator);
+    if (request.requestId) {
+      const previous = [...runs.values()].find(
+        (x) => x.requestOwner === coordinator && x.request.requestId === request.requestId,
+      );
+      if (previous) {
+        if (previous.request.key !== request.key || previous.request.modeId !== request.modeId)
+          throw Error("Идентификатор запроса уже занят.");
+        return previous;
+      }
+    }
     const existing = active().find((r) => r.project === ctx.projectId && r.request.key === request.key);
     if (existing) {
+      if (request.requestId)
+        throw Error("По этому ключу уже есть другой запуск. Проверьте его перед повтором.");
+      const requested = request.modeId ?? request.mode;
+      if (
+        requested &&
+        requested !== (existing.recipe?.id ?? existing.profile.mode) &&
+        requested !== existing.recipe?.name
+      )
+        throw Error("Задача уже выполняется в другом режиме.");
       if (origin && JSON.stringify(origin) !== JSON.stringify(existing.boardOrigin))
         throw Error("Уже есть запуск с этим ключом. Открой его на доске и проверь связь.");
       return existing;
@@ -309,7 +337,11 @@ export function runner(bb: BbPluginApi) {
   async function report(id: string, result: Report) {
     const r = active().find((x) => x.pending?.actor === id && x.pending.token === result.token);
     if (!r) {
-      if ([...runs.values()].some((x) => x.history.some((h) => h.actor === id && h.report.token === result.token)))
+      if (
+        [...runs.values()].some((x) =>
+          x.history.some((h) => h.actor === id && h.report.token === result.token),
+        )
+      )
         return "Отчёт уже принят.";
       throw Error("Чужой или устаревший запрос.");
     }
@@ -323,6 +355,7 @@ export function runner(bb: BbPluginApi) {
 
   function unpause(r: Run) {
     r.paused = false;
+    r.atBreakpoint = undefined;
     r.heldBy = undefined;
     r.resumed = true;
     r.error = undefined;
@@ -343,7 +376,7 @@ export function runner(bb: BbPluginApi) {
       } else if (report && actor) {
         r.error = undefined;
         await complete(r);
-        if (r.error || r.afterAnswer) return;
+        if (r.error || r.afterAnswer || r.atBreakpoint) return;
       } else if (action === "retry" && value) {
         r.answers.push("Повтор запроса — " + value);
         r.pending = undefined;
@@ -410,23 +443,26 @@ export function runner(bb: BbPluginApi) {
 
   function repeat(r: Run, input: Command) {
     const { value } = input;
-    if (r.pending || !input.step || !value || !repeatable(r).includes(input.step))
+    const step = input.step;
+    if (r.pending || !step || !value || !repeatable(r).includes(step))
       throw Error("Укажите пройденный этап и основание возврата, дождитесь конца хода.");
     checkAvailable(r);
-    if (r.profile.mode === "task" && steps.indexOf(input.step) <= steps.indexOf("plan")) {
+    const ids = routeIds(r);
+    if (r.profile.mode === "task" && ids.indexOf(step) <= ids.indexOf("plan")) {
       r.approval = undefined;
       r.plan = undefined;
     }
     r.needsRepeat = false;
-    r.answers.push("Повтор " + input.step + " — " + value);
+    r.answers.push("Повтор " + step + " — " + value);
     r.afterAnswer = undefined;
-    if (steps.indexOf(input.step) <= steps.indexOf("8")) r.revision = undefined;
-    if (input.step === "0" && r.profile.mode === "cycle") {
+    if (!["9", "verify", "accept"].includes(step)) r.revision = undefined;
+    r.breakpoints = r.breakpoints?.filter((id) => ids.indexOf(id) > ids.indexOf(step));
+    if (step === "0" && r.profile.mode === "cycle") {
       r.workspace = undefined;
       r.baseline = r.request.baseline;
     }
     unpause(r);
-    move(r, input.step);
+    move(r, step);
   }
 
   async function assign(r: Run, action: "transfer" | "author" | "reviewer", value?: string) {
@@ -476,6 +512,7 @@ export function runner(bb: BbPluginApi) {
     const { value, action } = input;
     if (action === "assist") return assist(r);
     if (action !== "override") r.assistance = undefined;
+    if (action === "edit") editRun(r, input);
     if (action === "continue") extend(r, input);
     if (action === "pause") {
       r.paused = true;
@@ -518,7 +555,10 @@ export function runner(bb: BbPluginApi) {
     }
     await persist(r);
     if (action === "transfer" && !r.paused)
-      await notify(r, "Вам передано управление. Восстановите контекст из статуса, документов и рабочей памяти.");
+      await notify(
+        r,
+        "Вам передано управление. Восстановите контекст из статуса, документов и рабочей памяти.",
+      );
     await pump();
     return r;
   }
@@ -526,15 +566,42 @@ export function runner(bb: BbPluginApi) {
   return {
     read,
     profile,
-    save: (cfg: Profile) =>
+    route: (id: string) =>
+      read((rows) => {
+        const r = rows.find((x) => x.id === id);
+        if (!r) throw Error("Запуск не найден.");
+        return jsonData({
+          recipe: r.recipe ?? builtIn(r.profile.mode, r.profile.refresh),
+          updated: r.updated,
+        });
+      }),
+    save: (cfg: SettingsData) =>
       serial(async () => {
+        const current = await profile();
+        if (current.version !== cfg.version) throw Error("Настройки изменились. Обновите список режимов.");
+        const reserved = new Set(["task", "cycle", "mr cycle", "task pipeline"]);
+        for (const m of cfg.presets ?? []) {
+          validateRoute(m);
+          const name = m.name.toLowerCase();
+          if (!isCustom(m.id) || reserved.has(m.id) || reserved.has(name) || m.id === name)
+            throw Error("Названия и идентификаторы режимов должны быть уникальными.");
+          reserved.add(m.id);
+          reserved.add(name);
+        }
+        if (cfg.defaultId && !cfg.presets?.some((m) => m.id === cfg.defaultId))
+          throw Error("Режим по умолчанию не найден.");
+        cfg = jsonData({ ...cfg, version: (current.version ?? 0) + 1 });
+        if (Buffer.byteLength(JSON.stringify(cfg)) > 220000)
+          throw Error("Слишком большой список режимов. Сократите промпты или сошлитесь на скил.");
         await kv.set(PROFILE, cfg);
         bb.rpc.experimental_invalidate([boardTag]);
         return cfg;
       }),
-    launch: (req: Launch, threadId: string, origin?: Run["boardOrigin"]) => serial(async () => structuredClone(await launch(req, threadId, origin))),
+    launch: (req: Launch, threadId: string, origin?: Run["boardOrigin"]) =>
+      serial(async () => structuredClone(await launch(req, threadId, origin))),
     report: (id: string, result: Report) => serial(() => report(id, result)),
-    command: (input: Command, caller?: string) => serial(async () => structuredClone(await change(input, caller))),
+    command: (input: Command, caller?: string) =>
+      serial(async () => structuredClone(await change(input, caller))),
     idle: (id: string) => serial(() => reconcile(id)),
     recover: (signal?: AbortSignal) => serial(() => reconcile(undefined, signal)),
     fail: (id: string, reason = FAILED_TURN, unavailable = false) =>

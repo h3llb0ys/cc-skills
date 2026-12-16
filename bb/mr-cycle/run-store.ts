@@ -44,7 +44,7 @@ export function runStore(bb: BbPluginApi) {
     return next;
   }
   async function persist(r: Run) {
-    r.updated = Date.now();
+    r.updated = Math.max(Date.now(), r.updated + 1);
     // Keep old receipts immutable. Only switch the manifest after the page is durable.
     const archive = pages.get(r.id) ?? { count: 0, keys: [] };
     const row = jsonData({

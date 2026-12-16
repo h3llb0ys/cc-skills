@@ -11,6 +11,7 @@ const toThread = vi.fn();
 const toPluginPanel = vi.fn();
 const call = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ id: "new" }));
 const profile = profileSchema.parse({ reviewer: {} });
+let settings = { ...profile, version: undefined as number | undefined };
 let jira: Record<string, unknown[]> = {};
 let rows: Run[] = [];
 let pins: { threadId: string; project: string; title: string }[] = [];
@@ -42,17 +43,19 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
     data:
-      method === "board_jira"
-        ? jira
-        : method === "profile"
-          ? profile
-          : method === "runs"
-            ? rows.map(card)
-            : method === "pins"
-              ? pins
-              : method === "history"
-                ? []
-                : undefined,
+      method === "route" && rows[0]
+        ? { recipe: rows[0].recipe, updated: rows[0].updated }
+        : method === "board_jira"
+          ? jira
+          : method === "profile"
+            ? settings
+            : method === "runs"
+              ? rows.map(card)
+              : method === "pins"
+                ? pins
+                : method === "history"
+                  ? []
+                  : undefined,
     refetch: async () => {},
   }),
   experimental_useProviders: () => ({ providers: [{ id: "acp", displayName: "Antigravity" }] }),
@@ -63,6 +66,7 @@ function run() {
 }
 afterEach(() => {
   cleanup();
+  settings = { ...profile, version: undefined };
   call.mockClear();
   toPluginPanel.mockClear();
   toThread.mockClear();
@@ -701,4 +705,151 @@ it("keeps a favorite visible once and restores the inspector width on remount", 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("retains draft modes on reset and allows reloading a conflicting profile", () => {
+  const view = render(<Settings />);
+  fireEvent.click(screen.getByText("＋ Создать режим"));
+  fireEvent.change(screen.getByLabelText("Название режима"), { target: { value: "Проверка" } });
+  fireEvent.click(screen.getByText("Сбросить настройки"));
+  expect((screen.getByLabelText("Название режима") as HTMLInputElement).value).toBe("Проверка");
+  settings = { ...profile, version: 2 };
+  view.rerender(<Settings />);
+  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByText(/Отменить свои правки/));
+  expect(screen.queryByDisplayValue("Проверка")).toBeNull();
+  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(false);
+});
+it("creates a mode from four fields and keeps round controls specific to the reviewer", async () => {
+  render(<Settings />);
+  fireEvent.click(screen.getByText("＋ Создать режим"));
+  const input = (key: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(key), { target: { value } });
+  input("Название режима", "Контроль");
+  input("Название", "Проверка дат");
+  input("Промпт", "Сверь дни");
+  expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
+  fireEvent.click(screen.getByTitle("Дублировать как поручение"));
+  input("Название", "Ревью дат");
+  input("Исполнитель", "reviewer");
+  input("Раунды ревью", "3");
+  fireEvent.click(screen.getByTitle("Поднять"));
+  const selector = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
+  const modeId = selector.options[2].value;
+  input("Режим по умолчанию", modeId);
+  call.mockResolvedValueOnce(profile);
+  fireEvent.click(screen.getByText("Сохранить"));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "save_profile",
+      expect.objectContaining({
+        defaultId: modeId,
+        presets: [
+          expect.objectContaining({
+            name: "Контроль",
+            stages: [
+              expect.objectContaining({ role: "reviewer", rounds: 3, title: "Ревью дат" }),
+              expect.objectContaining({ role: "author", title: "Проверка дат" }),
+            ],
+          }),
+        ],
+      }),
+    ),
+  );
+});
+it("overrides a single launch with a pause and a pinned instruction", async () => {
+  const preset = {
+    id: "x-check",
+    name: "Даты",
+    base: "custom" as const,
+    stages: [{ id: "x-a", title: "Тесты", role: "author" as const, refresh: false, prompt: "Проверь SQL" }],
+  };
+  const root = render(
+    <Launch profile={profile} preset={preset} threadId="thr_a" done={vi.fn()} cancel={vi.fn()} />,
+  );
+  const form = root.container.querySelector("form")!;
+  fireEvent.change(form.querySelector('[name="key"]')!, { target: { value: "Demo" } });
+  fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Перепроверь" } });
+  fireEvent.change(screen.getByLabelText("Закреплённые вводные"), { target: { value: "UTC" } });
+  fireEvent.click(screen.getByLabelText("Пауза перед этапом"));
+  fireEvent.submit(form);
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "launch",
+      expect.objectContaining({
+        request: expect.objectContaining({
+          modeId: preset.id,
+          notes: "UTC",
+          breakpoints: ["x-a"],
+          route: expect.objectContaining({ stages: [expect.objectContaining({ prompt: "Перепроверь" })] }),
+        }),
+      }),
+    ),
+  );
+  expect(preset.stages[0].prompt).toBe("Проверь SQL");
+});
+
+it("previews a copy without carrying pinned notes or the run's brief into settings", async () => {
+  const task = run();
+  task.notes = "Только январь";
+  task.step = "done";
+  rows = [task];
+  render(<TaskCard run={card(task)} expanded />);
+  fireEvent.click(screen.getByText("Этапы и вводные"));
+  expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).disabled).toBe(true);
+  fireEvent.click(screen.getByText("Сохранить как режим…"));
+  expect(call).not.toHaveBeenCalled();
+  expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText("Название режима"), { target: { value: "Проверка релиза" } });
+  call.mockResolvedValueOnce(profile).mockResolvedValueOnce(profile);
+  fireEvent.click(screen.getByText("Сохранить режим"));
+  await screen.findByText("Режим сохранён в настройках.");
+  const saved = call.mock.calls[1][1] as { presets: unknown[] };
+  expect(saved.presets).toMatchObject([
+    { name: "Проверка релиза", base: "cycle", stages: task.recipe!.stages },
+  ]);
+  expect(JSON.stringify(saved)).not.toContain(task.notes);
+  expect(JSON.stringify(saved)).not.toContain(task.request.goal);
+});
+it("edits the pre-dispatch prompt and sends a versioned change without resuming", async () => {
+  const task = run();
+  task.atBreakpoint = task.paused = true;
+  rows = [task];
+  render(<TaskCard run={card(task)} expanded />);
+  fireEvent.click(screen.getByText("Проверить поручение"));
+  fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Сверь границы периода" } });
+  fireEvent.click(screen.getByText("Применить к запуску"));
+  await waitFor(() => expect(call).toHaveBeenCalledOnce());
+  expect(call.mock.calls[0]).toMatchObject([
+    "change",
+    { id: task.id, expected: task.updated, action: "edit" },
+  ]);
+});
+
+it("waits for a matching route and preserves edits when the run advances", () => {
+  const task = run();
+  rows = [{ ...task, updated: task.updated - 1 }];
+  const view = render(<TaskCard run={card(task)} expanded />);
+  fireEvent.click(screen.getByText("Этапы и вводные"));
+  screen.getByText("Загрузка этапов…");
+  rows = [task];
+  view.rerender(<TaskCard run={card(task)} expanded />);
+  fireEvent.change(screen.getByLabelText("Закреплённые вводные"), { target: { value: "UTC" } });
+  view.rerender(<TaskCard run={card({ ...task, updated: task.updated + 1 })} expanded />);
+  expect(screen.getByDisplayValue("UTC")).toBeTruthy();
+  expect((screen.getByText("Применить к запуску") as HTMLButtonElement).disabled).toBe(true);
+});
+it("resets a role for one launch even after JSON serialization", async () => {
+  const cfg = { ...profile, reviewer: { providerId: "acp", model: "g", reasoningLevel: "high" } };
+  const root = render(<Launch profile={cfg} threadId="thr_a" done={vi.fn()} cancel={vi.fn()} />);
+  const form = root.container.querySelector("form")!;
+  fireEvent.change(form.querySelector('[name="key"]')!, { target: { value: "Demo" } });
+  fireEvent.change(screen.getByLabelText("Ревьюер · провайдер"), { target: { value: "" } });
+  fireEvent.submit(form);
+  await waitFor(() => expect(call).toHaveBeenCalledOnce());
+  const request = launchSchema.parse({
+    ...JSON.parse(JSON.stringify(call.mock.calls[0][1])).request,
+    goal: "Test",
+  });
+  expect(begin("one", "proj", "thr_a", request, cfg).profile.reviewer).toEqual({});
 });

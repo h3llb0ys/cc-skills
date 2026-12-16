@@ -503,3 +503,31 @@
 .pc-evidence>summary { color:var(--muted-foreground);cursor:pointer }
 .cb-inside .pc-nav { border-top:1px solid var(--border);margin-top:4px;padding-top:6px;gap:4px }
 .cb-inside .pc-nav button { padding:4px;color:var(--muted-foreground) }
+
+/* The same editor fits settings, the board inspector and the composer. */
+.tp-editor {container-type:inline-size}
+.tp-grid {display:grid;grid-template-columns: minmax(0,1fr) minmax(0,1.15fr);align-items:start;gap:14px}
+.tp-grid svg{width:15px;height:15px;flex-shrink:0}
+.tp-route{position:relative;max-height:390px;overflow:auto;scrollbar-width:thin;margin-top:6px}
+.pc .tp-route button{width:100%;text-align:left;justify-content:flex-start;gap:8px;overflow-wrap:anywhere;padding:9px 5px}
+.pc .tp-route button[aria-pressed=true]{background:color-mix(in srgb,var(--brand) 10%,transparent);color:var(--brand)}
+.tp-route [draggable=true] svg:first-child{cursor:grab}
+.tp-route svg:first-child,.tp-route small,.tp-fields small,.tp-route span:first-of-type{color:var(--muted-foreground)}
+.tp-route small{display:block;font-size:11px}
+.tp-route span:last-of-type{flex:1}
+.pc .tp-fields,.pc .tp-run{padding:12px;border:1px solid var(--border);border-radius:10px;min-width:0}
+.tp-fields .pc-flex{gap:3px}
+.pc .tp-fields button{padding:5px}
+.tp-end{margin-left:auto}
+.pc .tp-editor label,.pc .tp-run label{display:grid;gap:4px;font-size:12px}
+.pc .tp-fields label.tp-check{display:flex;align-items:center;gap:7px}
+.pc .tp-check input{width:auto}
+.pc .tp-fields textarea{min-height:110px}
+.pc .tp-editor :is(input:not([type=checkbox]),textarea,select){width:100%;min-width:0;box-sizing:border-box}
+@container(max-width:550px){
+ .tp-grid{grid-template-columns:minmax(0,1fr)}
+ .tp-route{position:relative;max-height:190px}
+}
+.pc .tp-modes {flex-wrap:wrap}
+.pc .tp-modes select {flex:1 1 144px;min-width:0}
+.pc .tp-route button span {min-width:0}

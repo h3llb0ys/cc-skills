@@ -1,30 +1,48 @@
 import { useState } from "react";
 import { experimental_useRpcQuery, experimental_useSidebarThreads, useRpc } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { jsonData, launchSchema, nextStops, isActive, reviewOrder, type Profile } from "../pipeline";
+import {
+  jsonData,
+  launchSchema,
+  nextStops,
+  isActive,
+  reviewOrder,
+  type SettingsData,
+  type Role,
+} from "../pipeline";
 import { useAttention } from "../../shared-ui/tasks/task-hooks";
 import { TaskPanel } from "../../shared-ui/tasks/task-board";
 import type { EditorProps, BoardTools } from "../../shared-ui/tasks/board-tools";
 import { ThreadForm } from "./thread-form";
 import { TaskCard } from "./task-card";
-import { Stop } from "./settings";
+import { RouteEditor } from "./route-editor";
+import { type Recipe, validateRoute, builtIn } from "../routes";
+import { Stop, Model } from "./settings";
 
 export function Launch({
   profile,
+  preset,
   threadId,
   row,
   work,
   done,
   cancel,
-}: Omit<EditorProps, "register"> & { profile: Profile }) {
+}: Omit<EditorProps, "register"> & { profile: SettingsData; preset?: Recipe }) {
   const { threads } = experimental_useSidebarThreads();
   const rpc = useRpc<typeof rpcContract>();
   const [thread, setThread] = useState(threadId ?? "");
   const [asAuthor, setAsAuthor] = useState(false);
   const [author, setAuthor] = useState("new");
   const { mode } = profile;
+  const [route, edit] = useState<Recipe>();
+  const [notes, note] = useState("");
+  const [points, stops] = useState<string[]>([]);
+  const [models, setModels] = useState<Partial<Record<"author" | "reviewer" | "coordinator", Role>>>({});
+  const base = preset ?? builtIn(mode, profile.refresh);
   const [companion, setCompanion] = useState(profile.companion);
   const [stop, setStop] = useState(profile.stop);
+  const stages = (route ?? base).stages;
+  const stopIndex = mode === "task" ? stages.findIndex((s) => s.id === stop) : -1;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const selected = threads.find((t) => t.id === thread);
@@ -54,7 +72,13 @@ export function Launch({
             .filter(Boolean);
         setBusy(true);
         try {
+          if (route) validateRoute(route);
           const request = launchSchema.parse({
+            ...(preset && { modeId: preset.id }),
+            ...(route && { route }),
+            ...(notes && { notes }),
+            ...(points.length && { breakpoints: points }),
+            ...(Object.keys(models).length && { ...models, replaceRoles: true }),
             mode,
             key: field("key"),
             goal: field("goal"),
@@ -172,6 +196,52 @@ export function Launch({
         </div>
       )}
       <details className="pc-advanced">
+        <summary>
+          Только для этого запуска · этапов{" "}
+          {stopIndex < 0 ? stages.length : stopIndex + 1 + " из " + stages.length}
+          {route || points.length || notes || Object.values(models).some(Boolean) ? " · изменено" : ""}
+        </summary>
+        <div className="pc-stack">
+          <p className="pc-sub">
+            Настройки режима сохранятся. Можно изменить поручения и назначить паузу перед любым будущим
+            этапом.
+          </p>
+          <label>
+            Закреплённые вводные
+            <textarea maxLength={4000} value={notes} onChange={(e) => note(e.target.value)} />
+          </label>
+          {stopIndex >= 0 && (
+            <p className="pc-sub">
+              После этапа «{stages[stopIndex].title}» запуск остановится. Поздние шаги сохранятся для
+              продолжения.
+            </p>
+          )}
+          <RouteEditor value={route ?? base} change={edit} stops={points} setStops={stops} />
+          <details className="pc-advanced">
+            <summary>Модели и усилие</summary>
+            {(["author", "reviewer", "coordinator"] as const).map((role, i) => (
+              <Model
+                key={role}
+                title={["Автор", "Ревьюер", "Координатор"][i]}
+                role={models[role] ?? profile[role]}
+                update={(v) => setModels({ ...models, [role]: v })}
+              />
+            ))}
+          </details>
+          <button
+            type="button"
+            onClick={() => {
+              stops([]);
+              edit(undefined);
+              note("");
+              setModels({});
+            }}
+          >
+            Сбросить разовые изменения
+          </button>
+        </div>
+      </details>
+      <details className="pc-advanced">
         <summary>Дополнительные параметры</summary>
         <div className="pc-stack">
           <div className="pc-flex pc-fields">
@@ -225,8 +295,12 @@ export function Launch({
         </p>
       )}
       <p className="pc-sub">
-        {mode === "cycle" ? "Запуск по согласованному плану." : "План требует отдельного согласования."} При
-        совпадении ключа откроется текущая задача.
+        {base.base === "custom"
+          ? "Выполняются только поручения этого режима."
+          : mode === "cycle"
+            ? "Запуск по согласованному плану."
+            : "План требует отдельного согласования."}{" "}
+        При совпадении ключа откроется текущая задача.
       </p>
       {error && <div role="alert">{error}</div>}
       <div className="pc-flex">
@@ -243,13 +317,15 @@ export function Launch({
   );
 }
 
-function Editor(props: EditorProps & { profile?: Profile }) {
+function Editor(props: EditorProps & { profile?: SettingsData }) {
   const { profile, threadId, row, work } = props;
   const [choice, setMode] = useState<string>();
-  const mode = choice ?? props.mode ?? (threadId ? (profile?.mode ?? "task") : "thread");
+  const mode =
+    choice ?? props.mode ?? (threadId ? (profile?.defaultId ?? profile?.mode ?? "task") : "thread");
+  const preset = profile?.presets?.find((x) => x.id === mode);
   return (
     <div className="pc pc-stack">
-      <div className="cb-modes">
+      <div className="cb-modes tp-modes">
         {!threadId && (
           <button aria-pressed={mode === "thread"} onClick={() => setMode("thread")}>
             Просто тред
@@ -261,16 +337,31 @@ function Editor(props: EditorProps & { profile?: Profile }) {
         <button aria-pressed={mode === "cycle"} onClick={() => setMode("cycle")}>
           MR Cycle
         </button>
+        {!!profile?.presets?.length && (
+          <select aria-label="Свой режим" value={preset?.id ?? ""} onChange={(e) => setMode(e.target.value)}>
+            <option value="" disabled>
+              Мои режимы…
+            </option>
+            {profile.presets.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
       {mode === "thread" ? (
         <ThreadForm {...props} />
+      ) : profile && mode !== "cycle" && mode !== "task" && !preset ? (
+        <p role="alert">Режим удалён. Выберите другой.</p>
       ) : profile ? (
         <Launch
           key={mode}
           {...props}
+          preset={preset}
           profile={{
             ...profile,
-            mode: mode === "cycle" ? "cycle" : "task",
+            mode: mode === "task" || preset?.base === "task" ? "task" : "cycle",
             companion: row ? (!row.temporary && work ? work.root : "") : profile.companion,
           }}
         />

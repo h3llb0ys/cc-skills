@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-mr-cycle",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,8 +8,8 @@
     "bbPluginSdk": ">=0.6.132"
   },
   "bb": {
-    "name": "MR Cycle · Task Pipeline",
-    "description": "Run a code cycle or a full task in separate BB turns, with queued reviews, plan approval and per-stage evidence.",
+    "name": "Task Pipeline",
+    "description": "Run named sequences of focused BB messages with queued reviews, editable steps and resumable progress.",
     "branding": {
       "icon": "./icons/pipeline.svg",
       "experimental_icons": {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
+import { card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -1241,5 +1241,197 @@ describe("coordinator controls", () => {
       paused: true,
       pending: { token: r.pending!.token },
     });
+  });
+});
+
+describe("named modes in Task Pipeline", () => {
+  const task = {
+    id: "x-check",
+    title: "Проверка",
+    role: "author",
+    prompt: "Прочитай границы.",
+    refresh: false,
+  } as const;
+  const review = {
+    ...task,
+    id: "x-review",
+    title: "Независимо",
+    role: "reviewer",
+    prompt: "Сверь контракт и даты.",
+    rounds: 2,
+  } as const;
+  const finish = { ...task, id: "x-last", role: "coordinator", prompt: "Подведи итог." } as const;
+  const recipe = { id: "x-case", base: "custom" as const, name: "Даты", stages: [task, review, finish] };
+  const cfg = { ...profileSchema.parse({}), presets: [recipe], defaultId: recipe.id };
+  const request = launchSchema.parse({
+    key: "Demo",
+    goal: "Дата",
+    authorThread: author,
+    reviewerThread: reviewer,
+  });
+  it("distinguishes a coordinator turn from an unassigned author", async () => {
+    const h = harness();
+    await h.engine.save(cfg);
+    const r = await h.engine.launch(
+      { ...request, authorThread: "new", route: { ...recipe, stages: [finish, task] } },
+      parent,
+    );
+    expect(r.pending?.actor).toBe(parent);
+    expect(missingParticipant(r)).toBeUndefined();
+    expect(missingParticipant(card(r))).toBeUndefined();
+  });
+  it("rejects a conflicting built-in mode and drops only obsolete pauses", async () => {
+    const h = harness();
+    await h.engine.save(cfg);
+    const r = await h.engine.launch({ ...request, breakpoints: [review.id, finish.id] }, parent);
+    await expect(h.engine.launch({ ...request, mode: "cycle" }, parent)).rejects.toThrow("другом режиме");
+    const updated = await h.engine.command({
+      id: r.id,
+      action: "edit",
+      expected: r.updated,
+      route: { ...recipe, stages: [task, finish] },
+    });
+    expect(updated.breakpoints).toEqual([finish.id]);
+  });
+  it("freezes the route, pauses before delivery and resumes the edited step once after reload", async () => {
+    const h = harness();
+    const saved = await h.engine.save(cfg);
+    const r = await h.engine.launch({ ...request, breakpoints: [task.id, review.id] }, parent);
+    expect(r).toMatchObject({ paused: true, atBreakpoint: true, step: task.id });
+    expect(h.send).not.toHaveBeenCalled();
+    await h.engine.save({ ...saved, presets: [], defaultId: undefined });
+    h.reload();
+    await h.engine.recover();
+    const updated = await h.engine.command({
+      id: r.id,
+      action: "edit",
+      expected: r.updated,
+      route: { ...recipe, stages: [{ ...task, prompt: "Проверь SQL" }, review, finish] },
+      notes: "Только UTC.",
+    });
+    expect(updated.notes).toBe("Только UTC.");
+    await h.engine.command({ id: r.id, action: "resume" }, parent);
+    expect(h.prompt()).toContain("Проверь SQL");
+    expect(h.prompt()).toContain("Только UTC.");
+    expect(h.send).toHaveBeenCalledOnce();
+    const paused = await h.next({ revision: undefined });
+    expect(paused).toMatchObject({ paused: true, step: review.id, atBreakpoint: true });
+    expect(h.send).toHaveBeenCalledOnce();
+    await expect(
+      h.engine.command({ id: r.id, action: "edit", route: recipe, expected: paused.updated }),
+    ).rejects.toThrow("Выданные");
+    await expect(h.engine.command({ id: r.id, action: "edit", expected: r.updated })).rejects.toThrow(
+      "изменился",
+    );
+  });
+  it("runs two independent reviews, resolves each against the right revision and hands off to the coordinator", async () => {
+    const h = harness();
+    await h.engine.save(cfg);
+    const run = await h.engine.launch({ ...request, modeId: recipe.name }, parent);
+    expect(run.pending?.actor).toBe(author);
+    await h.next({ revision: undefined });
+    expect((await h.next({ artifact: "/work/file" })).pending?.actor).toBe(reviewer);
+    expect(h.prompt()).toContain(review.prompt);
+    await expect(h.submit(await h.state(), { revision: b })).rejects.toThrow("Редакция");
+    const fix = await h.next({ outcome: "changes", summary: "Две даты" });
+    expect(fix.pending?.actor).toBe(author);
+    expect(h.prompt()).toContain("Две даты");
+    const again = await h.next({ revision: b });
+    expect(again).toMatchObject({ kind: "review", round: 2, revision: b });
+    expect(h.clearContext).toHaveBeenCalledTimes(2);
+    h.reload();
+    await h.engine.recover();
+    await h.next();
+    expect((await h.next()).pending?.actor).toBe(parent);
+    expect(h.prompt()).toContain(finish.prompt);
+    const done = await h.next();
+    expect(done.step).toBe("done");
+    expect(done.history.map((h) => h.kind)).toEqual([
+      "work",
+      "work",
+      "review",
+      "resolve",
+      "review",
+      "resolve",
+      "work",
+    ]);
+  });
+  it("allows only future edits and records a reason for skipped work, without turning a blocker into success", async () => {
+    const h = harness();
+    await h.engine.save(cfg);
+    const r = await h.engine.launch(request, parent);
+    const extra = { ...task, id: "x-new", prompt: "Дополнительная проверка" };
+    const edit = {
+      id: r.id,
+      action: "edit" as const,
+      expected: r.updated,
+      route: { ...recipe, stages: [task, extra, finish] },
+    };
+    await expect(h.engine.command(edit, author)).rejects.toThrow("координатору");
+    await h.engine.command(edit, parent);
+    expect(h.send).toHaveBeenCalledOnce();
+    const next = await h.next({ revision: undefined, outcome: "skipped", summary: "Нет SQL" });
+    expect(next.history[0].report.summary).toBe("Нет SQL");
+    expect(h.prompt()).toContain(extra.prompt);
+    const blocked = await h.next({ outcome: "blocked", summary: "База недоступна" });
+    expect(blocked).toMatchObject({ step: extra.id, paused: true });
+  });
+  it("keeps settings consistent across concurrent editors and rejects broken built-in contracts", async () => {
+    const h = harness();
+    const saved = await h.engine.save(cfg);
+    await expect(h.engine.save(cfg)).rejects.toThrow("изменились");
+    await expect(h.engine.save({ ...saved, presets: [{ ...recipe, base: "task" }] })).rejects.toThrow(
+      "встроенного",
+    );
+    await expect(h.engine.save({ ...saved, presets: [{ ...recipe, stages: [task, task] }] })).rejects.toThrow(
+      "Повторяется",
+    );
+    await expect(h.engine.save({ ...saved, defaultId: "x-missing" })).rejects.toThrow("не найден");
+    expect(await h.engine.profile()).toEqual(saved);
+  });
+  it("resumes legacy snapshots with no recipe and repeats user steps by id", async () => {
+    const h = harness();
+    const r = await h.start();
+    const stored = h.values.get("run:" + r.id) as Run;
+    delete stored.recipe;
+    h.reload();
+    const status = await execute(h.engine, {} as CycleStore, ["status", r.id], author);
+    expect(JSON.parse(status.stdout!).recipe).toEqual(r.recipe);
+    expect((await h.next()).step).toBe("1");
+    const other = harness();
+    await other.engine.save(cfg);
+    const x = await other.engine.launch({ ...request, route: { ...recipe, stages: [task] } }, parent);
+    await other.next({ revision: undefined });
+    const retry = await other.engine.command({
+      id: x.id,
+      action: "repeat",
+      step: task.id,
+      value: "Сверить ещё раз",
+    });
+    expect(retry.step).toBe(task.id);
+    expect(retry.pending?.actor).toBe(author);
+  });
+  it("lets an unmodified built-in launch insert a future prompt but not skip a mandatory pass", async () => {
+    const h = harness();
+    const r = await h.start();
+    const recipe = r.recipe!;
+    const stages = [...recipe.stages];
+    stages.splice(1, 0, task);
+    const route = launchSchema.parse({ key: "x", goal: "x", route: { ...recipe, stages } }).route;
+    await h.engine.command({ id: r.id, action: "edit", route, expected: r.updated }, author);
+    expect((await h.next()).step).toBe(task.id);
+    expect((await h.next({ outcome: "skipped" })).step).toBe("1");
+    await expect(h.submit(await h.state(), { outcome: "skipped" })).rejects.toThrow("неприменимое");
+  });
+  it("honours an outstanding decision even if the last stage is skipped", async () => {
+    const h = harness();
+    await h.engine.save(cfg);
+    await h.engine.launch({ ...request, route: { ...recipe, stages: [task, finish] } }, parent);
+    await h.next({ question: "Дата?", blocked: "Месяц", independent: "Итог", revision: undefined });
+    const held = await h.next({ outcome: "skipped", revision: undefined });
+    expect(held).toMatchObject({ paused: true, afterAnswer: "finish" });
+    expect((await h.engine.command({ id: held.id, action: "answer", value: "1 мая" }, parent)).step).toBe(
+      "done",
+    );
   });
 });

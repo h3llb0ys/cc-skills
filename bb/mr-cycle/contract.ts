@@ -2,7 +2,8 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 import { pinInput, pinSchema, pinsTag } from "./board-pins";
-import { boardOrigin, cardSchema, commandSchema, launchSchema, profileSchema, runSchema } from "./pipeline";
+import { boardOrigin, cardSchema, commandSchema, launchSchema, settingsSchema, runSchema } from "./pipeline";
+import { recipeSchema } from "./routes";
 import { cycleSchema } from "./model";
 
 // BB reloads local server entries inside the plugin directory. Keep the wire schema local.
@@ -24,6 +25,46 @@ const rowStatusSchema = runSchema
   .extend({ position: z.string().optional() });
 export type RowStatus = z.infer<typeof rowStatusSchema>;
 
+const publicRun = cardSchema
+  .pick({
+    id: true,
+    step: true,
+    label: true,
+    position: true,
+    kind: true,
+    round: true,
+    paused: true,
+    stopped: true,
+    updated: true,
+    error: true,
+  })
+  .extend({ modeId: z.string(), modeName: z.string() });
+export const publicContract = defineRpcContract({
+  listModes: {
+    input: z.null(),
+    output: z.array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        base: recipeSchema.shape.base,
+        count: z.number(),
+        isDefault: z.boolean(),
+      }),
+    ),
+    tags: () => [boardTag],
+  },
+  startMode: {
+    input: z.object({
+      coordinator: runSchema.shape.coordinator,
+      request: launchSchema
+        .omit({ route: true, mode: true, approved: true, approvedRevision: true })
+        .required({ modeId: true, requestId: true }),
+    }),
+    output: publicRun,
+  },
+  getRun: { input: z.object({ id: z.string() }), output: publicRun, tags: () => [boardTag] },
+  controlRun: { input: z.object({ id: z.string(), action: z.enum(["pause", "resume"]) }), output: publicRun },
+});
 export const rpcContract = defineRpcContract({
   board_jira: { input: z.object({ ids: z.array(z.string()) }), output: jiraLinks.nullable() },
   pins: { input: z.null(), output: z.array(pinSchema), tags: () => [pinsTag] },
@@ -58,8 +99,13 @@ export const rpcContract = defineRpcContract({
     output: cardSchema,
   },
   change: { input: commandSchema, output: cardSchema },
-  profile: { input: z.null(), output: profileSchema, tags: () => [boardTag] },
-  save_profile: { input: profileSchema, output: profileSchema },
+  route: {
+    input: z.object({ id: z.string() }),
+    output: z.object({ recipe: recipeSchema, updated: z.number() }),
+    tags: ({ id }) => [historyTag(id)],
+  },
+  profile: { input: z.null(), output: settingsSchema, tags: () => [boardTag] },
+  save_profile: { input: settingsSchema, output: settingsSchema },
   cycle_get: {
     input: z.object({ keys: z.array(z.string()).max(2000) }),
     output: z.record(z.string(), cycleSchema.nullable()),

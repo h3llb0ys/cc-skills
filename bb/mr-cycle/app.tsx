@@ -104,7 +104,7 @@ function badge({ paused, step, kind, position }: RowStatus) {
   if (step === "done") return "✓";
   if (paused) return "Пауза";
   if (kind === "review") return "Ревью";
-  return /^\d/.test(step) && position ? position : names[step];
+  return /^(?:\d|x-)/.test(step) && position ? position : names[step];
 }
 
 function RowBadge({ thread, data }: ExperimentalThreadRowMetadataProps<RowData>) {
@@ -190,7 +190,7 @@ export default definePluginApp((app) => {
     ),
   };
   app.slots.experimental_threadContextCardSection(tasks);
-  app.slots.settingsSection({ id: "profile", title: "Профиль Companion", component: Settings });
+  app.slots.settingsSection({ id: "profile", title: "Task Pipeline · режимы и настройки", component: Settings });
   app.experimental_icons.register({ name: CYCLE_ICON, component: ChecklistIcon });
   // SDK 0.6.132 requires a title. Newer hosts retain it as legacyTitle.
   const section = {

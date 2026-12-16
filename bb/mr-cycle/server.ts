@@ -2,10 +2,20 @@ import { once } from "node:events";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
-import { card, isActive, nextStops, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
+import {
+  listModes,
+  card,
+  isActive,
+  nextStops,
+  jsonData,
+  reportSchema,
+  stageProgress,
+  type Card,
+  type Run,
+} from "./pipeline";
 import { boardPins } from "./board-pins";
 import { runner } from "./runner";
-import { jiraLinks, rpcContract } from "./contract";
+import { publicContract, jiraLinks, rpcContract } from "./contract";
 import { metadataStore } from "./store";
 
 export default async function plugin(bb: BbPluginApi) {
@@ -22,17 +32,55 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
+  function publicStatus(r: Run) {
+    const { id, step, label, position, kind, round, paused, stopped, updated, error } = card(r);
+    return jsonData({
+      id,
+      step,
+      label,
+      position,
+      kind,
+      round,
+      paused,
+      stopped,
+      updated,
+      error,
+      modeId: r.recipe?.id ?? r.profile.mode,
+      modeName: r.recipe?.name ?? (r.profile.mode === "task" ? "Task Pipeline" : "MR Cycle"),
+    });
+  }
+  bb.rpc.register(
+    publicContract,
+    {
+      listModes: async () => listModes(await engine.profile()),
+      startMode: async ({ coordinator, request }) => publicStatus(await engine.launch(request, coordinator)),
+      getRun: ({ id }) =>
+        engine.read((rows) => {
+          const r = rows.find((x) => x.id === id);
+          if (!r) throw Error("Нет такого запуска.");
+          return publicStatus(r);
+        }),
+      controlRun: async (input) => publicStatus(await engine.command(input)),
+    },
+    {
+      experimental_discoverable: true,
+      experimental_description: "Task Pipeline — режимы, запуск и управление задачей",
+    },
+  );
   bb.rpc.register(rpcContract, {
+    route: ({ id }) => engine.route(id),
     ...boardPins(bb),
     board_jira: async ({ ids }) => {
       const links: ReturnType<typeof jiraLinks.parse> = {};
       for (let i = 0; i < ids.length; i += 200) {
-        const batch = await bb.sdk.plugins.callRpc({
-          pluginId: "jira-thread-links",
-          method: "sidebarLinks",
-          input: { threadIds: ids.slice(i, i + 200), refreshStatuses: true },
-          outputSchema: jiraLinks,
-        }).catch(() => null);
+        const batch = await bb.sdk.plugins
+          .callRpc({
+            pluginId: "jira-thread-links",
+            method: "sidebarLinks",
+            input: { threadIds: ids.slice(i, i + 200), refreshStatuses: true },
+            outputSchema: jiraLinks,
+          })
+          .catch(() => null);
         if (!batch) return null;
         Object.assign(links, batch);
       }
@@ -49,7 +97,8 @@ export default async function plugin(bb: BbPluginApi) {
           if (seen.has(key)) continue;
           seen.add(key);
           const group = grouped.get(r.coordinator);
-          if (group && r.author !== r.coordinator && (isActive(r) || nextStops(r).length)) group.push(card(r));
+          if (group && r.author !== r.coordinator && (isActive(r) || nextStops(r).length))
+            group.push(card(r));
         }
         return Object.fromEntries(grouped);
       }),
@@ -59,7 +108,8 @@ export default async function plugin(bb: BbPluginApi) {
         const { step, updated, paused, kind } = r;
         return { step, updated, paused, kind, position: stageProgress(r)?.position ?? "" };
       }),
-    launch: async ({ coordinator, request, origin }) => card(await engine.launch(request, coordinator, origin)),
+    launch: async ({ coordinator, request, origin }) =>
+      card(await engine.launch(request, coordinator, origin)),
     change: async (input) => card(await engine.command(input)),
     profile: () => engine.profile(),
     save_profile: (cfg) => engine.save(cfg),
@@ -68,7 +118,11 @@ export default async function plugin(bb: BbPluginApi) {
       store.update(threadId, (cycle) =>
         cycle === null
           ? { next: null, write: false, result: { ok: true as const } }
-          : { next: { ...cycle, dismissed: true, updatedAt: now() }, write: true, result: { ok: true as const } },
+          : {
+              next: { ...cycle, dismissed: true, updatedAt: now() },
+              write: true,
+              result: { ok: true as const },
+            },
       ),
   });
 

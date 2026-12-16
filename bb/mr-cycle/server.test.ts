@@ -215,3 +215,66 @@ it("keeps the local Jira RPC compatible with the shared board client", () => {
     expect(client.output.parse(server.output.parse(result))).toEqual(result);
   }
 });
+
+it("shares modes via RPC and deduplicates retries after completion without leaking prompts", async () => {
+  const thread = makeThreadResponse({
+    id: "thr_demo",
+    projectId: "proj_one",
+    environmentId: "env_one",
+    status: "idle",
+  });
+  const send = vi.fn(async () => ({ ok: true, delivery: "sent", messageSequence: 1 }) as const);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "mr-cycle",
+    sdk: { threads: { get: async () => thread, send } },
+  });
+  const api = harness.behavior;
+  try {
+    await plugin(bb);
+    const mode = {
+      id: "x-min",
+      name: "Краткий",
+      base: "custom",
+      stages: [{ id: "x-only", role: "author", title: "Итог", prompt: "Особый контекст", refresh: false }],
+    };
+    await api.callRpc("save_profile", { ...profileSchema.parse({}), presets: [mode], defaultId: mode.id });
+    expect(await api.callRpc("listModes", null)).toContainEqual({
+      id: mode.id,
+      name: mode.name,
+      base: "custom",
+      count: 1,
+      isDefault: true,
+    });
+    const input = {
+      coordinator: thread.id,
+      request: { modeId: mode.id, requestId: "req_1", key: "test", goal: "Check" },
+    };
+    await expect(
+      api.callRpc("startMode", { ...input, request: { ...input.request, requestId: " " } }),
+    ).rejects.toThrow();
+    const first = (await api.callRpc("startMode", {
+      ...input,
+      request: { ...input.request, requestId: " req_1 " },
+    })) as { id: string };
+    expect(first).toMatchObject({ step: "x-only", position: "1/1", label: "Итог" });
+    expect(JSON.stringify(first)).not.toContain("Особый контекст");
+    expect(await api.callRpc("route", { id: first.id })).toMatchObject({ recipe: mode });
+    expect(await api.callRpc("controlRun", { id: first.id, action: "pause" })).toMatchObject({
+      paused: true,
+    });
+    const saved = runSchema.parse(await bb.storage.kv.get("run:" + first.id));
+    expect(saved.request.requestId).toBe("req_1");
+    await api.callAgentTool(
+      "mr_cycle_result",
+      { token: saved.pending!.token, outcome: "done", summary: "ok", proof: "ok" },
+      { threadId: thread.id, projectId: thread.projectId },
+    );
+    await api.emitThreadEvent("thread.idle", { thread, lastAssistantText: "done" });
+    expect(await api.callRpc("getRun", { id: first.id })).toMatchObject({ step: "done" });
+    expect(await api.callRpc("startMode", input)).toMatchObject({ id: first.id, step: "done" });
+    expect(send).toHaveBeenCalledOnce();
+    expect((await api.runCli(["modes"])).stdout).toContain(mode.name);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
