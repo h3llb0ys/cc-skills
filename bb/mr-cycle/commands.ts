@@ -15,6 +15,7 @@ const extra = [
 export const commands = [...COMMANDS, ...extra];
 
 function summary({ request, profile, answers, plan, history, pending, ...state }: Run, detail = false) {
+  const registration = detail && [...history].reverse().find((h) => h.step === "setup")?.report;
   return {
     ...state,
     key: request.key,
@@ -22,6 +23,7 @@ function summary({ request, profile, answers, plan, history, pending, ...state }
     label: names[state.step],
     awaiting: pending?.actor,
     submitted: !!pending?.report,
+    ...(registration && { workCommit: registration.workCommit, workSkip: registration.workSkip }),
     ...(detail ? { request, profile, answers, plan, last: history.slice(-3) } : {}),
   };
 }

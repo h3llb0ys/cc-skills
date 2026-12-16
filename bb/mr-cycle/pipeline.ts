@@ -79,10 +79,11 @@ const mode = z.enum(["cycle", "task"]);
 const stop = z.enum(Object.keys(stopLabels) as (keyof typeof stopLabels)[]);
 const refreshOptions = Object.keys(refreshLabels) as Refresh[];
 const gate = z.enum(["block", "warn", "off"]);
+const companionRoot = z.string().trim().max(512);
 export const profileSchema = z.object({
   mode: mode.default("cycle"),
   stop: stop.default("local"),
-  companion: z.string().trim().max(512).default(""),
+  companion: companionRoot.default(""),
   author: role.default({}),
   reviewer: role.default({ providerId: "acp-antigravity-cli" }),
   coordinator: role.default({}),
@@ -117,7 +118,7 @@ export const launchSchema = z
     coordinator: role.optional(),
     approved: line(600).optional(),
     approvedRevision: hash.optional(),
-    companion: line(512).optional(),
+    companion: companionRoot.optional(),
   })
   .strict();
 export type Launch = z.infer<typeof launchSchema>;
@@ -128,6 +129,8 @@ export const reportSchema = z
     summary: line(1400),
     proof: line(1800).optional(),
     rules: line(600).optional(),
+    workCommit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/, "Укажите полный SHA коммита Companion").optional(),
+    workSkip: line(500).optional(),
     before: hash.optional(),
     revision: hash.optional(),
     skillFile: line(800).optional(),
@@ -178,6 +181,7 @@ export const runSchema = z.object({
       token: line(64),
       actor: thread.optional(),
       // Only enforce instructions actually sent with this token, including across plugin upgrades.
+      registerWork: z.literal(true).optional(),
       document: documentAssignment.optional(),
       skillFile: line(800).optional(),
       implementationSpec: documentRef.optional(),
@@ -311,7 +315,9 @@ export function begin(id: string, project: string, coordinator: string, request:
   for (const key of ["coordinator", "author", "reviewer"] as const) {
     profile[key] = withRole(defaults[key], request[key]);
   }
-  if (request.companion) profile.companion = request.companion;
+  if (request.companion !== undefined) profile.companion = request.companion;
+  if (profile.mode === "task" && profile.companion && !profile.companion.startsWith("/"))
+    throw Error("Укажите абсолютный путь к каноническому Companion на машине автора.");
   if (profile.mode === "task" && (!request.criteria.length || !request.authorThread))
     throw Error("Для задачи укажите критерии и authorThread (существующий ID или new по явному поручению).");
   const { approved, approvedRevision, sources } = request;
@@ -382,6 +388,9 @@ function checkDocumentInputs(pending: NonNullable<Run["pending"]>, result: Repor
 export function checkReport(r: Run, result: Report) {
   const reviewing = r.kind === "review";
   if (!r.pending || r.pending.token !== result.token) throw Error("Устаревший запрос.");
+  if ((result.workCommit || result.workSkip) && !r.pending.registerWork)
+    throw Error("Отчёт о регистрации Work относится только к setup с Companion.");
+  if (result.workCommit && result.workSkip) throw Error("Передайте только одно из workCommit и workSkip.");
   if (result.question && (!result.blocked || !result.independent))
     throw Error("Разделите зависимую и независимую работу.");
   if (result.question && r.issue && result.question !== r.issue.question)
@@ -389,6 +398,8 @@ export function checkReport(r: Run, result: Report) {
   if (result.outcome === "blocked" || result.outcome === "stale") {
     return;
   }
+  if (r.pending.registerWork && !result.workCommit && !result.workSkip)
+    throw Error("Укажите полный SHA в workCommit или причину пропуска коммита Companion в workSkip.");
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
   if ((r.step === "setup" || r.step === "0") && !(result.workspace?.startsWith("/") && result.baseline))
@@ -418,6 +429,7 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Укажите productionChanged для решения о повторе пирамиды.");
   if (result.skip && r.kind !== "resolve") throw Error("Пропуск раунда возможен только при разборе вердикта.");
   const warnings: string[] = [];
+  if (result.workSkip) warnings.push("Work без коммита · " + result.workSkip);
   function missing(name: keyof Profile["gates"], message: string) {
     if (r.profile.gates[name] === "block") throw Error(message);
     if (r.profile.gates[name] === "warn") warnings.push(message);

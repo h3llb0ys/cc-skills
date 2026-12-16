@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { launchSchema, profileSchema, type Profile, type Run, type Report } from "./pipeline";
+import { launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -74,6 +74,7 @@ function harness() {
       summary: "Checked",
       proof: "Test",
       rules: "rules/testing.md",
+      ...(r.step === "setup" && r.profile.companion ? { workCommit: "c".repeat(40) } : {}),
       ...(r.step === "spec" ? { skillFile: "/skills/brainstorming/SKILL.md" } : {}),
       ...(r.step === "plan"
         ? {
@@ -245,6 +246,79 @@ describe("separate turns", () => {
 });
 
 describe("task profile", () => {
+  const setup = launchSchema.parse({
+    mode: "task",
+    key: "TASK-1",
+    goal: "fix",
+    criteria: ["one"],
+    authorThread: author,
+  });
+  const ready = { workspace: "/work", baseline: "main" };
+
+  it("requests a separate local Work commit only during Companion setup and keeps its receipt", async () => {
+    const h = harness();
+    await h.engine.save(profileSchema.parse({ companion: "/canonical" }));
+    await h.engine.launch(setup, parent);
+    expect(h.prompt()).toContain("/canonical");
+    expect(h.prompt()).toContain("scripts/companion_git.py");
+    expect(h.prompt()).toContain("bash scripts/verify-companion.sh --work");
+    expect(h.prompt()).toContain("Work/TASKS.md");
+    expect(h.prompt()).not.toContain("Запрещены staging, commit");
+    h.reload();
+    await expect(h.next({ ...ready, workCommit: undefined })).rejects.toThrow(/workCommit/);
+    await expect(h.next({ ...ready, workSkip: "busy" })).rejects.toThrow(/workSkip/);
+    const r = await h.next(ready);
+    expect(r.history[0].report.workCommit).toBe("c".repeat(40));
+    expect(r.step).toBe("research");
+    expect(h.prompt()).toContain("Запрещены staging, commit");
+    await expect(h.next({ workCommit: a })).rejects.toThrow(/setup/);
+    const status = await execute(h.engine, {} as CycleStore, ["status", r.id], parent);
+    expect(JSON.parse(status.stdout!).workCommit).toBe("c".repeat(40));
+    const calls = h.send.mock.calls.length;
+    expect((await h.engine.launch(setup, parent)).id).toBe(r.id);
+    expect(h.send).toHaveBeenCalledTimes(calls);
+  });
+
+  it("records an explicit ban or conflict without stopping independent work", async () => {
+    const h = harness();
+    await h.engine.launch({ ...setup, companion: "/canonical", scope: "Без коммитов даже в Companion" }, parent);
+    expect(h.prompt()).toContain("Без коммитов даже в Companion");
+    const r = await h.next({ ...ready, workCommit: undefined, workSkip: "Запрет пользователя" });
+    expect(r.step).toBe("research");
+    expect(r.history[0].warning).toContain("Запрет пользователя");
+  });
+
+  it("preserves old assignments and leaves setup without Companion free of Git writes", async () => {
+    const h = harness();
+    await h.engine.save(profileSchema.parse({ companion: "/canonical" }));
+    const r = await h.engine.launch({ ...setup, companion: "" }, parent);
+    expect(h.prompt()).not.toContain("companion_git.py");
+    expect(h.prompt()).toContain("Запрещены staging, commit");
+    const snapshot = h.values.get("run:" + r.id) as Run;
+    snapshot.profile.companion = "/canonical";
+    h.reload();
+    expect((await h.next({ ...ready, workCommit: undefined })).step).toBe("research");
+  });
+
+  it("does not grant a Work commit in code-only mode even with a Companion profile", async () => {
+    const h = harness();
+    await h.engine.save(profileSchema.parse({ companion: "/canonical" }));
+    await h.start();
+    expect(h.prompt()).not.toContain("companion_git.py");
+    expect(h.prompt()).toContain("Запрещены staging, commit");
+    expect((await h.next()).step).toBe("1");
+  });
+
+  it("accepts only a full Git object ID for a Work commit", () => {
+    const result = { token: "task", outcome: "done", summary: "ok" };
+    for (const workCommit of ["abc1234", "z".repeat(40), "HEAD"]) {
+      expect(reportSchema.safeParse({ ...result, workCommit }).success).toBe(false);
+    }
+    for (const workCommit of [a, "a".repeat(40)]) {
+      expect(reportSchema.safeParse({ ...result, workCommit }).success).toBe(true);
+    }
+  });
+
   it("requires a real approval after independent reviews and stops on the last chosen artifact", async () => {
     const h = harness();
     const begin = await h.engine.launch(

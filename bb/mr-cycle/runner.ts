@@ -145,6 +145,7 @@ export function runner(bb: BbPluginApi) {
     if (review && actor) await kv.set("review-task:" + actor, r.id);
     const token = randomUUID();
     r.pending = { token, actor, ...files };
+    if (r.step === "setup" && r.profile.companion) r.pending.registerWork = true;
     r.nextRole = undefined;
     await persist(r);
     const text = prompt(r);

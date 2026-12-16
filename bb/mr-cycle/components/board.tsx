@@ -25,6 +25,7 @@ export function Launch({
   const [thread, setThread] = useState(initial);
   const [author, setAuthor] = useState("new");
   const [mode, setMode] = useState(profile.mode);
+  const [companion, setCompanion] = useState(profile.companion);
   const [stop, setStop] = useState(profile.stop);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -56,7 +57,7 @@ export function Launch({
             scope: field("scope") || undefined,
             decisions: field("decisions") || undefined,
             baseline: field("baseline") || undefined,
-            companion: field("companion") || undefined,
+            companion: mode === "task" ? companion.trim() : undefined,
             stop,
             authorThread: field("author") || undefined,
             reviewerThread: field("reviewer") || undefined,
@@ -72,7 +73,7 @@ export function Launch({
     >
       <div className="pc-flex pc-launch-head">
         <h3>Новый запуск</h3>
-        <span className="pc-sub">Без коммитов и публикации</span>
+        <span className="pc-sub">Без коммитов в сервис и публикации</span>
       </div>
       <div className="pc-flex pc-fields">
         <label>
@@ -137,8 +138,9 @@ export function Launch({
           <input name="baseline" placeholder="Базовая ветка / SHA" />
           {mode === "task" && (
             <input
-              name="companion"
-              defaultValue={profile.companion}
+              aria-label="Корень Companion"
+              value={companion}
+              onChange={(e) => setCompanion(e.target.value)}
               placeholder="Путь к каноническому Companion, если используется"
             />
           )}
@@ -146,6 +148,12 @@ export function Launch({
           <textarea name="scope" placeholder="Область работ, разрешения и запреты" />
         </div>
       </details>
+      {mode === "task" && companion.trim() && (
+        <p className="pc-sub">
+          При старте автор сохранит реестр и документы задачи локальным коммитом в main Companion.
+          Чтобы отключить Companion для этого запуска, очистите путь в дополнительных параметрах.
+        </p>
+      )}
       <p className="pc-sub">
         {mode === "cycle" ? "Запуск по согласованному плану." : "План требует отдельного согласования."} При
         совпадении ключа откроется текущая задача.

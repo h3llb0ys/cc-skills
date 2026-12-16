@@ -291,6 +291,7 @@ function History({ run: r }: { run: Card }) {
                 {h.round || ""} · {h.report.outcome} <code>{h.report.revision?.slice(0, 8)}</code>
               </summary>
               <p>{h.report.summary}</p>
+              {h.report.workCommit && <p>Companion · main · <code>{h.report.workCommit}</code></p>}
               <p>{h.report.proof}</p>
               <p className="pc-sub">{h.report.rules}</p>
               {h.report.evidence?.map((e, i) => (

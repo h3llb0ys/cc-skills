@@ -392,8 +392,12 @@ it("asks the coordinator once without retrying an assignment and shows an uncert
 });
 it("launches a task with explicit author creation and optional fields collapsed", async () => {
   const close = vi.fn();
-  render(<Launch profile={{ ...profile, mode: "task", stop: "plan" }} initial="thr_a" close={close} />);
+  const defaults = profileSchema.parse({ mode: "task", stop: "plan", companion: "/canonical" });
+  render(<Launch profile={defaults} initial="thr_a" close={close} />);
   expect(screen.getByText("Дополнительные параметры").closest("details")?.open).toBe(false);
+  screen.getByText(/локальным коммитом в main Companion/);
+  fireEvent.change(screen.getByLabelText("Корень Companion"), { target: { value: "" } });
+  expect(screen.queryByText(/локальным коммитом в main Companion/)).toBeNull();
   fireEvent.change(screen.getByPlaceholderText("Ключ задачи или ветка"), { target: { value: "DEMO" } });
   fireEvent.change(screen.getByPlaceholderText("Цель и ожидаемый результат"), { target: { value: "goal" } });
   const button = screen.getByText("Создать автора и запустить");
@@ -407,6 +411,7 @@ it("launches a task with explicit author creation and optional fields collapsed"
     request: {
       mode: "task",
       key: "DEMO",
+      companion: "",
       goal: "goal",
       criteria: ["one", "two"],
       sources: [],
