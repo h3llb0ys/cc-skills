@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi, PluginCliContext, PluginCliRegistration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { BoardData, BoardAction, CloseRequest } from "../task-contract";
+import type { AddRequest, BoardData, BoardAction, CloseRequest } from "../task-contract";
 import plugin from "../server";
+import { addRequest } from "../task-contract";
+import { draftTask } from "../task-add";
 import { action, board, ruleStatus, ruleTag, scopeTag, tag } from "../contract";
 import { type Event } from "../model";
 
@@ -28,6 +30,8 @@ async function harness(providerId = "claude") {
   let onChange!: (next: typeof config, prior: typeof config) => void;
   let agentConfig!: (ctx: { project: { id: string } }) => { tools: string[] };
   let operations!: {
+    tasks_add(input: AddRequest): Promise<{threadId: string}>;
+    tasks_issue(input: {scope: string; key: string}): Promise<{summary?: string} | null>;
     tasks_appearance(): Promise<{ mrEnabled: boolean }>;
     tasks_status(input: {
       scope: string;
@@ -82,7 +86,7 @@ async function harness(providerId = "claude") {
     },
     onDispose: (hook: () => void) => { close = hook; },
     sdk: {
-      plugins: { callRpc: async () => { throw Error("offline"); } },
+      plugins: { getSettings: async () => null, callRpc: async () => { throw Error("offline"); } },
       hosts: {
         list: async () => [{ id: "local", machineProviderId: null, status: "connected" }],
         pathsExist: async ({ paths }: { hostId: string; paths: string[] }) => ({ existence: { [paths[0]]: true } }),
@@ -144,6 +148,7 @@ async function harness(providerId = "claude") {
       return board;
     },
     operations,
+    threads: api.sdk.threads,
     plugins: api.sdk.plugins,
     hosts: api.sdk.hosts,
     change: (input: BoardAction) => operations.tasks_action(input),
@@ -504,7 +509,7 @@ async function taskFixture(t: import("node:test").TestContext) {
     return h.close();
   });
   h.config.companionRoot = root;
-  Object.assign(h.thread, { environmentPath: root, environmentHostId: "local", queuedWork: "none", hasPendingInteraction: false });
+  Object.assign(h.thread, { environmentPath: root, environmentId: "env", environmentHostId: "local", queuedWork: "none", hasPendingInteraction: false });
   const index = join(root, "Work/TASKS.md"),
     file = join(root, "Work/api/A/TASK.md");
   mkdirSync(join(root, "Work/api/A"), { recursive: true });
@@ -953,4 +958,143 @@ test("only the machine with the registry can close tasks when multiple machines 
   });
   await h.sendClose(request);
   assert.equal(h.tries[0].threadId, threadId);
+});
+
+test("add form accepts Jira keys, same-instance links and explicit local keys", () => {
+  assert.equal(draftTask(" dev-11 ").key, "DEV-11");
+  assert.equal(draftTask("https://jira.example/browse/DEV-11?source=copy", "https://jira.example").key, "DEV-11");
+  assert.ok(draftTask("https://other.example/browse/DEV-11", "https://jira.example").error);
+  assert.equal(draftTask("Список клиентов").key, "список-клиентов");
+  assert.equal(draftTask("..").key, "");
+  const input = { project: "api", key: "DEV-11", title: "Test", requestId: randomUUID(), mode: "new", scope: "ctx" };
+  assert.ok(addRequest.safeParse(input).success);
+  for (const key of ["..", "A/B", "/etc", "", "a\nb"]) assert.ok(!addRequest.safeParse({ ...input, key }).success);
+});
+
+test("project discovery and Jira preview work before a task exists", async t => {
+  const { h, index } = await taskFixture(t);
+  writeFileSync(index, "# Work");
+  const { scope } = await h.tasks();
+  assert.deepEqual((await h.tasks()).projects, ["api"]);
+  assert.equal(await h.operations.tasks_issue({scope, key:"DEV-7"}), null);
+  Object.assign(h.plugins, {
+    getSettings: async () => ({ values: { baseUrl: "https://jira.example" } }),
+    callRpc: async () => ({ issue: { key: "DEV-7", summary: "Preview", status: "Open", statusId: "1",
+      url: "https://jira.example/browse/DEV-7" } }),
+  });
+  assert.equal((await h.operations.tasks_issue({scope, key:"DEV-7"}))?.summary, "Preview");
+  assert.equal(await h.operations.tasks_issue({scope, key:"DEV-8"}), null);
+  await assert.rejects(h.operations.tasks_issue({scope:"old", key:"DEV-7"}));
+});
+
+test("existing thread claims one registration, sync requires the expected entry and parent", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const parent = { id: tasks[0].id, version: tasks[0].version };
+  const input: AddRequest = { scope, project: "api", key: "B", title: "Child", mode: "existing",
+    threadId: h.thread.id, requestId: randomUUID(), parent };
+  const result = await Promise.all([h.operations.tasks_add(input), h.operations.tasks_add(input)]);
+  assert.deepEqual(result, [{threadId:"thread"},{threadId:"thread"}]);
+  assert.equal(h.tries.length, 1);
+  assert.equal((await h.tasks()).adding?.id, "api/B");
+  await assert.rejects(h.operations.tasks_add({...input, requestId: randomUUID()}));
+  await assert.rejects(h.sendClose({ scope, items: tasks, threadId: h.thread.id }));
+  const hidden = h.tries[0].input.find(part => part.type === "text" && part.visibility === "agent-only");
+  assert.ok(hidden?.type === "text");
+  const begin = JSON.parse(hidden.text.match(/bb companion task --input '([^']+)'/)![1]);
+  await assert.rejects(h.task(begin, "other"));
+  assert.equal((await h.cli(begin)).parent, "api/A");
+  await assert.rejects(h.cli(begin));
+  const sync = { action: "sync", scope, project: "api", key: "B" };
+  await assert.rejects(h.task(sync));
+  await assert.rejects(h.task({ ...sync, key: "A" }));
+  const second = join(file, "../../B/TASK.md");
+  mkdirSync(join(second, ".."), { recursive: true });
+  writeFileSync(second, "# B");
+  writeFileSync(index, "## api\n- [A](api/A/)\n- [B](api/B/)");
+  await assert.rejects(h.task(sync));
+  writeFileSync(index, "## api\n- [A](api/A/)\n  - [B](api/B/)");
+  assert.equal((await h.cli(sync)).status, "active");
+  const board = await h.tasks();
+  assert.equal(board.adding, undefined);
+  assert.deepEqual(board.bindings, {"api/B":["thread"]});
+  await assert.rejects(h.operations.tasks_add({...input, requestId: randomUUID()}));
+});
+
+test("reusing an open task only binds the existing thread, even while busy", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  h.thread.status = "active";
+  const request: AddRequest = { scope, project: "api", key: "A", title: "Test", mode: "existing",
+    threadId: h.thread.id, requestId: randomUUID() };
+  await assert.rejects(h.operations.tasks_add(request));
+  await assert.rejects(h.operations.tasks_add({...request, key: "DEV-1"}));
+  await h.operations.tasks_add({...request, version: tasks[0].version});
+  assert.equal(h.tries.length, 0);
+  assert.deepEqual((await h.tasks()).bindings, {"api/A":["thread"]});
+});
+
+for (const mode of ["child", "new"] as const) {
+  test("spawn " + mode + " in the expected workspace and recover interrupted registration", async t => {
+    const { h } = await taskFixture(t);
+    const { scope } = await h.tasks();
+    let calls = 0;
+    Object.assign(h.threads, { spawn: async (request: Parameters<typeof h.threads.spawn>[0]) => {
+      calls++;
+      assert.equal(request.projectId, "project");
+      assert.equal(request.parentThreadId, mode === "child" ? "thread" : undefined);
+      assert.equal(request.providerId, mode === "child" ? h.thread.providerId : undefined);
+      assert.deepEqual(request.environment, mode === "child" ? {type:"reuse",environmentId:"env"} :
+        {type:"host",hostId:"local",workspace:{type:"unmanaged",path:h.config.companionRoot}});
+      return {id:"spawned"};
+    }});
+    const request = {scope, project:"api", key:"B", title:"Task", mode, requestId: randomUUID(),
+      ...(mode === "child" ? {threadId:h.thread.id} : {})};
+    await assert.rejects(h.operations.tasks_add({...request, project:"elsewhere"}));
+    await assert.rejects(h.operations.tasks_add({...request, scope:"old"}));
+    if (mode === "child") await assert.rejects(h.operations.tasks_add({...request, threadId:"other"}));
+    await h.operations.tasks_add(request);
+    assert.equal(calls, 1);
+    assert.equal((await h.tasks()).adding?.threadId, "spawned");
+    await h.emit("thread.failed", { thread: { ...h.thread, id:"spawned" } });
+    const data = await h.tasks();
+    assert.equal(data.adding, undefined);
+    assert.match(data.results[0], /не подтверждена/);
+    assert.deepEqual(data.bindings, {});
+  });
+}
+
+test("do not spawn twice after losing a response or block unrelated requests", async t => {
+  const { h } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const request: AddRequest = { scope, project: "api", key: "A", title: "Test", mode: "new",
+    version: tasks[0].version, requestId: randomUUID() };
+  let calls = 0;
+  Object.assign(h.threads, { spawn: async () => {
+    if (++calls === 1) throw Error("offline");
+    return { id: "created" };
+  } });
+  await assert.rejects(h.operations.tasks_add({ ...request, version: "stale" }), /изменился/);
+  await assert.rejects(h.operations.tasks_add(request), /offline/);
+  await assert.rejects(h.operations.tasks_add(request), /Проверь треды/);
+  assert.equal(calls, 1);
+  assert.deepEqual((await h.tasks()).bindings, {});
+  await h.operations.tasks_add({ ...request, requestId: randomUUID() });
+  const board = await h.tasks();
+  assert.equal(board.adding, undefined);
+  assert.deepEqual(board.bindings, { "api/A": ["created"] });
+});
+
+test("registration rechecks the parent when the agent claims the job", async t => {
+  const { h, file } = await taskFixture(t);
+  const { scope, tasks } = await h.tasks();
+  const { id, version } = tasks[0];
+  await h.operations.tasks_add({ scope, project: "api", key: "B", title: "Child", mode: "existing",
+    threadId: h.thread.id, parent: { id, version }, requestId: randomUUID() });
+  writeFileSync(file, "# Changed parent");
+  const part = h.tries[0].input.find(p => p.type === "text" && p.visibility === "agent-only");
+  assert.ok(part?.type === "text");
+  await assert.rejects(h.task({ action: "begin_add", jobId: part.text.split("\n")[0].split(" ")[1] }), /родительскую/);
+  await h.emit("thread.failed");
+  assert.equal((await h.tasks()).adding, undefined);
 });

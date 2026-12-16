@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFile, lstat } from "node:fs/promises";
+import { readFile, lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { Task } from "./task-contract";
+import { segment, type Task } from "./task-contract";
 
 export const closedMarker = /^Закрыта в Companion: \d{4}-\d\d-\d\d[ \t]*\r?$/m;
 export const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-const segment = /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u;
 const names = ["CURRENT_STATE.md", "TASK.md", "README.md", "NOTES.md", "REVIEW.md"];
 
 async function regular(path: string, dir = false) {
@@ -15,6 +14,14 @@ async function regular(path: string, dir = false) {
   if (!stat) return false;
   if (dir ? !stat.isDirectory() : !stat.isFile()) throw Error("Недопустимый путь в Work");
   return true;
+}
+
+export async function projects(root: string) {
+  const work = join(root, "Work");
+  if (!(await regular(work, true))) return [];
+  return (await readdir(work, { withFileTypes: true }))
+    .filter(e => e.isDirectory() && segment.test(e.name))
+    .map(e => e.name).sort();
 }
 
 export async function document(root: string, id: string, preferred = "") {

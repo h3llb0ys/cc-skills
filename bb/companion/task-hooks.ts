@@ -19,7 +19,7 @@ import {
 
 const gitlab = { contract: sources, pluginId: "gitlab-mr" };
 
-export function useLive() {
+export function useLive(includeUnbound = false) {
   const query = useQuery({ contract, method: "tasks_get", input: null });
   const data = query.error ? undefined : query.data;
   const sidebar = useThreads();
@@ -29,7 +29,7 @@ export function useLive() {
   const bindings = data?.bindings ?? {};
   const tasks = data?.tasks ?? [];
   const visibleIds = threads.filter(t => !t.isArchived && !t.isHidden).map(t => t.id);
-  const ids = tasks.length ? [...new Set([...Object.values(bindings).flat(), ...visibleIds])].sort() : [];
+  const ids = tasks.length || includeUnbound ? [...new Set([...Object.values(bindings).flat(), ...visibleIds])].sort() : [];
   const jira = useQuery({
     contract,
     method: "tasks_jira",
@@ -122,7 +122,7 @@ export function useAttention() {
 }
 
 export function useBoard() {
-  const live = useLive();
+  const live = useLive(true);
   const { data, threads, jira, style, appearance, ids, mrEnabled, instance } = live;
   const owners = ownership(live.rows.map(row => row.ids));
   const keys = [...owners.keys()];

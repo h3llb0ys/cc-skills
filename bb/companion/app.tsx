@@ -5,6 +5,7 @@ import {
   definePluginApp, experimental_CollapsibleStackCard as StackCard,
   experimental_DetailRow as DetailRow, experimental_InfoSection as InfoSection,
   experimental_THREAD_INFO_SECTION_GROUPS as groups, experimental_useRpcKeyedQuery as useKeyedQuery,
+  experimental_THREAD_ACTION_GROUPS as actions, useSettings,
   useComposer, useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
@@ -149,6 +150,14 @@ function Banner() {
 }
 
 export default definePluginApp(app => {
+  app.slots.experimental_threadAction({
+    id: "add-task", title: "Добавить в Companion", icon: "companion/task-chat", group: actions.open,
+    useData: () => useSettings().values?.project,
+    item: ({ data, thread, navigate }) => thread.archivedAt || thread.isHidden || thread.projectId !== data ? null : {
+      label: "Добавить в Companion", icon: "companion/task-chat",
+      run: () => navigate.toPluginPanel("tasks", { subPath: "add/" + thread.id }),
+    },
+  });
   app.slots.navPanel({
     id: "tasks", path: "tasks", title: "Задачи Companion", icon: "companion/task-chat",
     component: TaskPanel, experimental_useBadge: useAttention,

@@ -35,10 +35,11 @@ const solo = z.object({
 export const issue = z.object({
   key: text,
   url: text,
+  summary: text.optional(),
   workflowStatus: z.object({ id: text, name: text, category: text.optional() }).optional(),
 });
 export const jiraDetail = z.object({
-  issue: z.object({ key: text, url: text, status: text.min(1), statusId: text.min(1) }),
+  issue: z.object({ key: text, url: text, summary: text.optional(), status: text.min(1), statusId: text.min(1) }),
   fields: z
     .object({ status: z.object({ statusCategory: z.object({ key: text }).nullish() }).nullish() })
     .optional(),

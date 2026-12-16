@@ -7,6 +7,7 @@ import {
   Focus,
   MessageSquareCheck,
   MessageSquareText,
+  Plus,
   RefreshCw,
   Search,
   X,
@@ -20,7 +21,6 @@ import {
   useRpc,
   useSidebarSplitLayout,
 } from "@get-bb/plugin-sdk/app";
-import { ThreadPicker } from "../shared-ui/thread-picker";
 import { contract } from "./contract";
 import { sources } from "./task-integrations";
 import { useBoard, useLive, type BoardModel, type Row } from "./task-hooks";
@@ -29,6 +29,7 @@ import type { BoardData, CloseRequest } from "./task-contract";
 import { ToolButton } from "./tool-button";
 import { TaskRow } from "./task-row";
 import { CloseBar } from "./task-close-bar";
+import { TaskAddForm, type AddSeed } from "./task-add-form";
 import "./task-board.css";
 const tabs = ["Все", "Активные", "К закрытию"];
 type View = {
@@ -90,14 +91,27 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
   );
   const update = (patch: Partial<View>) => setView(prev => ({ ...prev, ...patch }));
   const [searching, setSearching] = useState(!!view.query);
-  const [picker, setPicker] = useState<string>();
-  const [pickerError, setPickerError] = useState("");
   const [selected, select] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [hiddenResults, hideResults] = useState<string[]>([]);
   const [recent, setRecent] = useState<string>();
   const [menu, setMenu] = useState<string>();
+  const [adding, setAdding] = useState<AddSeed>();
+  function showAdd(seed: AddSeed) {
+    setMenu(undefined);
+    setAdding(seed);
+    if (!seed.taskId) list.current?.scrollTo(0, 0);
+  }
+  const fromThread = subPath.startsWith("add/") ? subPath.slice(4) : "";
+  useEffect(() => {
+    if (fromThread) showAdd({ threadId: fromThread });
+    else setAdding(current => current?.threadId ? undefined : current);
+  }, [fromThread]);
+  function hideAdd() {
+    setAdding(undefined);
+    if (fromThread) nav.toPluginPanel("tasks");
+  }
   useLayoutEffect(() => {
     list.current?.querySelector(".cb-actions-menu")?.scrollIntoView({ block: "nearest" });
     if (menu === "solo") list.current?.querySelector<HTMLButtonElement>(".cb-solo-picker button")?.focus();
@@ -158,15 +172,14 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
     if (attention.some(r => r.live.primary === id)) setRecent(id);
     nav.toThread(id, { split: true });
   };
-  async function act(fn: () => Promise<unknown>, report = setMessage) {
+  async function act(fn: () => Promise<unknown>) {
     if (busy) return;
     setMessage("");
-    setPickerError("");
     setBusy(true);
     try {
       await fn();
     } catch (error) {
-      report(error instanceof Error ? error.message : String(error));
+      setMessage(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
@@ -175,15 +188,6 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
     void act(async () => {
       if (!(await experimental_copyToClipboard({ text }))) throw Error("Не удалось скопировать в буфер обмена");
     });
-  }
-  function change(action: "bind" | "detach", threadId: string, id: string) {
-    void act(
-      async () => {
-        await rpc.call("tasks_action", { action, threadId, scope, id });
-        setPicker(undefined);
-      },
-      picker ? setPickerError : setMessage,
-    );
   }
   function preview(id: string, file: string) {
     void act(async () => {
@@ -241,10 +245,9 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
       if (
         e.key === "/" &&
         (e.target === document.body || list.current?.contains(e.target as Node)) &&
-        !picker &&
         !e.metaKey &&
         !e.ctrlKey &&
-        !(e.target as Element)?.closest("dialog,input,textarea,[contenteditable=true]")
+        !(e.target as Element)?.closest("dialog,input,textarea,select,[contenteditable=true]")
       ) {
         e.preventDefault();
         setSearching(true);
@@ -255,7 +258,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
     return () => {
       window.removeEventListener("keydown", key);
     };
-  }, [picker]);
+  }, []);
   useLayoutEffect(() => {
     const el = list.current;
     if (!el) return;
@@ -286,11 +289,11 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
     folder,
     copy,
     preview,
-    bind: setPicker,
-    detach: (thread: string, id: string) => change("detach", thread, id),
+    bind: (taskId: string) => showAdd({ taskId }),
+    addChild: (parentId: string) => showAdd({ parentId }),
+    detach: (threadId: string, id: string) => void act(() => rpc.call("tasks_action", { action: "detach", threadId, scope, id })),
     showParent: (id: string) => nav.toPluginPanel("tasks", { subPath: scope + "/" + id }),
   };
-  const picking = rows.find(r => r.task.id === picker);
   const status = data.results.join("\n");
   const retry = data.retry;
   return (
@@ -317,6 +320,9 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
           Companion
         </strong>
         <div className="cb-tools" role="group" aria-label="Действия с задачами">
+          <ToolButton icon={Plus} label="Добавить задачу" className="cb-add-toggle"
+            aria-expanded={!!adding} disabled={busy || !!data.adding || !!data.closing.length}
+            onClick={() => adding ? hideAdd() : showAdd({})} />
           <ToolButton
             icon={searching ? X : Search}
             label={searching ? "Закрыть поиск" : "Поиск по задачам · /"}
@@ -369,170 +375,143 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
           </div>
         )}
       </header>
-      {searching && (
-        <input
-          className="cb-search"
-          ref={search}
-          type="search"
-          aria-label="Поиск по задачам"
-          value={view.query}
-          onChange={e => update({ query: e.target.value })}
-          placeholder="Ключ, !MR, название, шаг, ветка или тред…"
-        />
-      )}
-      <nav>
-        {tabs.map((tab, i) => (
-          <button key={tab} aria-pressed={view.filter === i} onClick={() => update({ filter: i })}>
-            {tab}
-            <small>{counts[i]}</small>
-          </button>
-        ))}
-      </nav>
-      {taskOwner && (
-        <div className="cb-notice focus">
-          <Focus size={15} /> Solo · {taskOwner.slice(scope.length + 1)}
-          <ToolButton
-            icon={X}
-            label="Снять фокус"
-            onClick={() => void act(() => exit.mutate({ treeOwner: taskOwner }))}
-          />
-        </div>
-      )}
-      {subPath && (
-        <div className="cb-notice">
-          {peek ? "Переход из треда · " + peek.task.key : "Задача закрыта или недоступна"}
-          <button onClick={() => nav.toPluginPanel("tasks")}>Вернуться</button>
-        </div>
-      )}
-      {message && (
-        <div role="alert" className="cb-notice">
-          {message}
-          <ToolButton icon={X} label="Скрыть сообщение" onClick={() => setMessage("")} />
-        </div>
-      )}
-      {status && !hiddenResults.includes(status) && (
-        <div className="cb-notice" role="status">
-          {status}
-          {!!retry?.length && !chosen.length && (
-            <button
-              disabled={busy}
-              title="Восстановить выбор и проверить адресата перед отправкой"
-              onClick={() => {
-                update({ filter: 0, query: "", collapsed: [] });
-                select(retry.map(item => item.id));
-              }}
-            >
-              Выбрать повторно
+      <div className="cb-layout">
+        {adding && (
+          <TaskAddForm key={JSON.stringify(adding)} seed={adding} data={data} model={model}
+            cancel={hideAdd} done={() => {
+              hideAdd();
+              hideResults([]);
+              update({ filter: 0, query: "", collapsed: [] });
+              setSearching(false);
+            }} />
+        )}
+        <div className="cb-list">
+          {searching && (
+            <input
+              className="cb-search"
+              ref={search}
+              type="search"
+              aria-label="Поиск по задачам"
+              value={view.query}
+              onChange={e => update({ query: e.target.value })}
+              placeholder="Ключ, !MR, название, шаг, ветка или тред…"
+            />
+          )}
+          <nav>
+            {tabs.map((tab, i) => (
+              <button key={tab} aria-pressed={view.filter === i} onClick={() => update({ filter: i })}>
+                {tab}
+                <small>{counts[i]}</small>
+              </button>
+            ))}
+          </nav>
+          {taskOwner && (
+            <div className="cb-notice focus">
+              <Focus size={15} /> Solo · {taskOwner.slice(scope.length + 1)}
+              <ToolButton
+                icon={X}
+                label="Снять фокус"
+                onClick={() => void act(() => exit.mutate({ treeOwner: taskOwner }))}
+              />
+            </div>
+          )}
+          {subPath && !fromThread && (
+            <div className="cb-notice">
+              {peek ? "Переход из треда · " + peek.task.key : "Задача закрыта или недоступна"}
+              <button onClick={() => nav.toPluginPanel("tasks")}>Вернуться</button>
+            </div>
+          )}
+          {message && (
+            <div role="alert" className="cb-notice">
+              {message}
+              <ToolButton icon={X} label="Скрыть сообщение" onClick={() => setMessage("")} />
+            </div>
+          )}
+          {data.adding && (
+            <div className="cb-notice" role="status">
+              Регистрирую · {data.adding.id}
+              <ToolButton icon={MessageSquareText} label="Открыть тред регистрации" onClick={() => open(data.adding!.threadId)} />
+            </div>
+          )}
+          {status && !hiddenResults.includes(status) && (
+            <div className="cb-notice" role="status">
+              {status}
+              {!!retry?.length && !chosen.length && (
+                <button
+                  disabled={busy}
+                  title="Восстановить выбор и проверить адресата перед отправкой"
+                  onClick={() => {
+                    update({ filter: 0, query: "", collapsed: [] });
+                    select(retry.map(item => item.id));
+                  }}
+                >
+                  Выбрать повторно
+                </button>
+              )}
+              <ToolButton
+                icon={MessageSquareText}
+                label="Открыть тред с результатом"
+                onClick={() => open(data.resultThread)}
+              />
+              <ToolButton icon={X} label="Скрыть результат" onClick={() => hideResults([...hiddenResults, status])} />
+            </div>
+          )}
+          {canAdvance && (
+            <button className="cb-notice" onClick={() => open(waiting.live.primary!)}>
+              Дальше · {waiting.task.key} →
             </button>
           )}
-          <ToolButton
-            icon={MessageSquareText}
-            label="Открыть тред с результатом"
-            onClick={() => open(data.resultThread)}
-          />
-          <ToolButton icon={X} label="Скрыть результат" onClick={() => hideResults([...hiddenResults, status])} />
-        </div>
-      )}
-      {canAdvance && (
-        <button className="cb-notice" onClick={() => open(waiting.live.primary!)}>
-          Дальше · {waiting.task.key} →
-        </button>
-      )}
-      {[...sections].map(([key, group]) => (
-        <section key={key} className={key ? "cb-group" : "cb-att"}>
-          <button
-            className="cb-toggle"
-            aria-expanded={!collapsed(key)}
-            onClick={() => update({ collapsed: toggle(view.collapsed, key) })}
-          >
-            {collapsed(key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-            {key || "Ждут тебя"}
-            <small className={!key && fresh ? "fresh" : ""}>{group.length}</small>
-            {!key && fresh && "Есть новый вопрос"}
-          </button>
-          {!collapsed(key) &&
-            group.map(row => {
-              const { id, parent } = row.task;
-              return (
-                <TaskRow
-                  key={id}
-                  {...actions}
-                  row={row}
-                  lifted={!key}
-                  selected={chosen.includes(row)}
-                  expanded={view.expanded.includes(id)}
-                  closing={data.closing.includes(id)}
-                  current={peek === row || !!layout?.panes.some(p => row.related.some(x => x.id === p.threadId))}
-                  parentVisible={group.some(r => r.task.id === parent)}
-                  focused={focused === row}
-                  solo={focused === row || canFocus(row) ? () => soloTask(row) : undefined}
-                  toggleSelected={() => select(toggle(selected, id))}
-                  expand={() => update({ expanded: toggle(view.expanded, id) })}
-                />
-              );
-            })}
-        </section>
-      ))}
-      {!visible.length && (
-        <div className="cb-empty">{rows.length ? "Нет задач по фильтру" : "Нет открытых задач"}</div>
-      )}
-      {chosen.length > 0 && (
-        <CloseBar
-          key={JSON.stringify(chosen.map(r => r.task.id).sort())}
-          data={data}
-          model={model}
-          chosen={chosen}
-          busy={busy}
-          clear={() => select([])}
-          close={closeSelected}
-        />
-      )}
-      {picking && (
-        <ThreadPicker
-          title={"Привязать тред · " + picking.task.key}
-          threads={threads}
-          projects={sidebar.projects}
-          status={sidebar.status}
-          disabled={busy}
-          eligible={t => !picking.roots.includes(t.id)}
-          onClose={() => {
-            setPicker(undefined);
-            setPickerError("");
-          }}
-          onChoose={id => change("bind", id, picking.task.id)}
-          afterSearch={
-            busy ? (
-              <p role="status">Сохраняю выбор…</p>
-            ) : (
-              pickerError && <p role="alert">Не удалось сохранить выбор. {pickerError}</p>
-            )
-          }
-          beforeSearch={
-            <div className="cb-context">
-              {threads
-                .filter(
-                  t => picking.source.has(t.id) && !picking.roots.includes(t.id) && !t.isArchived && !t.isHidden,
-                )
-                .map(t => (
-                  <button key={t.id} onClick={() => change("bind", t.id, picking.task.id)}>
-                    {picking.source.get(t.id)} · {t.displayTitle}
-                  </button>
-                ))}
+          {[...sections].map(([key, group]) => (
+            <section key={key} className={key ? "cb-group" : "cb-att"}>
               <button
-                onClick={() =>
-                  nav.toCompose({
-                    projectId: project,
-                    initialPrompt: "Продолжи задачу " + picking.task.id + " в Companion.",
-                    focusPrompt: true,
-                  })
-                }
+                className="cb-toggle"
+                aria-expanded={!collapsed(key)}
+                onClick={() => update({ collapsed: toggle(view.collapsed, key) })}
               >
-                + Новый тред
+                {collapsed(key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                {key || "Ждут тебя"}
+                <small className={!key && fresh ? "fresh" : ""}>{group.length}</small>
+                {!key && fresh && "Есть новый вопрос"}
               </button>
-            </div>
-          }
-        />
-      )}
+              {!collapsed(key) &&
+                group.map(row => {
+                  const { id, parent } = row.task;
+                  return (
+                    <TaskRow
+                      key={id}
+                      {...actions}
+                      row={row}
+                      lifted={!key}
+                      selected={chosen.includes(row)}
+                      expanded={view.expanded.includes(id)}
+                      closing={data.closing.includes(id)}
+                      current={peek === row || !!layout?.panes.some(p => row.related.some(x => x.id === p.threadId))}
+                      parentVisible={group.some(r => r.task.id === parent)}
+                      focused={focused === row}
+                      solo={focused === row || canFocus(row) ? () => soloTask(row) : undefined}
+                      toggleSelected={() => select(toggle(selected, id))}
+                      expand={() => update({ expanded: toggle(view.expanded, id) })}
+                    />
+                  );
+                })}
+            </section>
+          ))}
+          {!visible.length && (
+            <div className="cb-empty">{rows.length ? "Нет задач по фильтру" : "Нет открытых задач"}</div>
+          )}
+          {chosen.length > 0 && (
+            <CloseBar
+              key={JSON.stringify(chosen.map(r => r.task.id).sort())}
+              data={data}
+              model={model}
+              chosen={chosen}
+              busy={busy || !!data.adding}
+              clear={() => select([])}
+              close={closeSelected}
+            />
+          )}
+        </div>
+      </div>
     </div>
   );
 }

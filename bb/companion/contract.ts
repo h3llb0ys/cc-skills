@@ -1,5 +1,5 @@
 import { jiraLinks, issue } from "./task-integrations";
-import { change, closeRequest, data, taskTag } from "./task-contract";
+import { addRequest, change, closeRequest, data, taskTag } from "./task-contract";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
@@ -40,6 +40,11 @@ export const board = z.object({
   error: z.string().nullable(),
 });
 export const contract = defineRpcContract({
+  tasks_issue: {
+    input: z.object({ scope: z.string(), key: z.string().max(100) }), output: issue.nullable(),
+    tags: () => [scopeTag],
+  },
+  tasks_add: { input: addRequest, output: z.object({ threadId }) },
   tasks_worktrees: {
     input: z.object({ scope: z.string(), ids: z.array(threadId) }),
     output: z.record(threadId, z.string()),

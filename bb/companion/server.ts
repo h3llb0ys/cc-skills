@@ -185,6 +185,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   const tasks = taskService(bb, () => settings.get(), serialize, async id => Boolean((await read(id)).job));
   bb.rpc.register(contract, {
+    tasks_issue: tasks.tasks_issue,
+    tasks_add: tasks.tasks_add,
     tasks_worktrees: tasks.tasks_worktrees,
     tasks_preview: tasks.tasks_preview,
     tasks_appearance: tasks.tasks_appearance,
@@ -241,7 +243,7 @@ export default async function plugin(bb: BbPluginApi) {
         await save(id, state);
         return view(state);
       }
-      if (thread.status !== "idle" || state.job || await tasks.closing(id)) throw new Error("Дождись окончания текущего хода.");
+      if (thread.status !== "idle" || state.job || await tasks.assigned(id)) throw new Error("Дождись окончания текущего хода.");
       const requested = new Set(act.ids);
       const selected = state.proposals.filter(p => requested.has(p.id));
       if (selected.length !== requested.size) throw new Error("Список изменился. Проверь выбор.");
@@ -408,7 +410,7 @@ export default async function plugin(bb: BbPluginApi) {
           !isAbsolute(cfg.handoffDirectory))))) delete state.pendingScan;
     if (!state.job && !state.reasons.length && !auditDue) delete state.pendingScan;
     const pending = state.pendingScan;
-    if (!pending || state.job || await tasks.closing(id) || now < pending.after || state.proposals.length >= MAX_PROPOSALS ||
+    if (!pending || state.job || await tasks.assigned(id) || now < pending.after || state.proposals.length >= MAX_PROPOSALS ||
         (!state.reasons.length && (!evolution || evolutionJob))) return save(id, state);
     const job = { id: randomUUID(), kind: "scan" as const, root: cfg.companionRoot,
       startedAt: now, ids: [], evolution: evolution && !evolutionJob };

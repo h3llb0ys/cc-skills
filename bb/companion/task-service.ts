@@ -2,22 +2,28 @@ import { jiraDetail, jiraLinks, jiraKey, matchesJira, type JiraIssue } from "./t
 import { randomUUID } from "node:crypto";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { mainHead } from "./task-history";
+import { firstMessage, registrationPrompt, validateAdd, type Registration } from "./task-add";
 import { isAbsolute, join } from "node:path";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
 import {
   hasWork,
   taskInput,
   taskTag,
+  type AddRequest,
   type BoardAction,
   type BoardData,
   type CloseRequest,
   type TaskInput,
 } from "./task-contract";
-import { closedMarker, digest, document, readTasks } from "./tasks";
+import { closedMarker, digest, document, projects, readTasks } from "./tasks";
 
 type Settings = { project?: string; companionRoot: string };
 type Serialize = <T>(key: string, work: () => Promise<T>) => Promise<T>;
-type State = Pick<BoardData, "bindings" | "detached" | "account" | "results" | "resultThread" | "retry"> & { job?: Job };
+type State = Pick<BoardData, "bindings" | "detached" | "account" | "results" | "resultThread" | "retry"> & {
+  job?: Job;
+  adding?: Registration;
+  lastAdd?: { requestId: string; threadId: string };
+};
 type Context = { scope: string; project: string; root: string };
 
 function stillRunning(thread: { status: string; queuedWork?: string | null; hasPendingInteraction?: boolean }) {
@@ -66,29 +72,29 @@ export function taskService(
   async function get(): Promise<BoardData> {
     const c = await context();
     const state = await load(c);
-    const tasks = await readTasks(c.root, c.scope);
+    const [tasks, names] = await Promise.all([readTasks(c.root, c.scope), projects(c.root)]);
     const active = (map: State["bindings"] = {}) =>
       Object.fromEntries(tasks.filter(t => map[t.id]?.length).map(t => [t.id, map[t.id]]));
     const bindings = active(state.bindings);
-    const ids = [
-      ...new Set([...Object.values(bindings).flat(), state.account, state.job?.threadId ?? ""].filter(Boolean)),
-    ];
-    const found = await lookup(c, ids).catch(() => null);
-    if (state.job) {
-      const job = state.job;
-      const dest = found?.find(t => t.id === job.threadId);
-      if (Date.now() - job.created > 60000 && found && (!dest || dest.archivedAt || !stillRunning(dest))) {
-        await finish(c, state, job, tasks, undefined);
-      }
+    const pending = state.job ?? state.adding;
+    const ids = new Set([...Object.values(bindings).flat(), state.account, pending?.threadId ?? ""]);
+    const found = await lookup(c, [...ids].filter(Boolean)).catch(() => null);
+    if (pending && found && Date.now() - pending.created > 60_000) {
+      const thread = found.find(t => t.id === pending.threadId);
+      if (!thread || thread.archivedAt || !stillRunning(thread)) await interrupted(c, state, tasks);
     }
     await context(c.scope);
     return {
       ...c,
       tasks,
+      projects: names,
       bindings,
       detached: active(state.detached),
       account: state.account,
       closing: state.job?.items.map(i => i.id) ?? [],
+      ...(state.adding ? { adding: {
+        id: state.adding.project + "/" + state.adding.key, threadId: state.adding.threadId,
+      } } : {}),
       results: state.results,
       resultThread: state.resultThread,
       ...(state.retry && available(tasks, state.retry).length === state.retry.length ? { retry: state.retry } : {}),
@@ -109,6 +115,10 @@ export function taskService(
     if (ids.size) map[id] = [...ids];
     else delete map[id];
   }
+  function bind(state: State, id: string, thread: string, enabled = true) {
+    setLink(state.bindings, id, thread, enabled);
+    setLink((state.detached ??= {}), id, thread, !enabled);
+  }
   function forget(state: State, id: string) {
     delete state.bindings[id];
     if (state.detached) delete state.detached[id];
@@ -126,8 +136,7 @@ export function taskService(
     if (action === "account") state.account = threadId;
     else {
       if (!id || !(await readTasks(c.root, c.scope)).some(t => t.id === id)) throw Error("Задача отсутствует");
-      setLink(state.bindings, id, threadId, action === "bind");
-      setLink((state.detached ??= {}), id, threadId, action === "detach");
+      bind(state, id, threadId, action === "bind");
     }
     await save(c, state);
     return null;
@@ -175,25 +184,109 @@ export function taskService(
     const { existence } = await bb.sdk.hosts.pathsExist({ hostId, paths });
     return Object.fromEntries(entries.filter(([, path]) => existence[path]));
   }
+  async function idleThread(thread: Awaited<ReturnType<typeof lookup>>[number]) {
+    return thread.status === "idle" && thread.queuedWork === "none" && !thread.hasPendingInteraction && !(await busy(thread.id));
+  }
   async function destination(c: Context, { threadId, worktree }: CloseRequest, idle: boolean) {
     const [thread] = await lookup(c, [threadId], !idle);
     if (
       !thread ||
       (await worktrees(c, [thread]))[threadId] !== (worktree ?? c.root) ||
-      (idle &&
-        (thread.status !== "idle" ||
-          thread.queuedWork !== "none" ||
-          thread.hasPendingInteraction ||
-          (await busy(threadId))))
+      (idle && !(await idleThread(thread)))
     )
       throw Error("Тред для закрытия задач занят или недоступен");
     await context(c.scope);
+  }
+  async function interrupted(c: Context, state: State, rows?: BoardData["tasks"]) {
+    if (state.job) {
+      const tasks = rows ?? await readTasks(c.root, c.scope).catch(() => []);
+      await finish(c, state, state.job, tasks, undefined);
+      return;
+    }
+    if (!state.adding) return;
+    const { key, threadId } = state.adding;
+    state.results = [key + " · регистрация не подтверждена. Проверь тред и реестр."];
+    state.resultThread = threadId;
+    delete state.adding;
+    await save(c, state);
+  }
+  async function add(input: AddRequest) {
+    const c = await context(input.scope);
+    const state = await load(c);
+    const { requestId, project, key, mode, threadId } = input;
+    if (state.lastAdd?.requestId === requestId) {
+      if (!state.lastAdd.threadId) throw Error("Отправка не подтверждена. Проверь треды перед новой попыткой.");
+      return { threadId: state.lastAdd.threadId };
+    }
+    if (state.adding || state.job) throw Error("Дождись завершения предыдущего поручения");
+    if (!(await projects(c.root)).includes(project)) throw Error("Нет такого проекта в Work");
+    const task = validateAdd(await readTasks(c.root, c.scope), input);
+    const [target] = mode !== "new" && threadId ? await lookup(c, [threadId], false) : [];
+    if (mode !== "new" && (!target || target.archivedAt || target.deletedAt))
+      throw Error("Выбери доступный тред проекта Companion");
+    if (mode === "existing" && task) {
+      bind(state, task.id, target.id);
+      await save(c, state);
+      return { threadId: target.id };
+    }
+    const jobId = randomUUID();
+    const first = input.message || firstMessage(project, key, !!task);
+    const instructions = task
+      ? `Узнай root через companion_task action=context или bb companion task --input '{"action":"context"}'. Прочитай Work/${task.id} в root. Без изменений, регистрации и реализации.`
+      : registrationPrompt(jobId);
+    const parts = [
+      { type: "text" as const, text: first, mentions: [] },
+      { type: "text" as const, visibility: "agent-only" as const, text: instructions, mentions: [] },
+    ];
+    // A transport error may arrive after BB has already created a thread.
+    async function reserve() {
+      state.lastAdd = { requestId, threadId: "" };
+      await save(c, state);
+    }
+    let actor: string;
+    if (mode === "existing") {
+      if (!(await worktrees(c, [target]))[target.id] || !(await idleThread(target)))
+        throw Error("Тред занят или недоступен. Выбери другой тред или создай сабтред.");
+      await reserve();
+      await threads.send({ threadId: target.id, mode: "start", originPluginId: bb.pluginId, input: parts });
+      actor = target.id;
+    } else {
+      const hostId = await registryHost(c.root);
+      if (!hostId) throw Error("Не удалось определить хост Companion");
+      if (mode === "child" && (!target.environmentId || target.environmentHostId !== hostId))
+        throw Error("Окружение родителя недоступно на хосте Companion");
+      await reserve();
+      const spawned = await threads.spawn({
+        projectId: c.project, originPluginId: bb.pluginId, input: parts,
+        title: [...new Set([key, task?.title || input.title])].join(" · ").slice(0, 100),
+        ...(mode === "child" ? {
+          parentThreadId: target.id, providerId: target.providerId,
+          environment: { type: "reuse" as const, environmentId: target.environmentId! },
+        } : {
+          environment: { type: "host" as const, hostId, workspace: { type: "unmanaged" as const, path: c.root } },
+        }),
+      });
+      actor = spawned.id;
+    }
+    state.lastAdd = { requestId, threadId: actor };
+    delete state.retry;
+    if (task) {
+      bind(state, task.id, actor);
+      state.results = [key + " · тред привязан"];
+      state.resultThread = actor;
+    } else {
+      state.adding = { project, key, title: input.title, ...(input.parent && { parent: input.parent }),
+        jobId, threadId: actor, created: Date.now() };
+      state.results = [];
+    }
+    await save(c, state);
+    return { threadId: actor };
   }
   async function close(input: CloseRequest) {
     const c = await context(input.scope);
     const state = await load(c);
     const { items, threadId } = input;
-    if (state.job || !items.length || new Set(items.map(i => i.id)).size !== items.length)
+    if (state.job || state.adding || !items.length || new Set(items.map(i => i.id)).size !== items.length)
       throw Error("Проверь адресата и выбор задач");
     const rows = available(await readTasks(c.root, c.scope), items);
     if (rows.length !== items.length) throw Error("Список изменился или есть активные подзадачи. Обнови выбор");
@@ -231,6 +324,18 @@ export function taskService(
     if (projectId !== c.project) throw Error("Другой проект");
     if (input.action === "context") return c;
     const state = await load(c);
+    if (input.action === "begin_add") {
+      const job = state.adding;
+      if (!job || job.threadId !== threadId || job.jobId !== input.jobId || job.issued || Date.now() - job.created > 600_000)
+        throw Error("Поручение недоступно или уже получено");
+      const { project, key, title, parent } = job;
+      validateAdd(await readTasks(c.root, c.scope), job);
+      const instance = jiraKey.test(key) && await jiraInstance();
+      job.issued = true;
+      await save(c, state);
+      return { root: c.root, scope: c.scope, project, key, title, parent: parent?.id ?? "",
+        ...(instance && { jiraUrl: instance + "/browse/" + key }) };
+    }
     if (input.action === "begin_close" || input.action === "finish_close") {
       const job = state.job;
       if (!job || job.threadId !== threadId || job.jobId !== input.jobId) throw Error("Нет такого поручения");
@@ -262,9 +367,18 @@ export function taskService(
     const task = (await readTasks(c.root, c.scope)).find(t => t.id === id);
     let status = "unconfirmed";
     if (state.job?.threadId === threadId) throw Error("Для поручения используй finish_close");
+    const adding = state.adding;
+    if (adding?.threadId === threadId) {
+      if (!adding.issued || adding.project !== input.project || adding.key !== input.key ||
+          !task || task.problem || task.parent !== (adding.parent?.id ?? ""))
+        throw Error("Проверь выданную задачу, документ и родителя в Work/TASKS.md");
+      delete state.adding;
+      state.resultThread = threadId;
+      state.results = [input.key + " · добавлена в Companion"];
+    }
     if (task && !task.problem) {
-      if (state.detached?.[id]?.includes(threadId)) return { status: "detached" };
-      setLink(state.bindings, id, threadId, true);
+      if (adding?.threadId !== threadId && state.detached?.[id]?.includes(threadId)) return { status: "detached" };
+      bind(state, id, threadId);
       status = "active";
     } else if (!task) {
       const doc = await document(c.root, id).catch(() => null);
@@ -288,7 +402,7 @@ export function taskService(
     name: "companion_task",
     parameters: taskInput,
     description:
-      "For explicitly undertaken Companion tasks only. Before editing call context, use its root and scope. After saving Work files call sync with scope, project (Work heading) and key. Never sync for a mention or read-only request. begin_close and finish_close only for a matching Companion job.",
+      "For explicitly undertaken Companion tasks only. Before editing call context, use its root and scope. After saving Work files call sync with scope, project (Work heading) and key. Never sync for a mention or read-only request. begin_add, begin_close and finish_close only for a matching Companion job.",
     execute,
   });
   bb.cli.register(defineCli({
@@ -319,7 +433,28 @@ export function taskService(
     if (url.protocol === "https:" && !url.username && !url.password)
       return url.origin + url.pathname.replace(/\/+$/, "");
   }
+  async function lookupIssue(instance: string, key: string): Promise<JiraIssue | null> {
+    const reply = await bb.sdk.plugins.callRpc({
+      pluginId: "jira-boards", method: "issue", input: { key }, outputSchema: jiraDetail,
+    }).catch(() => null);
+    if (!reply || reply.issue.key !== key || reply.issue.url !== instance + "/browse/" + key) return null;
+    const { url, status, statusId } = reply.issue;
+    const category = reply.fields?.status?.statusCategory?.key;
+    const summary = reply.issue.summary;
+    return {
+      key, url, ...(summary ? { summary } : {}),
+      workflowStatus: { id: statusId, name: status, ...(category ? { category } : {}) },
+    };
+  }
   return {
+    tasks_issue: async ({ scope, key }: { scope: string; key: string }) => {
+      await context(scope);
+      const instance = await jiraInstance();
+      if (!instance || !jiraKey.test(key)) return null;
+      const item = await lookupIssue(instance, key);
+      await context(scope);
+      return (await jiraInstance()) === instance ? item : null;
+    },
     tasks_worktrees: async ({ scope, ids }: { scope: string; ids: string[] }) => {
       const c = await context(scope);
       const result = await worktrees(c, await lookup(c, ids, false));
@@ -344,7 +479,7 @@ export function taskService(
       const enabled = (id: string) => installed?.plugins.some(p => p.id === id && p.enabled);
       const minutes = links?.values.statusCacheMinutes;
       return {
-        instance,
+        ...(instance && { instance }),
         canOpen: enabled("open-in-workspace") ?? false,
         mrEnabled: enabled("gitlab-mr") ?? true,
         jiraMinutes: typeof minutes === "number" && minutes >= 1 ? minutes : 60,
@@ -363,17 +498,9 @@ export function taskService(
       );
       const unique = [...new Set(allowed.map(t => t.key))];
       const result: Record<string, JiraIssue> = {};
-      // Keep issue details on the server. An unavailable key must not hide other rows.
       const loadIssue = async (key: string) => {
-        const reply = await bb.sdk.plugins.callRpc({
-          pluginId: "jira-boards", method: "issue", input: { key }, outputSchema: jiraDetail,
-        }).catch(() => null);
-        if (!reply || reply.issue.key !== key || reply.issue.url !== instance + "/browse/" + key) return;
-        const { url, status, statusId } = reply.issue;
-        result[key] = {
-          key, url,
-          workflowStatus: { id: statusId, name: status, category: reply.fields?.status?.statusCategory?.key },
-        };
+        const item = await lookupIssue(instance, key);
+        if (item) result[key] = item;
       };
       for (let i = 0; i < unique.length; i += 4) await Promise.all(unique.slice(i, i + 4).map(loadIssue));
       await context(scope);
@@ -398,15 +525,17 @@ export function taskService(
       await context(scope);
       return links;
     },
+    tasks_add: (input: AddRequest) => input.mode === "existing" && input.threadId
+      ? serialize(input.threadId, () => locked(() => add(input)))
+      : locked(() => add(input)),
     tasks_get: () => locked(get),
     tasks_action: (input: BoardAction) => locked(() => edit(input)),
     tasks_close: (input: CloseRequest) => serialize(input.threadId, () => locked(() => close(input))),
-    closing: async (id: string) => {
+    assigned: async (id: string) => {
       const cfg = await settings();
-      return (
-        !!cfg.project &&
-        (await kv.get<State>("tasks:" + digest(cfg.project, cfg.companionRoot)))?.job?.threadId === id
-      );
+      if (!cfg.project) return false;
+      const state = await kv.get<State>("tasks:" + digest(cfg.project, cfg.companionRoot));
+      return state?.job?.threadId === id || state?.adding?.threadId === id;
     },
     settled: (id: string, gone = false) =>
       locked(async () => {
@@ -414,10 +543,10 @@ export function taskService(
         if (!cfg.project || !isAbsolute(cfg.companionRoot)) return;
         const c = await context();
         const state = await load(c);
-        if (state.job?.threadId !== id) return;
+        if (state.job?.threadId !== id && state.adding?.threadId !== id) return;
         const [thread] = gone ? [] : await lookup(c, [id]);
         if (thread && stillRunning(thread)) return;
-        await finish(c, state, state.job, await readTasks(c.root, c.scope).catch(() => []), undefined);
+        await interrupted(c, state);
       }),
   };
 }

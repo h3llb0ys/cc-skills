@@ -2,7 +2,7 @@ import { useState } from "react";
 import { experimental_useRpcQuery as useQuery } from "@get-bb/plugin-sdk/app";
 import { ThreadPicker } from "../shared-ui/thread-picker";
 import { contract } from "./contract";
-import { canClose, closeTarget } from "./task-board-model";
+import { canExecute, closeTarget } from "./task-board-model";
 import type { BoardData, CloseRequest } from "./task-contract";
 import type { BoardModel, Row } from "./task-hooks";
 
@@ -24,7 +24,7 @@ export function CloseBar({ data, model, chosen, busy, clear, close }: Props) {
   const automatic = closeTarget(groups, threads, root);
   const linked = new Set(groups.flat());
   if (automatic) linked.add(automatic.id);
-  const candidates = threads.filter(t => canClose(t) && (t.environment?.path === root || linked.has(t.id)));
+  const candidates = threads.filter(t => canExecute(t) && (t.environment?.path === root || linked.has(t.id)));
   const ids = candidates.map(t => t.id).sort();
   const checked = useQuery({ contract, method: "tasks_worktrees", input: { scope, ids }, enabled: !!ids.length });
   const allowed = new Map(

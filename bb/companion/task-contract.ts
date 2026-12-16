@@ -23,6 +23,20 @@ export type Task = z.infer<typeof task>;
 
 const id = z.string().min(1).max(255);
 const selected = z.object({ id, version: id });
+export const segment = /^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u;
+export const addRequest = z.object({
+  scope: id,
+  requestId: id,
+  project: z.string().max(100).regex(segment),
+  key: z.string().max(100).regex(segment),
+  title: z.string().trim().min(1).max(500),
+  mode: z.enum(["existing", "new", "child"]),
+  threadId: id.optional(),
+  parent: selected.optional(),
+  version: id.optional(),
+  message: z.string().trim().max(2000).optional(),
+});
+export type AddRequest = z.infer<typeof addRequest>;
 const common = { scope: id, threadId: id };
 export const change = z.object({ ...common, action: z.enum(["account", "bind", "detach"]), id: id.optional() });
 export const closeRequest = z.object({
@@ -31,7 +45,7 @@ export const closeRequest = z.object({
   worktree: z.string().min(1).optional(),
 });
 export const taskInput = z.object({
-  action: z.enum(["context", "sync", "begin_close", "finish_close"]),
+  action: z.enum(["context", "sync", "begin_add", "begin_close", "finish_close"]),
   scope: id.optional(),
   project: id.optional(),
   key: id.optional(),
@@ -54,10 +68,12 @@ export const data = z.object({
   project: id,
   root: id,
   tasks: z.array(task),
+  projects: strings,
   bindings: z.record(z.string(), strings),
   detached: z.record(z.string(), strings).optional(),
   account: z.string(),
   closing: strings,
+  adding: z.object({ id, threadId: id }).optional(),
   results: strings,
   resultThread: z.string(),
   retry: z.array(selected).optional(),

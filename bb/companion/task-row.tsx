@@ -147,6 +147,7 @@ type RowProps = {
   open(id: string): void;
   showParent(id: string): void;
   bind(id: string): void;
+  addChild(id: string): void;
   detach(thread: string, id: string): void;
   copy(text: string): void;
   folder(thread: string): void;
@@ -283,6 +284,8 @@ export function TaskRow(props: RowProps) {
             </>
           )}
           <button onClick={() => bind(id)}>Привязать тред…</button>
+          <button disabled={busy || closing || !!t.problem || !!model.data?.adding}
+            onClick={() => props.addChild(id)}><CornerDownRight size={15} />Добавить подзадачу</button>
           {solo && (
             <button onClick={solo}>
               <Focus size={15} />

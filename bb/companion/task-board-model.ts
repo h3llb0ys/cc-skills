@@ -13,7 +13,7 @@ export type LiveThread = {
 };
 type Executor = Omit<LiveThread, "displayTitle"> & { environment?: { path: string | null } | null };
 
-export function canClose(t: Executor) {
+export function canExecute(t: Executor) {
   return (
     !!t.environment?.path &&
     !t.isArchived &&
@@ -41,7 +41,7 @@ export function closeTarget<T extends Executor>(groups: string[][], threads: rea
   const common = [...paths[0]]
     .filter(id => paths.every(path => path.has(id)))
     .map(id => byId.get(id)!)
-    .filter(canClose);
+    .filter(canExecute);
   return common.find(t => t.environment?.path === root) ?? common[0];
 }
 
