@@ -10,6 +10,8 @@ import { sources, matchesJira, jiraKey } from "./task-integrations";
 import {
   activity,
   indexThreads,
+  linkPipeline,
+  pipelineTasks,
   ownership,
   badges,
   explicitMrs,
@@ -27,7 +29,8 @@ export function useLive(includeUnbound = false) {
   const known = new Set(threads.map(t => t.id));
   const relatedThreads = indexThreads([...threads, ...(data?.threads ?? []).filter(t => !known.has(t.id))]);
   const bindings = data?.bindings ?? {};
-  const tasks = data?.tasks ?? [];
+  const pipeline = useQuery({ contract: sources, pluginId: "mr-cycle", method: "runs", input: null, enabled: !!data });
+  const tasks = data ? pipelineTasks(data.tasks, data.project, pipeline.error ? [] : pipeline.data ?? []) : [];
   const visibleIds = threads.filter(t => !t.isArchived && !t.isHidden).map(t => t.id);
   const ids = tasks.length || includeUnbound ? [...new Set([...Object.values(bindings).flat(), ...visibleIds])].sort() : [];
   const jira = useQuery({
@@ -45,11 +48,10 @@ export function useLive(includeUnbound = false) {
   });
   // The sidebar and thread context use cached links only. Only the board watches live MR status.
   const mrEnabled = style.data?.mrEnabled !== false;
-  const scan = mrEnabled && tasks.some(t => explicitMrs(t.links).size);
+  const scan = mrEnabled && tasks.some(({ task }) => explicitMrs(task.links).size);
   const matches = useKeys({ ...gitlab, method: "snapshot", keys: scan ? ids : [], enabled: scan && !!ids.length });
-  const counts = ownership(tasks.map(t => [t.key]));
   const instance = style.data?.instance ?? appearance.data?.instance;
-  const inferred = tasks.map(task => {
+  const inferred = tasks.map(({ task, run: candidate, uniqueKey, temporary }) => {
     const accepts = (item: { key: string; url: string }) =>
       item.key === task.key &&
       matchesJira(task.links, task.key, item.url) &&
@@ -59,41 +61,24 @@ export function useLive(includeUnbound = false) {
     );
     const cached = linked.map(link => link.item);
     const detached = data?.detached?.[task.id] ?? [];
-    const { roots, source } = resolveThreads(task, threads, {
+    const links = resolveThreads(task, temporary ? [] : threads, {
       manual: bindings[task.id],
       detached,
       account: data?.account,
       jira: linked.map(link => link.id),
       snapshots: scan ? matches.data : undefined,
-      uniqueKey: counts.get(task.key) === 1,
+      uniqueKey,
     });
-    return { task, roots, source, detached, accepts, cached };
+    const run = linkPipeline(candidate, uniqueKey, links, detached);
+    return { task, ...links, detached, accepts, cached, run, temporary };
   });
   const owners = ownership(inferred.map(r => r.roots));
   const keys = [...owners.keys()];
-  const opts = { contract: sources, pluginId: "mr-cycle", keys, enabled: !!keys.length };
-  const authors = useKeys({ ...opts, method: "by_author" });
-  const coordinators = useKeys({ ...opts, method: "by_coordinator" });
-  const cycles = useKeys({ ...opts, method: "cycle_get" });
+  const cycles = useKeys({ contract: sources, pluginId: "mr-cycle", method: "cycle_get", keys, enabled: !!keys.length });
   const rows = inferred.map(row => {
-    const { task, roots, detached } = row;
-    const runs = roots.flatMap(id =>
-      [authors.data?.[id], ...(coordinators.data?.[id] ?? [])].filter(
-        r =>
-          r &&
-          !r.stopped &&
-          !detached.includes(r.coordinator) &&
-          (!r.author || !detached.includes(r.author)) &&
-          r.step !== "done" &&
-          r.project === data?.project &&
-          (r.author === id || r.coordinator === id) &&
-          (r.request.key ? r.request.key === task.key : owners.get(id) === 1),
-      ),
-    );
-    const run = runs.length && runs.every(r => r?.id === runs[0]?.id) ? runs[0] : null;
-    const ids = [...new Set([...roots, ...(run ? [run.coordinator, ...(run.author ? [run.author] : [])] : [])])];
-    const related = relatedThreads(ids, detached);
-    const live = activity(related, run ?? undefined);
+    const { task, roots, detached, run, temporary } = row;
+    const related = relatedThreads(roots, detached);
+    const live = activity(related, run);
     let stage = live.stage || task.stage;
     let progress = run?.author || run?.coordinator;
     const activeCycles = roots.filter(id => {
@@ -105,15 +90,17 @@ export function useLive(includeUnbound = false) {
         cycle.stages.some(s => !["done", "skipped"].includes(s.status))
       );
     });
-    if (!runs.length && activeCycles.length === 1) {
+    if (!run && activeCycles.length === 1) {
       progress = activeCycles[0];
       const stages = cycles.data![progress]!.stages;
       stage = stages.filter(s => ["done", "skipped"].includes(s.status)).length + "/" + stages.length;
     }
-    const blocked = task.problem || (data?.tasks.some(t => t.parent === task.id) ? "Сначала закрой подзадачи" : "");
-    return { ...row, live, stage, progress, ids, related, blocked };
+    const blocked = temporary
+      ? "Закрытие доступно после регистрации в Work"
+      : task.problem || (data?.tasks.some(t => t.parent === task.id) ? "Сначала закрой подзадачи" : "");
+    return { ...row, live, stage, progress, ids: roots, related, blocked };
   });
-  return { query, data, sidebar, threads, rows, jira, style, appearance, ids, scan, mrEnabled, instance };
+  return { query, data, sidebar, threads, rows, jira, pipeline, style, appearance, ids, scan, mrEnabled, instance };
 }
 
 export function useAttention() {
@@ -191,6 +178,7 @@ export function useBoard() {
     const ready =
       known &&
       !row.blocked &&
+      !row.run &&
       !row.live.reason &&
       !row.live.running &&
       (!ids.length || !mrError) &&
@@ -201,6 +189,8 @@ export function useBoard() {
       task.id,
       task.title,
       task.stage,
+      row.stage,
+      task.project,
       task.next,
       task.summary,
       ...links.flatMap(b => [b.text, b.status]),
@@ -212,7 +202,7 @@ export function useBoard() {
     return { ...row, links, workspaces, ready, search, ticket };
   });
   const reread = () => Promise.all([
-    live.query.refetch(), style.refetch(), appearance.refetch(),
+    live.query.refetch(), live.pipeline.refetch().catch(() => null), style.refetch(), appearance.refetch(),
     ids.length && jira.refetch(),
     issueKeys.length && !status.isFetching && status.refetch(),
     mrEnabled && snapshotKeys.length && mr.refetch(),
@@ -252,7 +242,7 @@ export function useBoard() {
     canOpen: !!style.data?.canOpen,
     colors: colors.data,
     snapshots,
-    refreshing: refreshLinks.isPending || status.isFetching || mr.isFetching,
+    refreshing: live.pipeline.isFetching || refreshLinks.isPending || status.isFetching || mr.isFetching,
     refresh: async () => {
       const read = reread();
       try {

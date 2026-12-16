@@ -1,4 +1,4 @@
-import { canonicalUrl, jiraKey, type JiraIssue, type MR } from "./task-integrations";
+import { canonicalUrl, jiraKey, type JiraIssue, type MR, type PipelineRun } from "./task-integrations";
 import { hasWork, type Task } from "./task-contract";
 
 export type LiveThread = {
@@ -45,14 +45,56 @@ export function closeTarget<T extends Executor>(groups: string[][], threads: rea
   return common.find(t => t.environment?.path === root) ?? common[0];
 }
 
-type Progress = {
-  author?: string;
-  coordinator: string;
-  step: string;
-  issue?: { question: string };
-  error?: string;
-  paused?: boolean;
-};
+export const pipelineId = (run: PipelineRun) => "pipeline:" + run.id;
+
+// A task run has one key per BB project. It need not have a Work directory yet.
+export function pipelineTasks(work: Task[], project: string, runs: PipelineRun[]) {
+  const active = new Map<string, PipelineRun>();
+  const normalize = (key: string) => jiraKey.test(key.toUpperCase()) ? key.toUpperCase() : key;
+  for (const run of runs) {
+    if (run.project !== project || run.stopped || run.step === "done") continue;
+    const key = normalize(run.request.key);
+    if (!active.has(key)) active.set(key, run);
+  }
+  const counts = ownership(work.map(t => [normalize(t.key)]));
+  const rows = work.map(task => {
+    const key = normalize(task.key);
+    return { task, run: active.get(key), temporary: false, uniqueKey: counts.get(key) === 1 };
+  });
+  for (const [key, run] of active) {
+    if (counts.has(key) || run.profile.mode !== "task") continue;
+    const summary = run.request.goal.trim();
+    const task: Task = {
+      id: pipelineId(run), project: "Task Pipeline", key, summary,
+      title: summary.split("\n", 1)[0] || key, next: "Пока нет записи в Work",
+      stage: "", parent: "", updated: "", problem: "", version: "", documentHash: "",
+      file: "", docs: [], links: [], suggestions: [],
+    };
+    rows.push({ task, run, temporary: true, uniqueKey: true });
+  }
+  return rows;
+}
+
+// Repeated keys across Work projects and ordinary MR cycles require a thread match.
+export function linkPipeline(
+  run: PipelineRun | undefined,
+  uniqueKey: boolean,
+  links: ReturnType<typeof resolveThreads>,
+  detached: string[],
+) {
+  const { roots, source } = links;
+  if (!run || detached.includes(run.coordinator) || (run.author && detached.includes(run.author))) return;
+  if ((!uniqueKey || run.profile.mode !== "task") && !roots.some(id => id === run.author || id === run.coordinator))
+    return;
+  for (const id of [run.author, run.coordinator]) {
+    if (!id || roots.includes(id)) continue;
+    roots.push(id);
+    source.set(id, id === run.author ? "Автор" : "Координатор");
+  }
+  return run;
+}
+
+type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "issue" | "error"> & { paused?: boolean };
 
 export function indexThreads(threads: readonly LiveThread[]) {
   const byId = new Map(threads.map(t => [t.id, t]));
@@ -88,7 +130,8 @@ export function activity(threads: LiveThread[], run?: Progress) {
   const work = live.find(hasWork);
   const approval = run?.step === "approval";
   const decision = run?.issue?.question || (approval ? "Согласовать план" : run?.error);
-  const primary = pending[0]?.id || (decision && run?.coordinator) || failure?.id || work?.id || live[0]?.id;
+  const primary = pending[0]?.id || (decision && run?.coordinator) || failure?.id || work?.id || live[0]?.id ||
+    run?.author || run?.coordinator;
   const reason = pending[0]?.displayTitle || decision || (failure && "Ошибка · " + failure.displayTitle) || "";
   const label = pending.length
     ? "Ждёт ответа"

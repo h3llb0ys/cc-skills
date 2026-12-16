@@ -283,9 +283,11 @@ export function TaskRow(props: RowProps) {
               <ActionMenu thread={primary} />
             </>
           )}
-          <button onClick={() => bind(id)}>Привязать тред…</button>
-          <button disabled={busy || closing || !!t.problem || !!model.data?.adding}
-            onClick={() => props.addChild(id)}><CornerDownRight size={15} />Добавить подзадачу</button>
+          {!row.temporary && <>
+            <button onClick={() => bind(id)}>Привязать тред…</button>
+            <button disabled={busy || closing || !!t.problem || !!model.data?.adding}
+              onClick={() => props.addChild(id)}><CornerDownRight size={15} />Добавить подзадачу</button>
+          </>}
           {solo && (
             <button onClick={solo}>
               <Focus size={15} />
@@ -300,9 +302,7 @@ export function TaskRow(props: RowProps) {
               </button>
             ))}
           <button onClick={() => copy(t.key)}>Скопировать ключ</button>
-          <button disabled={disabled} onClick={toggleSelected}>
-            {selectionLabel}
-          </button>
+          {!row.temporary && <button disabled={disabled} onClick={toggleSelected}>{selectionLabel}</button>}
         </div>
       )}
       {expanded && <TaskDetails {...props} soloLabel={soloLabel} />}
@@ -369,12 +369,9 @@ function TaskDetails({
             onClick={() => preview(id, doc)}
           />
         ))}
-        <ToolButton
-          className="cb-attach"
-          icon={MessageSquarePlus}
-          label="Привязать тред"
-          onClick={() => bind(id)}
-        />
+        {!row.temporary && (
+          <ToolButton className="cb-attach" icon={MessageSquarePlus} label="Привязать тред" onClick={() => bind(id)} />
+        )}
         {solo && <ToolButton icon={Focus} label={soloLabel} aria-pressed={focused} onClick={solo} />}
       </div>
       {row.related.map(thread => {
@@ -392,7 +389,7 @@ function TaskDetails({
               {reason && " · " + reason}
             </small>
             {source && <ActionMenu thread={source} />}
-            {root && (
+            {root && !row.temporary && (
               <ToolButton icon={Link2Off} label="Отвязать тред от задачи" onClick={() => detach(thread.id, id)} />
             )}
             {(model.snapshots?.[thread.id]?.links ?? [])
@@ -408,9 +405,11 @@ function TaskDetails({
       {roots
         .filter(key => !row.related.some(t => t.id === key))
         .map(key => (
-          <button key={key} onClick={() => detach(key, id)}>
-            Отвязать недоступный тред · {key}
-          </button>
+          row.temporary ? (
+            <button key={key} onClick={() => open(key)}>{row.source.get(key) || key}</button>
+          ) : (
+            <button key={key} onClick={() => detach(key, id)}>Отвязать недоступный тред · {key}</button>
+          )
         ))}
     </div>
   );

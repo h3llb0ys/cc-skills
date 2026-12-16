@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   activity,
+  linkPipeline,
+  pipelineTasks,
   taskSections,
   closeTarget,
   indexThreads,
@@ -285,4 +287,60 @@ test("attention rows appear once before projects and keep project order when fil
   );
   assert.deepEqual([...taskSections([a], true)], [["api", [a]]]);
   assert.deepEqual([...taskSections([c], true)], [["", [c]]]);
+});
+
+const pipeline = {
+  id: "run", project: "bb", coordinator: "root", author: "child", profile: { mode: "task" },
+  request: { key: "dev-8", goal: "Проверка\nПодробности" }, step: "setup", stopped: false, paused: false,
+};
+
+test("an active pipeline appears before Work exists, then merges without changing the registered task", () => {
+  const [pending] = pipelineTasks([], "bb", [pipeline]);
+  assert.equal(pending.temporary, true);
+  assert.equal(activity([], pending.run).primary, "child");
+  assert.equal(pending.task.key, "DEV-8");
+  assert.equal(pending.task.title, "Проверка");
+  const links = resolveThreads(pending.task, [], {});
+  assert.equal(linkPipeline(pending.run, pending.uniqueKey, links, []), pipeline);
+  assert.deepEqual(links.roots, ["child", "root"]);
+  assert.equal(activity(tree(links.roots), pipeline).primary, "leaf");
+  const saved = { ...pending.task, project: "api", id: "api/DEV-8", title: "Work", version: "v1" };
+  const rows = pipelineTasks([saved], "bb", [pipeline]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].temporary, false);
+  assert.equal(rows[0].task, saved);
+  const registered = resolveThreads(saved, threads, { manual: ["child"] });
+  linkPipeline(rows[0].run, rows[0].uniqueKey, registered, []);
+  assert.deepEqual(registered.roots, ["child", "root"]);
+  assert.equal(registered.source.get("root"), "Координатор");
+  assert.equal(pipelineTasks([saved], "bb", [])[0].task, saved);
+});
+
+test("only live task runs in this BB project create temporary rows", () => {
+  const cycle = { ...pipeline, profile: { mode: "cycle" } };
+  const inactive = [{ ...pipeline, stopped: true }, { ...pipeline, step: "done" }, { ...pipeline, project: "other" }];
+  assert.deepEqual(pipelineTasks([], "bb", [...inactive, cycle]), []);
+  const paused = { ...pipeline, paused: true, author: undefined };
+  const rows = pipelineTasks([], "bb", [...inactive, paused, paused]);
+  assert.equal(rows.length, 1);
+  const links = resolveThreads(rows[0].task, [], {});
+  linkPipeline(rows[0].run, true, links, []);
+  assert.deepEqual(links.roots, ["root"]);
+  assert.equal(activity([], rows[0].run).stage, "Пауза");
+  assert.equal(linkPipeline(cycle, true, links, []), cycle);
+  assert.equal(linkPipeline(cycle, true, resolveThreads(rows[0].task, [], {}), []), undefined);
+});
+
+test("a reused key needs a matching thread and an explicit detach is respected", () => {
+  const work = ["api", "web"].map(project => ({
+    ...pipelineTasks([], "bb", [pipeline])[0].task, project, id: project + "/DEV-8",
+  }));
+  const rows = pipelineTasks(work, "bb", [pipeline]);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(r => !r.uniqueKey && !r.temporary));
+  const links = resolveThreads(work[0], threads, { manual: ["child"] });
+  assert.equal(linkPipeline(pipeline, false, links, ["root"]), undefined);
+  assert.deepEqual(links.roots, ["child"]);
+  assert.equal(linkPipeline(pipeline, false, links, []), pipeline);
+  assert.equal(linkPipeline(pipeline, false, resolveThreads(work[1], threads, {}), []), undefined);
 });

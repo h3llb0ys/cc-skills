@@ -13,18 +13,20 @@ const link = z.object({
   stale: z.boolean(),
 });
 export type MR = z.infer<typeof link>;
-const run = z.object({
+export const pipelineRun = z.object({
   id: text,
   project: text,
   author: text.optional(),
   coordinator: text,
-  request: z.object({ key: text }),
+  request: z.object({ key: text, goal: text }),
+  profile: z.object({ mode: text }),
   step: text,
   paused: z.boolean(),
   stopped: z.boolean(),
   issue: z.object({ question: text }).optional(),
   error: text.optional(),
 });
+export type PipelineRun = z.infer<typeof pipelineRun>;
 const color = z.string().regex(/^#[0-9a-f]{6}$/i);
 const solo = z.object({
   active: z.boolean(),
@@ -78,8 +80,7 @@ export const sources = defineRpcContract({
     output: z.record(text, z.object({ links: z.array(link) })),
     keyTags: id => ["snapshot:" + id],
   },
-  by_coordinator: { input: keys, output: z.record(text, z.array(run)), keyTags: () => ["pipeline"] },
-  by_author: { input: keys, output: z.record(text, run.nullable()), keyTags: () => ["pipeline"] },
+  runs: { input: z.null(), output: z.array(pipelineRun), tags: () => ["pipeline"] },
   cycle_get: {
     input: keys,
     output: z.record(

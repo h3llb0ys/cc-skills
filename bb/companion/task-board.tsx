@@ -24,7 +24,7 @@ import {
 import { contract } from "./contract";
 import { sources } from "./task-integrations";
 import { useBoard, useLive, type BoardModel, type Row } from "./task-hooks";
-import { soloRoots, taskSections } from "./task-board-model";
+import { pipelineId, soloRoots, taskSections } from "./task-board-model";
 import type { BoardData, CloseRequest } from "./task-contract";
 import { ToolButton } from "./tool-button";
 import { TaskRow } from "./task-row";
@@ -122,8 +122,12 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
   const exit = useMutation({ ...soloOpts, method: "stopSolo" });
   const openFolder = useMutation({ pluginId: "open-in-workspace", contract: sources, method: "open" });
   const owner = solo.data?.treeOwner;
-  const focused = rows.find(r => scope + "/" + r.task.id === owner);
+  // A deep link or Solo may have been opened before the Work entry arrived.
+  const rowAt = (path?: string) => rows.find(r =>
+    path === scope + "/" + r.task.id || (r.run && path === scope + "/" + pipelineId(r.run)));
   const taskOwner = owner?.startsWith(scope + "/") ? owner : undefined;
+  const focused = rowAt(taskOwner);
+  const soloLabel = focused?.temporary ? focused.task.key : focused?.task.id ?? taskOwner?.slice(scope.length + 1);
   const soloAvailable = solo.data?.treeOwner !== undefined && (!solo.data.active || !!taskOwner);
   const focusable = new Map(
     soloAvailable ? soloRoots([...new Set(rows.flatMap(r => r.ids))], threads).map(t => [t.id, t]) : [],
@@ -145,13 +149,14 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
   } catch {
     // Invalid panel URLs should still show the board.
   }
-  const peek = rows.find(r => scope + "/" + r.task.id === targetPath);
+  const peek = rowAt(targetPath);
   const query = view.query.trim().toLowerCase();
-  const counts = [rows.length, rows.filter(r => r.live.running).length, rows.filter(r => r.ready).length];
+  const active = (r: Row) => r.live.running || (r.run && !r.run.paused);
+  const counts = [rows.length, rows.filter(active).length, rows.filter(r => r.ready).length];
   const visible = rows.filter(
     r =>
       r === peek ||
-      ((view.filter === 0 || (view.filter === 1 ? r.live.running : r.ready)) && r.search.includes(query)),
+      ((view.filter === 0 || (view.filter === 1 ? active(r) : r.ready)) && r.search.includes(query)),
   );
   const sections = taskSections(visible, !view.filter && !query);
   const foldable = [...sections.keys()].filter(key => !peek || !sections.get(key)?.includes(peek));
@@ -216,7 +221,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
   function soloTask(row: Row) {
     setMenu(undefined);
     void act(async () => {
-      if (focused === row) return exit.mutate({ treeOwner: scope + "/" + row.task.id });
+      if (focused === row && taskOwner) return exit.mutate({ treeOwner: taskOwner });
       if (solo.data?.treeOwner === undefined) throw Error("Нужен Sidebar Solo с поддержкой дерева задач");
       const eligibleRoots = row.ids.flatMap(id => focusable.get(id) ?? []);
       if (!eligibleRoots.length) throw Error("Нет доступных тредов для Solo. Закреплённые треды всегда видны.");
@@ -267,7 +272,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
       node => node.dataset.task === id,
     );
     if (target) el.scrollTop = target.offsetTop - (peek ? 60 : (views.get(scope)?.offset ?? 0));
-  }, [subPath, scope]);
+  }, [subPath, scope, peek?.task.id]);
   function remember() {
     const el = list.current;
     if (!el || subPath) return;
@@ -337,7 +342,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
             <ToolButton
               icon={Focus}
               className="cb-solo-toggle"
-              label={taskOwner ? "Выйти из Solo · " + taskOwner.slice(scope.length + 1) : "Solo · Выбрать задачу"}
+              label={taskOwner ? "Выйти из Solo · " + soloLabel : "Solo · Выбрать задачу"}
               aria-pressed={!!taskOwner}
               aria-expanded={menu === "solo"}
               disabled={busy}
@@ -356,7 +361,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
           />
           <ToolButton
             icon={RefreshCw}
-            label="Обновить задачи, Jira и MR"
+            label="Обновить задачи, Task Pipeline, Jira и MR"
             aria-busy={model.refreshing}
             disabled={busy || model.refreshing}
             onClick={() => void act(model.refresh)}
@@ -407,7 +412,7 @@ function Board({ model, data, subPath }: { model: BoardModel; data: BoardData; s
           </nav>
           {taskOwner && (
             <div className="cb-notice focus">
-              <Focus size={15} /> Solo · {taskOwner.slice(scope.length + 1)}
+              <Focus size={15} /> Solo · {soloLabel}
               <ToolButton
                 icon={X}
                 label="Снять фокус"
