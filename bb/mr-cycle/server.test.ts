@@ -50,7 +50,7 @@ it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle eve
     expect(send).toHaveBeenCalledOnce();
     await api.emitThreadEvent("thread.idle", { thread, lastAssistantText: "done" });
     const list = await api.callRpc("runs", null);
-    expect(list).toMatchObject([{ step: "1", repeatable: ["0"] }]);
+    expect(list).toMatchObject([{ step: "1", label: "Ревью", position: "2/12", repeatable: ["0"] }]);
     expect(await api.callRpc("row_status", { keys: [thread.id] })).toMatchObject({
       thr_author: { step: "1", position: "2/12" },
     });
@@ -153,7 +153,10 @@ it("groups only active delegated runs and the latest resumable milestone per key
       await bb.storage.kv.set("run:" + r.id, JSON.parse(JSON.stringify({ ...r, updated })));
     await plugin(bb);
     const result = await harness.behavior.callRpc("by_coordinator", { keys: [seed.coordinator, "thr_empty"] });
-    expect(result).toMatchObject({ thr_parent: [{ id: "milestone" }, { id: "active" }], thr_empty: [] });
+    expect(result).toMatchObject({
+      thr_parent: [{ id: "milestone", position: "2/2" }, { id: "active", position: "1/2" }],
+      thr_empty: [],
+    });
     expect(JSON.stringify(result)).not.toContain("private");
   } finally {
     await harness.lifecycle.dispose();

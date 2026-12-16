@@ -21,6 +21,8 @@ export const pipelineRun = z.object({
   request: z.object({ key: text, goal: text }),
   profile: z.object({ mode: text }),
   step: text,
+  position: text.optional(),
+  label: text.optional(),
   paused: z.boolean(),
   stopped: z.boolean(),
   issue: z.object({ question: text }).optional(),

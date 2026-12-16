@@ -251,6 +251,8 @@ export const cardSchema = runSchema
   .extend({
     request: launchSchema.pick({ key: true, goal: true, criteria: true }).strip(),
     profile: profileSchema.pick({ mode: true, stop: true }),
+    position: z.string().optional(),
+    label: z.string().optional(),
     pending: z.object({ submitted: z.boolean(), missingReport: z.boolean().optional() }).optional(),
     repeatable: z.array(stepSchema),
     lastSummary: z.string().optional(),
@@ -273,6 +275,8 @@ export function card(r: Run): Card {
   return jsonData(
     cardSchema.parse({
       ...r,
+      position: stageProgress(r)?.position,
+      label: names[r.step],
       pending: r.pending && { submitted: !!r.pending.report, missingReport: r.pending.missingReport },
       repeatable: repeatable(r),
       lastSummary: r.step === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,

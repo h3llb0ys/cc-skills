@@ -179,6 +179,9 @@ export function TaskRow(props: RowProps) {
   } = props;
   const { task: t, live, ticket } = row;
   const stage = row.stage || (ticket?.status && ticket.status + (ticket.stale ? " · ?" : ""));
+  const stageHint = row.run?.label
+    ? [row.run.paused && "Пауза", row.run.position, row.run.label].filter(Boolean).join(" · ")
+    : row.stage || ticket?.hint;
   const { id } = t;
   const reason = live.reason === t.title ? live.label : live.reason;
   const next =
@@ -243,10 +246,11 @@ export function TaskRow(props: RowProps) {
       <Cluster row={row} />
       {stage && (
         <button
-          title={row.stage ? stage : ticket?.hint}
+          title={stageHint}
+          aria-label={stageHint}
           style={row.stage ? undefined : { color: ticket?.color }}
           className="cb-stage"
-          data-tone={stageTone(stage)}
+          data-tone={stageTone(row.run?.label || stage)}
           onClick={() => (row.progress ? open(row.progress) : expand())}
         >
           {row.progress && <Progress stage={stage} />}

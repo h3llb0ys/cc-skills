@@ -190,6 +190,7 @@ export function useBoard() {
       task.title,
       task.stage,
       row.stage,
+      row.run?.label,
       task.project,
       task.next,
       task.summary,

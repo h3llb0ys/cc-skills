@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { pipelineRun } from "../task-integrations";
 import {
   activity,
   linkPipeline,
@@ -343,4 +344,19 @@ test("a reused key needs a matching thread and an explicit detach is respected",
   assert.deepEqual(links.roots, ["child"]);
   assert.equal(linkPipeline(pipeline, false, links, []), pipeline);
   assert.equal(linkPipeline(pipeline, false, resolveThreads(work[1], threads, {}), []), undefined);
+});
+
+test("show the position reported by the selected route, including independent test steps", () => {
+  for (const [step, position] of [["2", "8/19"], ["7.1", "13/19"], ["7.2", "14/19"], ["7.3", "15/19"],
+    ["7.2", "9/12"], ["plan", "4/4"], ["approval", "5/19"], ["accept", "19/19"]]) {
+    const run = pipelineRun.parse({ ...pipeline, step, position, label: "Название этапа" });
+    assert.equal(activity([], run).stage, position);
+    assert.equal(run.label, "Название этапа");
+    assert.equal(activity([], { ...run, paused: true }).stage, "Пауза");
+  }
+});
+
+test("older pipeline responses retain phase names without inventing a total", () => {
+  assert.equal(activity([], pipelineRun.parse(pipeline)).stage, "Окружение");
+  assert.equal(activity([], { ...pipeline, step: "7.2" }).stage, "Шаг 7.2");
 });

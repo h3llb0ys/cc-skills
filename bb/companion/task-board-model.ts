@@ -94,7 +94,8 @@ export function linkPipeline(
   return run;
 }
 
-type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "issue" | "error"> & { paused?: boolean };
+type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "issue" | "error" | "position" | "label"> &
+  { paused?: boolean };
 
 export function indexThreads(threads: readonly LiveThread[]) {
   const byId = new Map(threads.map(t => [t.id, t]));
@@ -144,9 +145,8 @@ export function activity(threads: LiveThread[], run?: Progress) {
         : work
           ? "Работает"
           : "";
-  const stage =
-    run &&
-    (run.paused ? "Пауза" : phases[run.step] || (Number.isFinite(+run.step) ? Math.floor(+run.step) + "/9" : ""));
+  // Older providers only send a step ID. It is not a position in the selected route.
+  const stage = run && (run.paused ? "Пауза" : run.position || run.label || phases[run.step] || "Шаг " + run.step);
   const signals = [
     ...pending.map(t => t.id),
     ...(decision ? [run!.coordinator + decision] : []),
