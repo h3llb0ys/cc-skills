@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { experimental_useRpcQuery as useQuery } from "@get-bb/plugin-sdk/app";
-import { ThreadPicker } from "../shared-ui/thread-picker";
-import { contract } from "./contract";
+import { ThreadPicker } from "../thread-picker";
+import { work } from "./contract";
 import { canExecute, closeTarget } from "./task-board-model";
 import type { BoardData, CloseRequest } from "./task-contract";
 import type { BoardModel, Row } from "./task-hooks";
@@ -18,7 +18,7 @@ type Props = {
 export function CloseBar({ data, model, chosen, busy, clear, close }: Props) {
   const [picking, setPicking] = useState(false);
   const [override, setOverride] = useState<string>();
-  const { threads, sidebar } = model;
+  const { workThreads: threads, sidebar } = model;
   const { scope, root } = data;
   const groups = chosen.map(row => row.ids);
   const automatic = closeTarget(groups, threads, root);
@@ -26,7 +26,7 @@ export function CloseBar({ data, model, chosen, busy, clear, close }: Props) {
   if (automatic) linked.add(automatic.id);
   const candidates = threads.filter(t => canExecute(t) && (t.environment?.path === root || linked.has(t.id)));
   const ids = candidates.map(t => t.id).sort();
-  const checked = useQuery({ contract, method: "tasks_worktrees", input: { scope, ids }, enabled: !!ids.length });
+  const checked = useQuery({ ...work, method: "tasks_worktrees", input: { scope, ids }, enabled: !!ids.length });
   const allowed = new Map(
     candidates.filter(t => !checked.error && checked.data?.[t.id] === t.environment?.path).map(t => [t.id, t]),
   );

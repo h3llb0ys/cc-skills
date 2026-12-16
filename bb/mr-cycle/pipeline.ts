@@ -156,7 +156,12 @@ const documentAssignment = z.discriminatedUnion("skill", [
   z.object({ skill: z.literal("brainstorming") }),
   z.object({ skill: z.literal("writing-plans"), spec: documentRef }),
 ]);
+export const boardOrigin = z.union([
+  z.object({ scope: line(128), taskId: line(255) }),
+  z.object({ threadId: thread }),
+]);
 export const runSchema = z.object({
+  boardOrigin: boardOrigin.optional(),
   id: z.string(),
   project: z.string(),
   coordinator: thread,

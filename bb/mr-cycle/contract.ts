@@ -1,7 +1,9 @@
+import { sources } from "../shared-ui/tasks/task-integrations";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { cardSchema, commandSchema, launchSchema, profileSchema, runSchema } from "./pipeline";
+import { pinInput, pinSchema, pinsTag } from "./board-pins";
+import { boardOrigin, cardSchema, commandSchema, launchSchema, profileSchema, runSchema } from "./pipeline";
 import { cycleSchema } from "./model";
 
 export const cycleTag = (threadId: string) => `cycle:${threadId}`;
@@ -15,6 +17,9 @@ const rowStatusSchema = runSchema
 export type RowStatus = z.infer<typeof rowStatusSchema>;
 
 export const rpcContract = defineRpcContract({
+  board_jira: sources.board_jira,
+  pins: { input: z.null(), output: z.array(pinSchema), tags: () => [pinsTag] },
+  pin: { input: pinInput, output: z.string() },
   runs: { input: z.null(), output: z.array(cardSchema), tags: () => [boardTag] },
   history: {
     input: z.object({ id: z.string() }),
@@ -36,7 +41,14 @@ export const rpcContract = defineRpcContract({
     output: z.record(z.string(), cardSchema.nullable()),
     keyTags: () => [boardTag],
   },
-  launch: { input: z.object({ coordinator: z.string().min(1), request: launchSchema }), output: cardSchema },
+  launch: {
+    input: z.object({
+      coordinator: z.string().min(1),
+      request: launchSchema,
+      origin: boardOrigin.optional(),
+    }),
+    output: cardSchema,
+  },
   change: { input: commandSchema, output: cardSchema },
   profile: { input: z.null(), output: profileSchema, tags: () => [boardTag] },
   save_profile: { input: profileSchema, output: profileSchema },

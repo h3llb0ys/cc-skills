@@ -1,8 +1,10 @@
-import { jiraDetail, jiraLinks, jiraKey, matchesJira, type JiraIssue } from "./task-integrations";
+import { readJiraLinks } from "../shared-ui/tasks/jira";
+import { jiraDetail, jiraKey, matchesJira, type JiraIssue } from "../shared-ui/tasks/task-integrations";
 import { randomUUID } from "node:crypto";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { mainHead } from "./task-history";
-import { firstMessage, registrationPrompt, validateAdd, type Registration } from "./task-add";
+import { firstMessage } from "../shared-ui/tasks/task-draft";
+import { registrationPrompt, validateAdd, type Registration } from "./task-add";
 import { isAbsolute, join } from "node:path";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
 import {
@@ -14,7 +16,7 @@ import {
   type BoardData,
   type CloseRequest,
   type TaskInput,
-} from "./task-contract";
+} from "../shared-ui/tasks/task-contract";
 import { closedMarker, digest, document, projects, readTasks } from "./tasks";
 
 type Settings = { project?: string; companionRoot: string };
@@ -509,19 +511,7 @@ export function taskService(
     tasks_jira: async ({ scope, ids }: { scope: string; ids: string[] }) => {
       const c = await context(scope);
       const allowed = (await lookup(c, [...new Set(ids)])).map(t => t.id);
-      const links: ReturnType<typeof jiraLinks.parse> = {};
-      for (let offset = 0; offset < allowed.length; offset += 200) {
-        const batch = await bb.sdk.plugins
-          .callRpc({
-            pluginId: "jira-thread-links",
-            method: "sidebarLinks",
-            input: { threadIds: allowed.slice(offset, offset + 200), refreshStatuses: false },
-            outputSchema: jiraLinks,
-          })
-          .catch(() => null);
-        if (!batch) return null;
-        Object.assign(links, batch);
-      }
+      const links = await readJiraLinks(bb.sdk.plugins, allowed, false);
       await context(scope);
       return links;
     },

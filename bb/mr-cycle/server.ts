@@ -1,8 +1,10 @@
+import { readJiraLinks } from "../shared-ui/tasks/jira";
 import { once } from "node:events";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
 import { card, isActive, nextStops, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
+import { boardPins } from "./board-pins";
 import { runner } from "./runner";
 import { rpcContract } from "./contract";
 import { metadataStore } from "./store";
@@ -22,6 +24,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
+    ...boardPins(bb),
+    board_jira: ({ids}) => readJiraLinks(bb.sdk.plugins, ids, true),
     runs: () => engine.read((rows) => rows.map(card)),
     history: ({ id }) => engine.read((rows) => jsonData(rows.find((r) => r.id === id)?.history ?? [])),
     by_coordinator: ({ keys }) =>
@@ -43,7 +47,7 @@ export default async function plugin(bb: BbPluginApi) {
         const { step, updated, paused, kind } = r;
         return { step, updated, paused, kind, position: stageProgress(r)?.position ?? "" };
       }),
-    launch: async ({ coordinator, request }) => card(await engine.launch(request, coordinator)),
+    launch: async ({ coordinator, request, origin }) => card(await engine.launch(request, coordinator, origin)),
     change: async (input) => card(await engine.command(input)),
     profile: () => engine.profile(),
     save_profile: (cfg) => engine.save(cfg),

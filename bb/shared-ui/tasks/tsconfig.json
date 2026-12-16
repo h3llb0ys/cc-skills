@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "paths": {
+      "zod": [
+        "../../companion/node_modules/zod",
+        "../../mr-cycle/node_modules/zod"
+      ],
+      "lucide-react": [
+        "../../companion/node_modules/lucide-react",
+        "../../mr-cycle/node_modules/lucide-react"
+      ]
+    }
+  }
+}

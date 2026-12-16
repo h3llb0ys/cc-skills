@@ -486,3 +486,9 @@
   margin: 5px 0;
   white-space: pre-line;
 }
+
+.cb-board .pc { min-width:0;max-width:100% }
+.cb-board .pc :is(select,input,textarea) { min-width:0;max-width:100%;width:100% }
+.cb-board .pc label { display:grid;gap:4px;font-size:12px }
+.cb-inside .pc-card,.cb-add .pc-launch { border:0;background:none;padding:0;box-shadow:none }
+.cb-board .pc-fields { flex-wrap:wrap }

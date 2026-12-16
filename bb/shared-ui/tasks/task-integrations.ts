@@ -1,4 +1,3 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 // Only fields the board consumes. No runtime imports from optional plugins.
@@ -27,6 +26,9 @@ export const pipelineRun = z.object({
   stopped: z.boolean(),
   issue: z.object({ question: text }).optional(),
   error: text.optional(),
+  warning: text.optional(),
+  continuable: z.boolean().optional(),
+  boardOrigin: z.union([z.object({ scope: text, taskId: text }), z.object({ threadId: text })]).optional(),
 });
 export type PipelineRun = z.infer<typeof pipelineRun>;
 const color = z.string().regex(/^#[0-9a-f]{6}$/i);
@@ -43,7 +45,13 @@ export const issue = z.object({
   workflowStatus: z.object({ id: text, name: text, category: text.optional() }).optional(),
 });
 export const jiraDetail = z.object({
-  issue: z.object({ key: text, url: text, summary: text.optional(), status: text.min(1), statusId: text.min(1) }),
+  issue: z.object({
+    key: text,
+    url: text,
+    summary: text.optional(),
+    status: text.min(1),
+    statusId: text.min(1),
+  }),
   fields: z
     .object({ status: z.object({ statusCategory: z.object({ key: text }).nullish() }).nullish() })
     .optional(),
@@ -54,18 +62,23 @@ export const jiraKey = /^[A-Z][A-Z0-9_]*-[1-9]\d*$/;
 export function canonicalUrl(raw: string) {
   if (!URL.canParse(raw)) return;
   const url = new URL(raw);
-  if (url.protocol === "https:" && !url.username && !url.password) return url.origin + url.pathname.replace(/\/$/, "");
+  if (url.protocol === "https:" && !url.username && !url.password)
+    return url.origin + url.pathname.replace(/\/$/, "");
 }
 
 export function matchesJira(links: string[], key: string, url: string) {
   const suffix = "/browse/" + key;
-  return url.endsWith(suffix) && links.every(raw => {
-    const link = canonicalUrl(raw);
-    return !link?.endsWith(suffix) || link === url;
-  });
+  return (
+    url.endsWith(suffix) &&
+    links.every(raw => {
+      const link = canonicalUrl(raw);
+      return !link?.endsWith(suffix) || link === url;
+    })
+  );
 }
 export const jiraLinks = z.record(text, z.array(issue));
-export const sources = defineRpcContract({
+export const sources = {
+  board_jira: { input: z.object({ ids: z.array(text) }), output: jiraLinks.nullable() },
   sidebarAppearance: {
     input: z.null(),
     output: z.object({
@@ -80,7 +93,7 @@ export const sources = defineRpcContract({
   snapshot: {
     input: keys,
     output: z.record(text, z.object({ links: z.array(link) })),
-    keyTags: id => ["snapshot:" + id],
+    keyTags: (id: string) => ["snapshot:" + id],
   },
   runs: { input: z.null(), output: z.array(pipelineRun), tags: () => ["pipeline"] },
   cycle_get: {
@@ -89,7 +102,7 @@ export const sources = defineRpcContract({
       text,
       z.object({ stages: z.array(z.object({ status: text })), dismissed: z.boolean() }).nullable(),
     ),
-    keyTags: id => ["cycle:" + id],
+    keyTags: (id: string) => ["cycle:" + id],
   },
   status: {
     input: keys,
@@ -108,7 +121,7 @@ export const sources = defineRpcContract({
   linkedWorktrees: {
     input: keys,
     output: z.record(text, z.object({ branch: text, path: text, hostId: text }).nullable()),
-    keyTags: id => ["linked-worktree:" + id],
+    keyTags: (id: string) => ["linked-worktree:" + id],
   },
   labelColors: {
     input: z.null(),
@@ -127,4 +140,4 @@ export const sources = defineRpcContract({
   },
   stopSolo: { input: z.object({ treeOwner: text }), output: solo },
   open: { input: z.object({ threadId: text, application: z.literal("finder") }), output: z.null() },
-});
+} as const;

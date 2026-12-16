@@ -22,11 +22,16 @@ it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle eve
       await api.callRpc("launch", {
         coordinator: thread.id,
         request: { mode: "cycle", key: "test", goal: "Check" },
+        origin: { threadId: thread.id },
       }),
     );
     expect(send).toHaveBeenCalledOnce();
-    expect(await api.callRpc("by_author", { keys: [thread.id] })).toMatchObject({ thr_author: { id: run.id } });
+    expect(await api.callRpc("by_author", { keys: [thread.id] })).toMatchObject({
+      thr_author: { id: run.id },
+    });
     const saved = runSchema.parse(await bb.storage.kv.get("run:" + run.id));
+    expect(saved.boardOrigin).toEqual({ threadId: thread.id });
+    expect(run.boardOrigin).toEqual(saved.boardOrigin);
     expect(JSON.stringify(run)).not.toContain(saved.pending!.token);
     expect(await api.callRpc("row_status", { keys: [thread.id, "thr_empty"] })).toMatchObject({
       thr_author: { step: "0", kind: "work", paused: false, position: "1/12" },
@@ -55,7 +60,9 @@ it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle eve
       thr_author: { step: "1", position: "2/12" },
     });
     expect(JSON.stringify(list)).not.toContain(saved.pending!.token);
-    expect(await api.callRpc("history", { id: run.id })).toMatchObject([{ step: "0", report: { proof: "unit" } }]);
+    expect(await api.callRpc("history", { id: run.id })).toMatchObject([
+      { step: "0", report: { proof: "unit" } },
+    ]);
     expect(send).toHaveBeenCalledTimes(2);
     const status = await api.runCli(["status", run.id]);
     expect(JSON.parse(status.stdout!)).toMatchObject({ step: "1", awaiting: thread.id });
@@ -152,12 +159,36 @@ it("groups only active delegated runs and the latest resumable milestone per key
     for (const [updated, r] of rows.entries())
       await bb.storage.kv.set("run:" + r.id, JSON.parse(JSON.stringify({ ...r, updated })));
     await plugin(bb);
-    const result = await harness.behavior.callRpc("by_coordinator", { keys: [seed.coordinator, "thr_empty"] });
+    const result = await harness.behavior.callRpc("by_coordinator", {
+      keys: [seed.coordinator, "thr_empty"],
+    });
     expect(result).toMatchObject({
-      thr_parent: [{ id: "milestone", position: "2/2" }, { id: "active", position: "1/2" }],
+      thr_parent: [
+        { id: "milestone", position: "2/2" },
+        { id: "active", position: "1/2" },
+      ],
       thr_empty: [],
     });
     expect(JSON.stringify(result)).not.toContain("private");
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("batches all Jira links including threads beyond the first 200", async () => {
+  const ids = Array.from({ length: 201 }, (_, i) => "thr_" + i);
+  const callRpc = vi.fn();
+  callRpc.mockImplementation(async ({ input }) =>
+    Object.fromEntries(input.threadIds.map((id: string) => [id, []])),
+  );
+  const { bb, harness } = createFakePluginHost({ pluginId: "mr-cycle", sdk: { plugins: { callRpc } } });
+  try {
+    await plugin(bb);
+    const load = () => harness.behavior.callRpc("board_jira", { ids });
+    expect(await load()).toEqual(Object.fromEntries(ids.map((id) => [id, []])));
+    expect(callRpc.mock.calls.map(([args]) => args.input.threadIds.length)).toEqual([200, 1]);
+    callRpc.mockRejectedValueOnce(Error("offline"));
+    expect(await load()).toBeNull();
   } finally {
     await harness.lifecycle.dispose();
   }

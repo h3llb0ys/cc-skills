@@ -1,3 +1,4 @@
+import { unite, type Feed } from "./board-feed";
 import { useEffect, useRef, useState } from "react";
 import {
   experimental_useRpcQuery as useQuery,
@@ -5,13 +6,12 @@ import {
   experimental_useRpcKeyedQuery as useKeys,
   experimental_useSidebarThreads as useThreads,
 } from "@get-bb/plugin-sdk/app";
-import { contract } from "./contract";
+import { work } from "./contract";
 import { sources, matchesJira, jiraKey } from "./task-integrations";
 import {
   activity,
   indexThreads,
-  linkPipeline,
-  pipelineTasks,
+  taskKey,
   ownership,
   badges,
   explicitMrs,
@@ -19,27 +19,45 @@ import {
   resolveMrs,
 } from "./task-board-model";
 
+function jiraMatch(task: { key: string; links: string[] }, instance?: string) {
+  return (item: { key: string; url: string }) =>
+    item.key === task.key &&
+    matchesJira(task.links, task.key, item.url) &&
+    (!instance || item.url === instance + "/browse/" + task.key);
+}
+
 const gitlab = { contract: sources, pluginId: "gitlab-mr" };
 
-export function useLive(includeUnbound = false) {
-  const query = useQuery({ contract, method: "tasks_get", input: null });
+export function useLive(includeUnbound = false, feed?: Feed) {
+  const query = useQuery({ ...work, method: "tasks_get", input: null });
   const data = query.error ? undefined : query.data;
   const sidebar = useThreads();
-  const threads = sidebar.threads.filter(t => t.projectId === data?.project);
+  const workThreads = sidebar.threads.filter(t => t.projectId === data?.project);
+  const threads = feed ? sidebar.threads : workThreads;
   const known = new Set(threads.map(t => t.id));
   const relatedThreads = indexThreads([...threads, ...(data?.threads ?? []).filter(t => !known.has(t.id))]);
   const bindings = data?.bindings ?? {};
-  const pipeline = useQuery({ contract: sources, pluginId: "mr-cycle", method: "runs", input: null, enabled: !!data });
-  const tasks = data ? pipelineTasks(data.tasks, data.project, pipeline.error ? [] : pipeline.data ?? []) : [];
-  const visibleIds = threads.filter(t => !t.isArchived && !t.isHidden).map(t => t.id);
-  const ids = tasks.length || includeUnbound ? [...new Set([...Object.values(bindings).flat(), ...visibleIds])].sort() : [];
+  const pipeline = useQuery({
+    contract: sources,
+    pluginId: "mr-cycle",
+    method: "runs",
+    input: null,
+    enabled: !!data && !feed,
+  });
+  const tasks = data?.tasks ?? [];
+  const counts = ownership(tasks.map(task => [taskKey(task.key)]));
+  const visibleIds = workThreads.filter(t => !t.isArchived && !t.isHidden).map(t => t.id);
+  const ids =
+    tasks.length || includeUnbound
+      ? [...new Set([...Object.values(bindings).flat(), ...visibleIds])].sort()
+      : [];
   const jira = useQuery({
-    contract,
+    ...work,
     method: "tasks_jira",
     input: { scope: data?.scope ?? "", ids },
     enabled: !!data && !!ids.length,
   });
-  const style = useQuery({ contract, method: "tasks_appearance", input: null });
+  const style = useQuery({ ...work, method: "tasks_appearance", input: null });
   const appearance = useQuery({
     contract: sources,
     pluginId: "jira-thread-links",
@@ -48,33 +66,47 @@ export function useLive(includeUnbound = false) {
   });
   // The sidebar and thread context use cached links only. Only the board watches live MR status.
   const mrEnabled = style.data?.mrEnabled !== false;
-  const scan = mrEnabled && tasks.some(({ task }) => explicitMrs(task.links).size);
-  const matches = useKeys({ ...gitlab, method: "snapshot", keys: scan ? ids : [], enabled: scan && !!ids.length });
+  const scan = mrEnabled && tasks.some(task => explicitMrs(task.links).size);
+  const matches = useKeys({
+    ...gitlab,
+    method: "snapshot",
+    keys: scan ? ids : [],
+    enabled: scan && !!ids.length,
+  });
   const instance = style.data?.instance ?? appearance.data?.instance;
-  const inferred = tasks.map(({ task, run: candidate, uniqueKey, temporary }) => {
-    const accepts = (item: { key: string; url: string }) =>
-      item.key === task.key &&
-      matchesJira(task.links, task.key, item.url) &&
-      (!instance || item.url === instance + "/browse/" + task.key);
-    const linked = Object.entries(jira.data ?? {}).flatMap(([id, items]) =>
-      items.filter(accepts).map(item => ({ id, item })),
-    );
-    const cached = linked.map(link => link.item);
+  const workRows = tasks.map(task => {
     const detached = data?.detached?.[task.id] ?? [];
-    const links = resolveThreads(task, temporary ? [] : threads, {
+    const accepts = jiraMatch(task, instance);
+    const links = resolveThreads(task, workThreads, {
       manual: bindings[task.id],
       detached,
       account: data?.account,
-      jira: linked.map(link => link.id),
+      jira: Object.entries(jira.data ?? {}).flatMap(([id, items]) => (items.some(accepts) ? [id] : [])),
       snapshots: scan ? matches.data : undefined,
-      uniqueKey,
+      uniqueKey: counts.get(taskKey(task.key)) === 1,
     });
-    const run = linkPipeline(candidate, uniqueKey, links, detached);
-    return { task, ...links, detached, accepts, cached, run, temporary };
+    return { task, ...links, detached };
   });
+  const inferred = unite(
+    workRows,
+    data,
+    feed ?? {
+      workOnly: true,
+      pins: [],
+      runs: pipeline.error ? [] : (pipeline.data ?? []),
+    },
+    threads,
+    sidebar.projects,
+  );
   const owners = ownership(inferred.map(r => r.roots));
   const keys = [...owners.keys()];
-  const cycles = useKeys({ contract: sources, pluginId: "mr-cycle", method: "cycle_get", keys, enabled: !!keys.length });
+  const cycles = useKeys({
+    contract: sources,
+    pluginId: "mr-cycle",
+    method: "cycle_get",
+    keys,
+    enabled: !!keys.length,
+  });
   const rows = inferred.map(row => {
     const { task, roots, detached, run, temporary } = row;
     const related = relatedThreads(roots, detached);
@@ -95,48 +127,93 @@ export function useLive(includeUnbound = false) {
       const stages = cycles.data![progress]!.stages;
       stage = stages.filter(s => ["done", "skipped"].includes(s.status)).length + "/" + stages.length;
     }
+    if (row.conflict && !live.reason) {
+      live.reason = row.conflict;
+      live.label = "Проверить связь";
+      live.signals.push(task.id);
+    }
     const blocked = temporary
       ? "Закрытие доступно после регистрации в Work"
-      : task.problem || (data?.tasks.some(t => t.parent === task.id) ? "Сначала закрой подзадачи" : "");
-    return { ...row, live, stage, progress, ids: roots, related, blocked };
+      : (run ? "Сначала заверши запуск" : "") ||
+        task.problem ||
+        (data?.tasks.some(t => t.parent === task.id) ? "Сначала закрой подзадачи" : "");
+    // Attention follows descendants. A launch must start from a bound, available thread.
+    const launchThread =
+      live.primary && roots.includes(live.primary)
+        ? live.primary
+        : related.find(t => roots.includes(t.id) && !t.isArchived && !t.isHidden)?.id;
+    return { ...row, live, launchThread, stage, progress, ids: roots, related, blocked };
   });
-  return { query, data, sidebar, threads, rows, jira, pipeline, style, appearance, ids, scan, mrEnabled, instance };
+  return {
+    query,
+    data,
+    sidebar,
+    threads,
+    workThreads,
+    rows,
+    owners,
+    keys,
+    jira,
+    pipeline,
+    style,
+    appearance,
+    ids,
+    scan,
+    mrEnabled,
+    instance,
+  };
 }
 
-export function useAttention() {
-  const count = useLive().rows.filter(row => row.live.reason).length;
+export function useAttention(feed: Feed) {
+  const count = useLive(false, feed).rows.filter(row => row.live.reason).length;
   return count ? { count, tone: "warning" as const, label: "Ждут тебя" } : null;
 }
 
-export function useBoard() {
-  const live = useLive(true);
-  const { data, threads, jira, style, appearance, ids, mrEnabled, instance } = live;
-  const owners = ownership(live.rows.map(row => row.ids));
-  const keys = [...owners.keys()];
+export function useBoard(feed?: Feed) {
+  const live = useLive(true, feed);
+  const { data, threads, jira, style, appearance, ids, mrEnabled, instance, owners, keys } = live;
+  const others = feed ? [...new Set(live.rows.filter(r => r.temporary).flatMap(r => r.ids))].sort() : [];
+  const extra = useQuery({
+    contract: sources,
+    pluginId: "mr-cycle",
+    method: "board_jira",
+    input: { ids: others },
+    enabled: !!others.length,
+  });
   const issueKeys = [...new Set(data?.tasks.map(t => t.key).filter(key => jiraKey.test(key)))].sort();
   const status = useQuery({
-    contract,
+    ...work,
     method: "tasks_status",
     input: { scope: data?.scope ?? "", keys: issueKeys },
     enabled: !!issueKeys.length,
   });
   // The SDK shares keyed snapshot reads with useLive. Include pipeline participants outside the sidebar.
   const snapshotKeys = live.scan ? [...new Set([...ids, ...keys])] : keys;
-  const mr = useKeys({ ...gitlab, method: "snapshot", keys: snapshotKeys, enabled: mrEnabled && !!snapshotKeys.length });
+  const mr = useKeys({
+    ...gitlab,
+    method: "snapshot",
+    keys: snapshotKeys,
+    enabled: mrEnabled && !!snapshotKeys.length,
+  });
   const snapshots = mrEnabled
-    ? Object.fromEntries(snapshotKeys.flatMap(id => mr.data?.[id] ? [[id, mr.data[id]] as const] : []))
+    ? Object.fromEntries(snapshotKeys.flatMap(id => (mr.data?.[id] ? [[id, mr.data[id]] as const] : [])))
     : null;
   const resolved = live.rows.map(row => resolveMrs(row.ids, row.task.links, owners, snapshots, row.source));
   const watched = [...new Set(resolved.flatMap(r => r.threads))].sort();
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
-  const watch = useKeys({ ...gitlab, method: "watchLinks", keys: visible ? watched : [], enabled: visible && !!watched.length });
+  const watch = useKeys({
+    ...gitlab,
+    method: "watchLinks",
+    keys: visible ? watched : [],
+    enabled: visible && !!watched.length,
+  });
   const mrError = mrEnabled && mr.error;
   const refreshLinks = useMutation({ ...gitlab, method: "refreshLinks" });
   const ws = { contract: sources, pluginId: "workspace-labels" };
   const linked = useKeys({ ...ws, method: "linkedWorktrees", keys, enabled: !!keys.length });
   const colors = useQuery({ ...ws, method: "labelColors", input: null });
   const environments = new Map(threads.filter(t => owners.has(t.id)).map(t => [t.id, t.environment]));
-  const envs = [...new Set([...environments.values()].flatMap(env => env?.id ? [env.id] : []))];
+  const envs = [...new Set([...environments.values()].flatMap(env => (env?.id ? [env.id] : [])))];
   const git = useKeys({
     contract: sources,
     pluginId: "bb--git",
@@ -145,7 +222,15 @@ export function useBoard() {
     enabled: !!envs.length,
   });
   const rows = live.rows.map((row, index) => {
-    const { task, ids, accepts, cached } = row;
+    const { task, ids } = row;
+    const accepts = jiraMatch(task, instance);
+    const cached = row.temporary
+      ? ids
+          .flatMap(id => extra.data?.[id] ?? jira.data?.[id] ?? [])
+          .filter(item => !task.key || !jiraKey.test(task.key) || accepts(item))
+      : Object.values(jira.data ?? {})
+          .flat()
+          .filter(accepts);
     const workspaces = ids.flatMap(id => {
       const env = environments.get(id);
       const link = !env?.isWorktree && linked.data?.[id];
@@ -153,16 +238,19 @@ export function useBoard() {
       if (!env?.path) return [];
       const workspace = env.id ? git.data?.[env.id]?.workspace : undefined;
       const checkout = workspace?.checkout;
-      const branch = workspace?.branch.currentBranch ??
+      const branch =
+        workspace?.branch.currentBranch ??
         (checkout?.kind === "detached" ? "detached " + (checkout.headSha?.slice(0, 7) ?? "HEAD") : "");
       return [{ id, path: env.path, branch, saved: false }];
     });
-    const issue = status.data?.[task.key];
+    const issue = !row.temporary && status.data?.[task.key];
     const current = issue && accepts(issue) ? issue : undefined;
-    const issues = current ? [{ ...current, stale: !!status.error }] : cached.map(item => ({ ...item, stale: true }));
+    const issues = current
+      ? [{ ...current, stale: !!status.error }]
+      : cached.map(item => ({ ...item, stale: !row.temporary || !extra.data || !!extra.error }));
     const { mrs, known } = resolved[index];
     const links = badges(
-      task.key,
+      task.key || issues[0]?.key || "",
       task.links,
       issues,
       mrError || watch.error ? mrs.map(m => ({ ...m, stale: true })) : mrs,
@@ -178,7 +266,7 @@ export function useBoard() {
     const ready =
       known &&
       !row.blocked &&
-      !row.run &&
+      !row.last?.continuable &&
       !row.live.reason &&
       !row.live.running &&
       (!ids.length || !mrError) &&
@@ -187,6 +275,7 @@ export function useBoard() {
       (merges.length ? merges.every(b => b.done) : !!ticket?.done);
     const search = [
       task.id,
+      task.key,
       task.title,
       task.stage,
       row.stage,
@@ -202,12 +291,17 @@ export function useBoard() {
       .toLowerCase();
     return { ...row, links, workspaces, ready, search, ticket };
   });
-  const reread = () => Promise.all([
-    live.query.refetch(), live.pipeline.refetch().catch(() => null), style.refetch(), appearance.refetch(),
-    ids.length && jira.refetch(),
-    issueKeys.length && !status.isFetching && status.refetch(),
-    mrEnabled && snapshotKeys.length && mr.refetch(),
-  ]);
+  const reread = () =>
+    Promise.allSettled([
+      live.query.refetch(),
+      feed ? feed.refresh() : live.pipeline.refetch(),
+      style.refetch(),
+      appearance.refetch(),
+      others.length && extra.refetch(),
+      ids.length && jira.refetch(),
+      issueKeys.length && !status.isFetching && status.refetch(),
+      mrEnabled && snapshotKeys.length && mr.refetch(),
+    ]);
   const latest = useRef({ reread, status });
   latest.current = { reread, status };
   useEffect(() => {

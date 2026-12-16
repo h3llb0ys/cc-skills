@@ -3,7 +3,13 @@
   "private": true,
   "type": "module",
   "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@radix-ui/react-tooltip": "1.4.4",
+    "@types/better-sqlite3": "7.6.13",
     "@types/react": "19.3.0",
-    "react": "19.3.1"
+    "hono": "4.13.23",
+    "lucide-react": "1.92.0",
+    "react": "19.3.1",
+    "zod": "4.6.7"
   }
 }

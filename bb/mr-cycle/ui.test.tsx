@@ -7,11 +7,19 @@ import { Board, Launch } from "./components/board";
 import { TaskGroup } from "./components/task-group";
 import { card, begin, launchSchema, profileSchema, type Run } from "./pipeline";
 
+const toPluginPanel = vi.fn();
 const call = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ id: "new" }));
 const profile = profileSchema.parse({ reviewer: {} });
 let rows: Run[] = [];
-const author = { id: "thr_a", displayTitle: "Author" };
-let threads = [author];
+let pins: { threadId: string; project: string; title: string }[] = [];
+const author = {
+  environment: { id: "env_a" },
+  id: "thr_a",
+  displayTitle: "Author",
+  projectId: "proj",
+  status: "idle",
+};
+let threads: (typeof author & { parentThreadId?: string; hasPendingInteraction?: boolean })[] = [author];
 const sdk = {
   providers: {
     models: async () => ({
@@ -20,16 +28,31 @@ const sdk = {
   },
 };
 vi.mock("@get-bb/plugin-sdk/app", () => ({
-  useBbNavigate: () => ({}),
+  useBbNavigate: () => ({ toPluginPanel }),
+  useSidebarSplitLayout: () => null,
+  experimental_useRpcMutation: () => ({}),
+  experimental_useRpcKeyedQuery: () => ({}),
+  experimental_ThreadActionsMenu: () => null,
+  UrlLink: () => null,
   useRpc: () => ({ call }),
   useSdk: () => sdk,
   experimental_FileLink: () => null,
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
-    data: method === "profile" ? profile : method === "runs" ? rows.map(card) : [],
+    data:
+      method === "profile"
+        ? profile
+        : method === "runs"
+          ? rows.map(card)
+          : method === "pins"
+            ? pins
+            : method === "history"
+              ? []
+              : undefined,
+    refetch: async () => {},
   }),
   experimental_useProviders: () => ({ providers: [{ id: "acp", displayName: "Antigravity" }] }),
-  experimental_useSidebarThreads: () => ({ threads }),
+  experimental_useSidebarThreads: () => ({ threads, projects: [] }),
 }));
 function run() {
   return begin("one", "proj", "thr_a", launchSchema.parse({ key: "Demo", goal: "Agreement" }), profile);
@@ -37,7 +60,9 @@ function run() {
 afterEach(() => {
   cleanup();
   call.mockClear();
+  toPluginPanel.mockClear();
   rows = [];
+  pins = [];
   threads = [author];
 });
 it("expands the compact task row and approves exactly the displayed plan", async () => {
@@ -59,7 +84,7 @@ it.each(["author", "coordinator"])("shows full task progress for the %s", (role)
   const task = card(run());
   task.profile.mode = "task";
   task.pending = { submitted: false };
-  const row = () => role === "author" ? <TaskCard run={task} /> : <TaskGroup runs={[task]} />;
+  const row = () => (role === "author" ? <TaskCard run={task} /> : <TaskGroup runs={[task]} />);
   const view = render(row());
   screen.getByText("Код и юнит-тесты", { selector: ".pc-label" });
   const bar = screen.getByText("Этап 6/19");
@@ -100,7 +125,13 @@ it("moves forwards and back through individual code stages and never counts a st
   const data = run();
   const view = render(<TaskCard run={card(data)} />);
   screen.getByText("Этап 1/12");
-  for (const [step, current] of [["7.1", 8], ["7.2", 9], ["7.3", 10], ["9", 12], ["7.1", 8]] as const) {
+  for (const [step, current] of [
+    ["7.1", 8],
+    ["7.2", 9],
+    ["7.3", 10],
+    ["9", 12],
+    ["7.1", 8],
+  ] as const) {
     data.step = step;
     view.rerender(<TaskCard run={card(data)} />);
     screen.getByText(`Этап ${current}/12`);
@@ -228,9 +259,12 @@ it("explains all four checks on hover, focus and tap without saving or changing 
 it("opens the launcher for the selected thread and sends a JSON-safe request", async () => {
   render(<Board subPath="new/thr_a" />);
   fireEvent.change(screen.getByPlaceholderText("Ключ задачи или ветка"), { target: { value: "key" } });
-  fireEvent.change(screen.getByPlaceholderText("Цель и ожидаемый результат"), { target: { value: "target" } });
+  fireEvent.change(screen.getByPlaceholderText("Цель и ожидаемый результат"), {
+    target: { value: "target" },
+  });
   fireEvent.click(screen.getByText("Запустить или открыть"));
   await waitFor(() => expect(screen.queryByText("Запустить или открыть")).toBeNull());
+  expect(toPluginPanel).toHaveBeenCalledWith("pipeline", { subPath: "run/new", replace: true });
   expect(call.mock.calls[0]).toStrictEqual([
     "launch",
     {
@@ -274,13 +308,15 @@ it("keeps finished work out of the active queue and shows questions alongside re
   waiting.issue = { question: "Field?", blocked: "contract", independent: "storage" };
   rows = [ready, waiting];
   render(<Board subPath="" />);
-  screen.getByText("Обзор · 1");
-  screen.getByText("Завершены · 1");
-  fireEvent.click(screen.getByText("Нужен ответ · 1"));
+  expect(screen.getByText("Все").textContent).toContain("1");
+  fireEvent.click(screen.getByText("Ждут тебя", { selector: "nav button" }));
+  fireEvent.click(screen.getByText(/Вопрос 7\/12/));
   screen.getByText("Field?");
-  fireEvent.click(screen.getByText("Очередь · 1"));
+  fireEvent.click(screen.getByLabelText("Другие фильтры"));
+  expect(screen.getByText("История", { selector: "nav button" }).textContent).toContain("1");
+  fireEvent.click(screen.getByText("Очередь ревью", { selector: "nav button" }));
   screen.getByText("В очереди");
-  fireEvent.click(screen.getByText("Завершены · 1"));
+  fireEvent.click(screen.getByText("История", { selector: "nav button" }));
   screen.getByText("Готово");
 });
 
@@ -299,9 +335,13 @@ it("counts only waiting reviews and keeps the answer draft when switching tabs",
   waiting.issue = { question: "Field?", blocked: "contract", independent: "storage" };
   rows = [waiting, { ...waiting, id: "other", pending: { token: "current" }, issue: undefined }];
   render(<Board subPath="" />);
-  fireEvent.click(screen.getByText("Нужен ответ · 1"));
+  fireEvent.click(screen.getByText("Ждут тебя", { selector: "nav button" }));
+  fireEvent.click(screen.getByText(/Вопрос 7\/12/));
   fireEvent.change(screen.getByPlaceholderText("Решение по вопросу"), { target: { value: "use A" } });
-  fireEvent.click(screen.getByText("Очередь · 2"));
+  fireEvent.click(screen.getByLabelText("Другие фильтры"));
+  const queue = screen.getByText("Очередь ревью", { selector: "nav button" });
+  expect(queue.textContent).toContain("2");
+  fireEvent.click(queue);
   screen.getByText(/^№ 1 в очереди .*раунд 1$/);
   expect((screen.getByPlaceholderText("Решение по вопросу") as HTMLInputElement).value).toBe("use A");
 });
@@ -366,7 +406,10 @@ it("only offers later milestones for a completed investigation", async () => {
   fireEvent.change(screen.getByLabelText("До какого этапа"), { target: { value: "plan" } });
   fireEvent.click(screen.getByText("Продолжить работу"));
   await waitFor(() =>
-    expect(call).toHaveBeenCalledWith("change", expect.objectContaining({ action: "continue", stop: "plan" })),
+    expect(call).toHaveBeenCalledWith(
+      "change",
+      expect.objectContaining({ action: "continue", stop: "plan" }),
+    ),
   );
 });
 it("asks the coordinator once without retrying an assignment and shows an uncertain send", async () => {
@@ -393,7 +436,7 @@ it("asks the coordinator once without retrying an assignment and shows an uncert
 it("launches a task with explicit author creation and optional fields collapsed", async () => {
   const close = vi.fn();
   const defaults = profileSchema.parse({ mode: "task", stop: "plan", companion: "/canonical" });
-  render(<Launch profile={defaults} initial="thr_a" close={close} />);
+  render(<Launch profile={defaults} threadId="thr_a" done={close} cancel={vi.fn()} />);
   expect(screen.getByText("Дополнительные параметры").closest("details")?.open).toBe(false);
   screen.getByText(/локальным коммитом в main Companion/);
   fireEvent.change(screen.getByLabelText("Корень Companion"), { target: { value: "" } });
@@ -419,4 +462,145 @@ it("launches a task with explicit author creation and optional fields collapsed"
       stop: "plan",
     },
   });
+});
+
+it("starts from a plain pin as the author and asks for a distinct coordinator, without creating Work", async () => {
+  pins = [{ threadId: author.id, project: author.projectId, title: "Pinned discussion" }];
+  threads = [author, { ...author, id: "thr_coord", displayTitle: "Coordinator" }];
+  render(<Board subPath="thread/thr_a" />);
+  fireEvent.click(screen.getByLabelText("Запустить из треда"));
+  fireEvent.click(screen.getByText("Task Pipeline", { selector: "button" }));
+  expect(screen.queryByText("Вести в Companion")).toBeNull();
+  expect(screen.getByDisplayValue("Pinned discussion")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Роль текущего треда"), { target: { value: "author" } });
+  const select = screen.getByLabelText("Отдельный координатор") as HTMLSelectElement;
+  expect(Array.from(select.options, (o) => o.value)).toEqual(["", "thr_coord"]);
+  fireEvent.change(select, { target: { value: "thr_coord" } });
+  fireEvent.change(screen.getByLabelText("Критерии приёмки"), { target: { value: "Unit tests" } });
+  fireEvent.change(screen.getByLabelText("Задача", { selector: "input" }), { target: { value: "DEV-1" } });
+  expect(call).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Запустить или открыть"));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "launch",
+      expect.objectContaining({
+        origin: { threadId: author.id },
+        coordinator: "thr_coord",
+        request: expect.objectContaining({ authorThread: author.id, companion: "" }),
+      }),
+    ),
+  );
+  expect(call).toHaveBeenCalledOnce();
+});
+
+it("opens a run from its returned id without claiming that the task is closed", () => {
+  rows = [run()];
+  render(<Board subPath="run/one" />);
+  expect(screen.queryByText(/Задача закрыта/)).toBeNull();
+  expect(screen.getByText("Запуск", { selector: "button" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("respects filters after opening a pinned thread and keeps paused launches under Runs", () => {
+  pins = [{ threadId: "thr_b", project: "proj", title: "Unrelated" }];
+  threads = [author, { ...author, id: "thr_b", status: "active" }];
+  rows = [{ ...run(), paused: true }];
+  render(<Board subPath="thread/thr_b" />);
+  fireEvent.click(screen.getByLabelText("Другие фильтры"));
+  fireEvent.click(screen.getByText("Запуски", { selector: "nav button" }));
+  expect(screen.queryByText("Unrelated", { selector: ".cb-title" })).toBeNull();
+  expect(screen.getByText("Agreement", { selector: ".cb-title" })).toBeTruthy();
+});
+
+it("searches unregistered runs by their key and filters history too", () => {
+  const prior = run();
+  prior.step = "done";
+  rows = [run(), { ...prior, id: "past", request: { ...prior.request, key: "Previous" } }];
+  render(<Board subPath="run/one" />);
+  fireEvent.click(screen.getByLabelText(/Поиск по задачам/));
+  fireEvent.change(screen.getByLabelText("Поиск по задачам"), { target: { value: "Demo" } });
+  expect(screen.getByText("Agreement", { selector: ".cb-title" })).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("Другие фильтры"));
+  fireEvent.click(screen.getByText("История", { selector: "nav button" }));
+  expect(screen.queryByText("Previous")).toBeNull();
+});
+
+it("opens a waiting child for attention but keeps the pin as the launch target", () => {
+  pins = [{ threadId: author.id, project: author.projectId, title: "Pinned discussion" }];
+  threads = [
+    author,
+    {
+      ...author,
+      id: "thr_child",
+      parentThreadId: author.id,
+      hasPendingInteraction: true,
+      displayTitle: "Question",
+    },
+  ];
+  render(<Board subPath="thread/thr_a" />);
+  fireEvent.click(screen.getByLabelText("Запустить из треда"));
+  expect((screen.getByLabelText("Тред автора") as HTMLSelectElement).value).toBe(author.id);
+});
+
+it("offers a new launch from a completed pin without losing the previous result", () => {
+  pins = [{ threadId: author.id, project: author.projectId, title: "Pinned" }];
+  rows = [{ ...run(), step: "done", boardOrigin: { threadId: author.id } }];
+  render(<Board subPath="thread/thr_a" />);
+  fireEvent.click(screen.getByLabelText("Запустить из треда"));
+  expect((screen.getByLabelText("Тред автора") as HTMLSelectElement).value).toBe(author.id);
+  fireEvent.click(screen.getByText("Завершён", { selector: ".cb-stage" }));
+  expect(screen.queryByText("Новый запуск")).toBeNull();
+  expect(screen.getByText("Итог", { selector: "button" }).getAttribute("aria-pressed")).toBe("true");
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("opens only the requested editor and keeps board controls when leaving the route", () => {
+  pins = [{ threadId: author.id, project: author.projectId, title: "Context" }];
+  const page = render(<Board subPath="thread/thr_a" />);
+  fireEvent.click(screen.getByLabelText("Другие фильтры"));
+  expect(page.container.querySelector(".cb-inspector")).toBeTruthy();
+  page.rerender(<Board subPath="new/thr_a" />);
+  expect(page.container.querySelector(".cb-inspector")).toBeNull();
+  screen.getByText("Новый запуск");
+  page.rerender(<Board subPath="" />);
+  expect(screen.queryByText("Новый запуск")).toBeNull();
+  screen.getByText("История", { selector: "nav button" });
+});
+
+it("resets the launch form if the same thread gains a board binding while editing", () => {
+  const page = render(<Board subPath="new/thr_a" />);
+  const goal = () => screen.getByPlaceholderText("Цель и ожидаемый результат") as HTMLInputElement;
+  fireEvent.change(goal(), { target: { value: "Previous draft" } });
+  pins = [{ threadId: author.id, project: author.projectId, title: "Bound task" }];
+  page.rerender(<Board subPath="new/thr_a" />);
+  expect(goal().value).toBe("Bound task");
+});
+
+it("changes the spawn request for a new destination but reuses it on uncertain retries", async ({
+  onTestFinished,
+}) => {
+  const dialog = HTMLDialogElement.prototype;
+  Object.assign(dialog, { showModal: vi.fn(), close: vi.fn() });
+  onTestFinished(() => {
+    Reflect.deleteProperty(dialog, "showModal");
+    Reflect.deleteProperty(dialog, "close");
+  });
+  const page = render(<Board subPath="" />);
+  fireEvent.click(screen.getByLabelText("Добавить задачу"));
+  fireEvent.click(screen.getByText("Новый"));
+  fireEvent.click(screen.getByText("Выбрать тред…"));
+  fireEvent.click(screen.getByText("Author", { selector: ".cc-thread-picker-target span" }));
+  fireEvent.change(screen.getByPlaceholderText("Название задачи"), { target: { value: "Title" } });
+  fireEvent.change(screen.getByLabelText("Первое сообщение"), { target: { value: "Start" } });
+  async function attempt() {
+    call.mockRejectedValueOnce(new Error("No response"));
+    fireEvent.submit(page.container.querySelector("form")!);
+    await screen.findByText(/No response/);
+    return (call.mock.calls.at(-1)?.[1] as { requestId: string }).requestId;
+  }
+  const first = await attempt();
+  expect(first).toBeTruthy();
+  fireEvent.click(screen.getByText("Сабтред"));
+  expect(await attempt()).not.toBe(first);
+  fireEvent.click(screen.getByText("Новый"));
+  expect(await attempt()).toBe(first);
 });

@@ -1,12 +1,12 @@
-import { TaskContext, TaskPanel } from "./task-board";
-import { useAttention } from "./task-hooks";
+import { boardPanel } from "../shared-ui/tasks/board-tools";
+import { TaskContext, TaskPanel } from "../shared-ui/tasks/task-board";
 import { useState, type FormEvent } from "react";
 import {
   definePluginApp, experimental_CollapsibleStackCard as StackCard,
   experimental_DetailRow as DetailRow, experimental_InfoSection as InfoSection,
   experimental_THREAD_INFO_SECTION_GROUPS as groups, experimental_useRpcKeyedQuery as useKeyedQuery,
   experimental_THREAD_ACTION_GROUPS as actions, useSettings,
-  useComposer, useRpc,
+  useComposer, useRpc, experimental_useSidebarNavigation, useBbNavigate,
 } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 
@@ -149,27 +149,81 @@ function Banner() {
   return scope.kind === "thread" ? <CompanionCard key={scope.threadId} threadId={scope.threadId} /> : null;
 }
 
+function useFallback() {
+  const { items } = experimental_useSidebarNavigation();
+  return !items.some(
+    item =>
+      item.id === "mr-cycle/" + boardPanel.id &&
+      item.label === boardPanel.title &&
+      !item.isLoading &&
+      !item.isDisabled,
+  );
+}
+
+function WorkContext({ threadId }: { threadId: string }) {
+  return useFallback() ? <TaskContext threadId={threadId} /> : null;
+}
+
+function BoardShortcut() {
+  const show = useFallback();
+  const nav = useBbNavigate();
+  return show ? <button onClick={() => nav.toPluginPanel("tasks")}>Открыть задачи Companion</button> : null;
+}
+
 export default definePluginApp(app => {
+  app.slots.settingsSection({ id: "work", title: "Задачи", component: BoardShortcut });
   app.slots.experimental_threadAction({
-    id: "add-task", title: "Добавить в Companion", icon: "companion/task-chat", group: actions.open,
-    useData: () => useSettings().values?.project,
-    item: ({ data, thread, navigate }) => thread.archivedAt || thread.isHidden || thread.projectId !== data ? null : {
-      label: "Добавить в Companion", icon: "companion/task-chat",
-      run: () => navigate.toPluginPanel("tasks", { subPath: "add/" + thread.id }),
+    id: "work-board",
+    title: "Задачи Companion",
+    group: actions.open,
+    icon: "companion/task-chat",
+    useData: useFallback,
+    item: ({ data, navigate }) =>
+      data
+        ? {
+            label: "Задачи Companion",
+            icon: "companion/task-chat",
+            run: () => navigate.toPluginPanel("tasks"),
+          }
+        : null,
+  });
+  app.slots.experimental_threadAction({
+    id: "add-task",
+    title: "Добавить в Companion",
+    icon: "companion/task-chat",
+    group: actions.open,
+    useData: () => {
+      const project = useSettings().values?.project;
+      return useFallback() ? project : undefined;
     },
+    item: ({ data, thread, navigate }) =>
+      thread.archivedAt || thread.isHidden || thread.projectId !== data
+        ? null
+        : {
+            label: "Добавить в Companion",
+            icon: "companion/task-chat",
+            run: () => navigate.toPluginPanel("tasks", { subPath: "add/" + thread.id }),
+          },
   });
   app.slots.navPanel({
-    id: "tasks", path: "tasks", title: "Задачи Companion", icon: "companion/task-chat",
-    component: TaskPanel, experimental_useBadge: useAttention,
+    id: "tasks",
+    path: "tasks",
+    title: "Задачи Companion",
+    icon: "companion/task-chat",
+    component: TaskPanel,
+    experimental_hideFromNavigation: true,
   });
   // SDK 0.6.157 requires a title for this section. Keep it for older hosts.
-  const taskSection = { id: "tasks", group: "1_companion", title: "Companion", component: TaskContext };
+  const taskSection = { id: "tasks", group: "1_companion", title: "Companion", component: WorkContext };
   app.slots.experimental_threadContextCardSection(taskSection);
   app.slots.experimental_threadInfoSection({
-    id: "companion-rules", group: groups.storage, component: RuleStatus,
+    id: "companion-rules",
+    group: groups.storage,
+    component: RuleStatus,
   });
   app.composer.customize({
-    id: "companion", scopes: ["thread"],
+    id: "companion",
+    scopes: ["thread"],
     banners: [{ id: "companion", chrome: "bare", component: Banner }],
   });
 });

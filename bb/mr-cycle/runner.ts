@@ -276,13 +276,20 @@ export function runner(bb: BbPluginApi) {
     if (!signal?.aborted) await pump();
   }
 
-  async function launch(request: Launch, coordinator: string) {
+  async function launch(request: Launch, coordinator: string, origin?: Run["boardOrigin"]) {
     const ctx = await get(coordinator);
     const existing = active().find((r) => r.project === ctx.projectId && r.request.key === request.key);
-    if (existing) return existing;
+    if (existing) {
+      if (origin && JSON.stringify(origin) !== JSON.stringify(existing.boardOrigin))
+        throw Error("Уже есть запуск с этим ключом. Открой его на доске и проверь связь.");
+      return existing;
+    }
     if (ctx.archivedAt || ctx.deletedAt || active().some((x) => x.reviewer === coordinator))
       throw Error("Тред координатора недоступен.");
     const r = begin(randomUUID(), ctx.projectId, coordinator, request, await profile());
+    if (origin && "threadId" in origin && origin.threadId !== coordinator && origin.threadId !== r.author)
+      throw Error("Выбранный тред не участвует в запуске");
+    if (origin) r.boardOrigin = origin;
     bindProvider(r, "coordinator", ctx.providerId);
     if (r.author) {
       const t = r.author === coordinator ? ctx : await participant(r.author, r.project);
@@ -525,7 +532,7 @@ export function runner(bb: BbPluginApi) {
         bb.rpc.experimental_invalidate([boardTag]);
         return cfg;
       }),
-    launch: (req: Launch, threadId: string) => serial(async () => structuredClone(await launch(req, threadId))),
+    launch: (req: Launch, threadId: string, origin?: Run["boardOrigin"]) => serial(async () => structuredClone(await launch(req, threadId, origin))),
     report: (id: string, result: Report) => serial(() => report(id, result)),
     command: (input: Command, caller?: string) => serial(async () => structuredClone(await change(input, caller))),
     idle: (id: string) => serial(() => reconcile(id)),

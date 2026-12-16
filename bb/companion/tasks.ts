@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { segment, type Task } from "./task-contract";
+import { segment, type Task } from "../shared-ui/tasks/task-contract";
 
 export const closedMarker = /^Закрыта в Companion: \d{4}-\d\d-\d\d[ \t]*\r?$/m;
 export const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");

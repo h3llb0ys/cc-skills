@@ -1,6 +1,6 @@
 import { closedMarker, document } from "./tasks";
 import { closureCommit } from "./task-history";
-import type { CloseRequest, Task, TaskInput } from "./task-contract";
+import type { CloseRequest, Task, TaskInput } from "../shared-ui/tasks/task-contract";
 
 export type Job = CloseRequest & {
   jobId: string;

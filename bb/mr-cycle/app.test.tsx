@@ -13,14 +13,16 @@ it("registers the plugin app and mounts the empty task board using BB's app runt
     { subPath: "" },
     {
       rpc: {
+        pins: () => [],
         runs: () => [],
         profile: () => profileSchema.parse({}),
       },
     },
   );
   try {
-    await slot.findByText("Запустите цикл в треде или создайте задачу.");
-    expect(slot.getByText("Очередь · 0")).toBeTruthy();
+    await slot.findByText("Нет открытых задач");
+    fireEvent.click(slot.getByLabelText("Другие фильтры"));
+    expect(slot.getByText("Очередь ревью").textContent).toContain("0");
   } finally {
     slot.lifecycle.unmount();
   }
@@ -35,6 +37,7 @@ it("loads evidence from BB only when a task's details are opened", async () => {
     { subPath: "" },
     {
       rpc: {
+        pins: () => [],
         runs: () => [card(run)],
         profile: () => profile,
         history: () => [
@@ -50,7 +53,7 @@ it("loads evidence from BB only when a task's details are opened", async () => {
     },
   );
   try {
-    const row = await slot.findByText("Demo");
+    const row = await slot.findByText("Код и юнит-тесты 1/12");
     expect(slot.inspection.rpcCalls.some((call) => call.method === "history")).toBe(false);
     fireEvent.click(row);
     await slot.findByText("unit evidence");

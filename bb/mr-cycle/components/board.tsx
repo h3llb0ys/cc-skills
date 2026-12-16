@@ -1,39 +1,45 @@
 import { useState } from "react";
-import {
-  experimental_useRpcQuery,
-  experimental_useSidebarThreads,
-  useBbNavigate,
-  useRpc,
-} from "@get-bb/plugin-sdk/app";
+import { experimental_useRpcQuery, experimental_useSidebarThreads, useRpc } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { jsonData, launchSchema, names, isActive, reviewOrder, type Profile } from "../pipeline";
-import { needsAttention } from "./task-group";
+import { jsonData, launchSchema, nextStops, isActive, reviewOrder, type Profile } from "../pipeline";
+import { useAttention } from "../../shared-ui/tasks/task-hooks";
+import { TaskPanel } from "../../shared-ui/tasks/task-board";
+import type { EditorProps, BoardTools } from "../../shared-ui/tasks/board-tools";
+import { ThreadForm } from "./thread-form";
 import { TaskCard } from "./task-card";
-import { Mode, Stop } from "./settings";
+import { Stop } from "./settings";
 
 export function Launch({
   profile,
-  initial,
-  close,
-}: {
-  profile: Profile;
-  initial: string;
-  close: (id?: string) => void;
-}) {
+  threadId,
+  row,
+  work,
+  done,
+  cancel,
+}: Omit<EditorProps, "register"> & { profile: Profile }) {
   const { threads } = experimental_useSidebarThreads();
   const rpc = useRpc<typeof rpcContract>();
-  const [thread, setThread] = useState(initial);
+  const [thread, setThread] = useState(threadId ?? "");
+  const [asAuthor, setAsAuthor] = useState(false);
   const [author, setAuthor] = useState("new");
-  const [mode, setMode] = useState(profile.mode);
+  const { mode } = profile;
   const [companion, setCompanion] = useState(profile.companion);
   const [stop, setStop] = useState(profile.stop);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const options = threads.map((t) => (
+  const selected = threads.find((t) => t.id === thread);
+  const available = threads.filter((t) => !t.isArchived && !t.isHidden);
+  const option = (t: (typeof threads)[number]) => (
     <option key={t.id} value={t.id}>
       {t.displayTitle}
     </option>
-  ));
+  );
+  const options = available
+    .filter((t) => !row || (t.projectId === row.projectId && row.ids.includes(t.id)))
+    .map(option);
+  const participants = available
+    .filter((t) => t.projectId === selected?.projectId && t.id !== thread)
+    .map(option);
   return (
     <form
       className="pc-card pc-stack pc-launch"
@@ -59,11 +65,22 @@ export function Launch({
             baseline: field("baseline") || undefined,
             companion: mode === "task" ? companion.trim() : undefined,
             stop,
-            authorThread: field("author") || undefined,
+            authorThread: mode === "task" && asAuthor ? thread : field("author") || undefined,
             reviewerThread: field("reviewer") || undefined,
           });
-          const run = await rpc.call("launch", { coordinator: field("thread"), request: jsonData(request) });
-          close(run.id);
+          const origin =
+            row && !row.temporary && work
+              ? { scope: work.scope, taskId: row.task.id }
+              : row?.pin?.threadId === thread
+                ? { threadId: thread }
+                : undefined;
+          const coordinator = mode === "task" && asAuthor ? field("coordinator") : thread;
+          const run = await rpc.call("launch", {
+            coordinator,
+            request: jsonData(request),
+            ...(origin && { origin }),
+          });
+          done(run.id);
         } catch (e) {
           setError(String(e));
         } finally {
@@ -76,10 +93,6 @@ export function Launch({
         <span className="pc-sub">Без коммитов в сервис и публикации</span>
       </div>
       <div className="pc-flex pc-fields">
-        <label>
-          Режим
-          <Mode value={mode} change={setMode} />
-        </label>
         {mode === "task" && (
           <label>
             Точка остановки
@@ -89,8 +102,16 @@ export function Launch({
       </div>
       <div className="pc-flex pc-fields">
         <label>
-          {mode === "task" ? "Координатор" : "Тред автора"}
-          <select name="thread" required value={thread} onChange={(e) => setThread(e.target.value)}>
+          {mode === "task" && !asAuthor ? "Координатор" : "Тред автора"}
+          <select
+            name="thread"
+            required
+            value={thread}
+            onChange={(e) => {
+              setThread(e.target.value);
+              setAuthor("new");
+            }}
+          >
             <option value="">Выберите тред</option>
             {thread && !threads.some((t) => t.id === thread) && <option value={thread}>{thread}</option>}
             {options}
@@ -98,29 +119,68 @@ export function Launch({
         </label>
         <label>
           Задача
-          <input required name="key" placeholder="Ключ задачи или ветка" />
+          <input
+            required
+            name="key"
+            readOnly={!!row?.task.key}
+            defaultValue={row?.task.key || row?.ticket?.text || row?.workspaces[0]?.branch}
+            placeholder="Ключ задачи или ветка"
+          />
         </label>
       </div>
       <label>
         Цель
-        <input required name="goal" placeholder="Цель и ожидаемый результат" />
+        <input
+          required
+          name="goal"
+          defaultValue={row?.task.title || selected?.displayTitle}
+          placeholder="Цель и ожидаемый результат"
+        />
       </label>
       {mode === "task" && (
         <label>
           Критерии приёмки
-          <textarea required name="criteria" placeholder="Критерии приёмки, по одному на строку" />
+          <textarea
+            required
+            name="criteria"
+            defaultValue={row?.temporary ? "" : row?.task.next || ""}
+            placeholder="Критерии приёмки, по одному на строку"
+          />
         </label>
+      )}
+      {mode === "task" && (
+        <div className="pc-stack">
+          <label>
+            Роль текущего треда
+            <select
+              value={asAuthor ? "author" : "coordinator"}
+              onChange={(e) => setAsAuthor(e.target.value === "author")}
+            >
+              <option value="coordinator">Координатор</option>
+              <option value="author">Автор</option>
+            </select>
+          </label>
+          {asAuthor && (
+            <label>
+              Отдельный координатор
+              <select required name="coordinator" defaultValue="">
+                <option value="">Выбрать тред…</option>
+                {participants}
+              </select>
+            </label>
+          )}
+        </div>
       )}
       <details className="pc-advanced">
         <summary>Дополнительные параметры</summary>
         <div className="pc-stack">
           <div className="pc-flex pc-fields">
-            {mode === "task" && (
+            {mode === "task" && !asAuthor && (
               <label>
                 Автор
                 <select name="author" value={author} onChange={(e) => setAuthor(e.target.value)}>
                   <option value="new">Создать отдельный тред автора</option>
-                  {options}
+                  {participants}
                 </select>
               </label>
             )}
@@ -128,13 +188,23 @@ export function Launch({
               Общий ревьюер
               <select name="reviewer">
                 <option value="">Переиспользовать выделенный или создать</option>
-                {options}
+                {participants}
               </select>
             </label>
           </div>
           <p className="pc-sub">При смене задачи и каждом ревью кода контекст ревьюера очищается.</p>
-          {mode === "cycle" && <textarea name="criteria" placeholder="Критерии приёмки, по одному на строку" />}
-          <textarea name="sources" placeholder="План, спецификация и другие источники, по одному на строку" />
+          {mode === "cycle" && (
+            <textarea name="criteria" placeholder="Критерии приёмки, по одному на строку" />
+          )}
+          <textarea
+            name="sources"
+            defaultValue={
+              row && !row.temporary && work
+                ? row.task.docs.map((doc) => work.root + "/Work/" + row.task.id + "/" + doc).join("\n")
+                : ""
+            }
+            placeholder="План, спецификация и другие источники, по одному на строку"
+          />
           <input name="baseline" placeholder="Базовая ветка / SHA" />
           {mode === "task" && (
             <input
@@ -150,8 +220,8 @@ export function Launch({
       </details>
       {mode === "task" && companion.trim() && (
         <p className="pc-sub">
-          При старте автор сохранит реестр и документы задачи локальным коммитом в main Companion.
-          Чтобы отключить Companion для этого запуска, очистите путь в дополнительных параметрах.
+          При старте автор сохранит реестр и документы задачи локальным коммитом в main Companion. Чтобы
+          отключить Companion для этого запуска, очистите путь в дополнительных параметрах.
         </p>
       )}
       <p className="pc-sub">
@@ -161,9 +231,11 @@ export function Launch({
       {error && <div role="alert">{error}</div>}
       <div className="pc-flex">
         <button disabled={busy} className="pc-primary">
-          {mode === "task" && author === "new" ? "Создать автора и запустить" : "Запустить или открыть"}
+          {mode === "task" && !asAuthor && author === "new"
+            ? "Создать автора и запустить"
+            : "Запустить или открыть"}
         </button>
-        <button type="button" onClick={() => close()}>
+        <button type="button" onClick={cancel}>
           Отмена
         </button>
       </div>
@@ -171,97 +243,101 @@ export function Launch({
   );
 }
 
-export function Board({ subPath }: { subPath: string }) {
-  return <Tasks key={subPath} initial={subPath.split("/")[1] ?? ""} />;
-}
-function Tasks({ initial }: { initial: string }) {
-  const nav = useBbNavigate();
-  const settings = "experimental_toSettings" in nav && nav.experimental_toSettings;
-  const { data, error } = experimental_useRpcQuery({ contract: rpcContract, method: "runs", input: null });
-  const profile = experimental_useRpcQuery({ contract: rpcContract, method: "profile", input: null });
-  const [form, setForm] = useState(!!initial);
-  const [selected, select] = useState("");
-  const [filter, setFilter] = useState(0);
-  const tasks = data ?? [];
-  const active = tasks.filter(isActive);
-  const queue = active.filter((r) => r.kind === "review").sort(reviewOrder);
-  const tabs = [
-    { label: "Обзор", items: active, empty: "Запустите цикл в треде или создайте задачу." },
-    {
-      label: "Нужен ответ",
-      items: active.filter(needsAttention),
-      empty: "Открытых вопросов нет.",
-    },
-    { label: "Очередь", items: queue, empty: "Нет запросов на ревью." },
-    { label: "Завершены", items: tasks.filter((r) => !isActive(r)), empty: "Нет завершённых задач." },
-  ];
-  const { items, empty } = tabs[filter];
-  let waiting = 0;
+function Editor(props: EditorProps & { profile?: Profile }) {
+  const { profile, threadId, row, work } = props;
+  const [choice, setMode] = useState<string>();
+  const mode = choice ?? (threadId ? (profile?.mode ?? "task") : "thread");
   return (
-    <div className="pc pc-page">
-      <main className="pc-stack">
-        <div className="pc-flex">
-          <h2>Task Pipeline</h2>
-          {typeof settings === "function" && <button onClick={() => settings.call(nav)}>Настройки</button>}
-          <button className="pc-primary" onClick={() => setForm(!form)}>
-            + Запустить
+    <div className="pc pc-stack">
+      <div className="cb-modes">
+        {!threadId && (
+          <button aria-pressed={mode === "thread"} onClick={() => setMode("thread")}>
+            Просто тред
           </button>
-        </div>
-        {form && profile.data && (
-          <Launch
-            profile={profile.data}
-            initial={initial}
-            close={(id) => {
-              setForm(false);
-              if (id) {
-                select(id);
-                setFilter(0);
-              }
-            }}
-          />
         )}
-        {(error || profile.error) && <p role="alert">{String(error || profile.error)}</p>}
-        <nav className="pc-flex">
-          {tabs.map(({ label, items }, i) => (
-            <button
-              key={label}
-              aria-pressed={i === filter}
-              onClick={() => {
-                setFilter(i);
-                select("");
-              }}
-            >
-              {label} · {items.length}
-            </button>
-          ))}
-        </nav>
-        {filter === 2 && (
-          <p className="pc-sub">
-            Один общий ревьюер. Вердикты поступают прямо автору. Ожидающие запросы идут по очереди.
-          </p>
-        )}
-        {data && !items.length && <p className="pc-empty">{empty}</p>}
-        {items.map((r) => {
-          const expanded = r.id === selected || filter === 1;
-          return (
-            <div key={r.id}>
-              <div className="pc-sub pc-title">
-                {filter === 2
-                  ? [
-                      r.paused ? "Пауза" : r.pending ? "На ревью" : `№ ${++waiting} в очереди`,
-                      names[r.step],
-                      "раунд " + r.round,
-                      r.revision?.slice(0, 10),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")
-                  : r.request.goal}
-              </div>
-              <TaskCard run={r} expanded={expanded} />
-            </div>
-          );
-        })}
-      </main>
+        <button aria-pressed={mode === "task"} onClick={() => setMode("task")}>
+          Task Pipeline
+        </button>
+        <button aria-pressed={mode === "cycle"} onClick={() => setMode("cycle")}>
+          MR Cycle
+        </button>
+      </div>
+      {mode === "thread" ? (
+        <ThreadForm {...props} />
+      ) : profile ? (
+        <Launch
+          key={mode}
+          {...props}
+          profile={{
+            ...profile,
+            mode: mode === "cycle" ? "cycle" : "task",
+            companion: row ? (!row.temporary && work ? work.root : "") : profile.companion,
+          }}
+        />
+      ) : (
+        <p>Загружаю профиль…</p>
+      )}
+      {work && !row && <button onClick={props.register}>Зарегистрировать в Companion…</button>}
     </div>
   );
+}
+
+function useFeed() {
+  const config = { contract: rpcContract, input: null };
+  const query = experimental_useRpcQuery({ ...config, method: "runs" });
+  const pins = experimental_useRpcQuery({ ...config, method: "pins" });
+  return {
+    runs: (query.data ?? []).map((r) => ({ ...r, continuable: !!nextStops(r).length })),
+    pins: pins.data ?? [],
+    error: (query.error || pins.error)?.message,
+    refresh: () => Promise.all([query.refetch(), pins.refetch()]),
+  };
+}
+
+export function useBoardBadge() {
+  return useAttention(useFeed());
+}
+
+export function Board({ subPath }: { subPath: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const feed = useFeed();
+  const profile = experimental_useRpcQuery({ contract: rpcContract, input: null, method: "profile" });
+  const [drafts] = useState(() => new Map<string, string>());
+  const { runs } = feed;
+  const completed = runs.filter((r) => !isActive(r));
+  const queue = runs.filter((r) => isActive(r) && r.kind === "review").sort(reviewOrder);
+  let waiting = 0;
+  const tools: BoardTools = {
+    ...feed,
+    queue: new Map(
+      queue.map((r) => {
+        const state = r.paused ? "Пауза" : r.pending ? "На ревью" : "№ " + ++waiting + " в очереди";
+        return [r.id, [state, r.label, "раунд " + r.round].join(" · ")];
+      }),
+    ),
+    historyCount: completed.length,
+    history: (query) => {
+      const shown = completed.filter((r) =>
+        [r.request.key, r.request.goal, r.label, r.lastSummary].join(" ").toLowerCase().includes(query),
+      );
+      return (
+        <div className="pc pc-stack">
+          {!shown.length && <p>{query ? "Нет запусков по запросу" : "Нет завершённых запусков"}</p>}
+          {shown.map((run) => (
+            <TaskCard key={run.id} run={run} />
+          ))}
+        </div>
+      );
+    },
+    error: feed.error || profile.error?.message,
+    remove: (threadId) => rpc.call("pin", { action: "remove", threadId }),
+    editor: (props) => (
+      <Editor key={JSON.stringify([props.row?.task.id, props.threadId])} {...props} profile={profile.data} />
+    ),
+    card: (id) => {
+      const run = runs.find((r) => r.id === id);
+      return run ? <TaskCard key={run.id} run={run} drafts={drafts} expanded /> : null;
+    },
+  };
+  return <TaskPanel subPath={subPath} tools={tools} />;
 }

@@ -1,3 +1,4 @@
+import { boardPanel } from "../shared-ui/tasks/board-tools";
 import {
   definePluginApp,
   experimental_THREAD_ACTION_GROUPS as groups,
@@ -5,12 +6,15 @@ import {
   experimental_useRpcKeyedQuery as useRpcKeyedQuery,
   useComposer,
   useRpc,
+  experimental_useRpcQuery,
   type ExperimentalThreadContextCardProps,
   type ExperimentalThreadRowMetadataDataInput,
   type ExperimentalThreadRowMetadataProps,
 } from "@get-bb/plugin-sdk/app";
 
-import { Board } from "./components/board";
+import { work } from "../shared-ui/tasks/contract";
+import { TaskContext } from "../shared-ui/tasks/task-board";
+import { Board, useBoardBadge } from "./components/board";
 import { Settings } from "./components/settings";
 import { TaskGroup } from "./components/task-group";
 import { TaskCard } from "./components/task-card";
@@ -123,12 +127,67 @@ function RowBadge({ thread, data }: ExperimentalThreadRowMetadataProps<RowData>)
 
 export default definePluginApp((app) => {
   app.slots.navPanel({
-    id: "pipeline",
-    path: "pipeline",
-    title: "Task Pipeline",
+    ...boardPanel,
+    path: boardPanel.id,
     icon: PIPELINE_ICON,
     component: Board,
+    experimental_useBadge: useBoardBadge,
   });
+  app.slots.experimental_threadAction({
+    id: "board-pin",
+    title: "На доску",
+    group: groups.open,
+    icon: PIPELINE_ICON,
+    useData: () => {
+      const rpc = useRpc<typeof rpcContract>();
+      const pins = experimental_useRpcQuery({ contract: rpcContract, method: "pins", input: null });
+      const tasks = experimental_useRpcQuery({ ...work, method: "tasks_get", input: null });
+      const ids = new Set(pins.data?.map((pin) => pin.threadId));
+      if (!tasks.error && tasks.data) {
+        for (const task of tasks.data.tasks) for (const id of tasks.data.bindings[task.id] ?? []) ids.add(id);
+      }
+      return { rpc, ids };
+    },
+    item: ({ thread, data, navigate }) =>
+      thread.archivedAt || thread.isHidden
+        ? null
+        : {
+            label: data.ids.has(thread.id) ? "На доске · открыть" : "На доску",
+            icon: PIPELINE_ICON,
+            run: async () => {
+              if (!data.ids.has(thread.id))
+                await data.rpc.call("pin", { action: "pin", threadId: thread.id });
+              navigate.toPluginPanel("pipeline", { subPath: "thread/" + thread.id });
+            },
+          },
+  });
+  app.slots.experimental_threadAction({
+    id: "add-work",
+    title: "Добавить в Companion",
+    icon: PIPELINE_ICON,
+    group: groups.open,
+    useData: () => {
+      const query = experimental_useRpcQuery({ ...work, method: "tasks_get", input: null });
+      return query.error ? undefined : query.data?.project;
+    },
+    item: ({ data, thread, navigate }) =>
+      thread.archivedAt || thread.isHidden || thread.projectId !== data
+        ? null
+        : {
+            label: "Добавить в Companion",
+            icon: PIPELINE_ICON,
+            run: () => navigate.toPluginPanel("pipeline", { subPath: "add/" + thread.id }),
+          },
+  });
+  const tasks = {
+    id: "work",
+    title: "Companion",
+    group: "1_companion",
+    component: ({ threadId }: ExperimentalThreadContextCardProps) => (
+      <TaskContext threadId={threadId} panel="pipeline" />
+    ),
+  };
+  app.slots.experimental_threadContextCardSection(tasks);
   app.slots.settingsSection({ id: "profile", title: "Профиль Companion", component: Settings });
   app.slots.experimental_threadAction({
     id: "launch",

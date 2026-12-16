@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-mr-cycle",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
+    "lucide-react": "^1.93.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
@@ -32,7 +33,7 @@
     "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^13.2.0",
     "cron-parser": "^5.10.7",

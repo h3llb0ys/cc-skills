@@ -1,12 +1,24 @@
 import { useState } from "react";
-import { missingParticipant, names, nextStops, stopLabels, type Command, type Card, type Step } from "../pipeline";
+import {
+  missingParticipant,
+  names,
+  nextStops,
+  stopLabels,
+  type Command,
+  type Card,
+  type Step,
+} from "../pipeline";
 
 type Actions = { disabled: boolean; act: (input: Omit<Command, "id">) => Promise<void> };
 export function ContinueTask({ run, act, disabled }: Actions & { run: Card }) {
   const stops = nextStops(run);
   const [stop, setStop] = useState(stops[0]);
   const plan = run.profile.stop === "plan";
-  const label = plan ? (run.approval ? "Перейти к реализации" : "Согласовать и реализовать") : "Продолжить работу";
+  const label = plan
+    ? run.approval
+      ? "Перейти к реализации"
+      : "Согласовать и реализовать"
+    : "Продолжить работу";
   return (
     <section>
       {plan && <b>Редакция плана · {run.revision?.slice(0, 10)}</b>}
@@ -45,8 +57,18 @@ export function ContinueTask({ run, act, disabled }: Actions & { run: Card }) {
   );
 }
 
-export function Question({ issue, disabled, act }: Actions & { issue: NonNullable<Card["issue"]> }) {
-  const [answer, setAnswer] = useState("");
+export function Question({
+  issue,
+  disabled,
+  act,
+  drafts,
+  draftId,
+}: Actions & {
+  issue: NonNullable<Card["issue"]>;
+  drafts?: Map<string, string>;
+  draftId: string;
+}) {
+  const [answer, setAnswer] = useState(drafts?.get(draftId) ?? "");
   return (
     <section>
       <b>{issue.question}</b>
@@ -64,7 +86,10 @@ export function Question({ issue, disabled, act }: Actions & { issue: NonNullabl
           required
           placeholder="Решение по вопросу"
           value={answer}
-          onChange={(e) => setAnswer(e.target.value)}
+          onChange={(e) => {
+            setAnswer(e.target.value);
+            drafts?.set(draftId, e.target.value);
+          }}
         />
         <button className="pc-primary" disabled={disabled || !answer.trim()}>
           Ответить
@@ -116,7 +141,9 @@ export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
       >
         {actions.map((k) => (
           <option key={k} value={k}>
-            {k === missing ? "Привязать созданный тред " + (k === "author" ? "автора" : "ревьюера") : labels[k]}
+            {k === missing
+              ? "Привязать созданный тред " + (k === "author" ? "автора" : "ревьюера")
+              : labels[k]}
           </option>
         ))}
       </select>

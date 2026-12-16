@@ -1,20 +1,4 @@
-import type { AddRequest, Task } from "./task-contract";
-import { canonicalUrl, jiraKey } from "./task-integrations";
-
-export function draftTask(raw: string, instance?: string) {
-  const title = raw.trim();
-  const url = canonicalUrl(title);
-  const key = (url?.split("/").at(-1) ?? title).toUpperCase();
-  if (jiraKey.test(key)) {
-    if (url && (!instance || url.toUpperCase() !== (instance + "/browse/" + key).toUpperCase()))
-      return { error: "Нужна ссылка из подключённой Jira или ключ задачи." };
-    return { key, jira: true };
-  }
-  if (/^[a-z][\w+.-]*:\/\//i.test(title)) return { error: "Вставь ссылку Jira вида /browse/KEY-123." };
-  const local = title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").slice(0, 60).replace(/^-|-$/g, "");
-  return { key: local, jira: false };
-}
-
+import type { AddRequest, Task } from "../shared-ui/tasks/task-contract";
 export function validateAdd(rows: Task[], input: Pick<AddRequest, "project" | "key" | "parent" | "version">) {
   const { project, key, parent, version } = input;
   const task = rows.find(t => t.id === project + "/" + key);
@@ -26,11 +10,6 @@ export function validateAdd(rows: Task[], input: Pick<AddRequest, "project" | "k
       throw Error("Проверь родительскую задачу. Нельзя перемещать существующую задачу.");
   }
   return task;
-}
-
-export function firstMessage(project: string, key: string, existing: boolean) {
-  const id = [project, key].filter(Boolean).join("/");
-  return existing ? `Открой контекст задачи ${id} в Companion.` : `Зарегистрируй задачу ${id} в Companion. Без начала реализации.`;
 }
 
 export type Registration = Pick<AddRequest, "project" | "key" | "title" | "parent"> & {

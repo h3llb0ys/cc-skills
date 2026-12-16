@@ -1,16 +1,16 @@
 import { ChevronDown, FolderGit2, GitBranch, MessageSquare, Search, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { experimental_useRpcQuery as useQuery, experimental_useRpcMutation as useMutation } from "@get-bb/plugin-sdk/app";
-import { ThreadPicker } from "../shared-ui/thread-picker";
-import { contract } from "./contract";
-import { draftTask, firstMessage } from "./task-add";
+import { ThreadPicker } from "../thread-picker";
+import { work } from "./contract";
+import { draftTask, firstMessage } from "./task-draft";
 import { segment, type AddRequest, type BoardData } from "./task-contract";
-import type { PickerThread } from "../shared-ui/thread-tree";
+import type { PickerThread } from "../thread-tree";
 import type { BoardModel } from "./task-hooks";
 import { canExecute } from "./task-board-model";
 import { ToolButton } from "./tool-button";
 
-export type AddSeed = { parentId?: string; threadId?: string; taskId?: string };
+export type AddSeed = { title?: string; parentId?: string; threadId?: string; taskId?: string };
 type Props = {
   seed: AddSeed;
   data: BoardData;
@@ -22,9 +22,9 @@ const modes = { existing: "Существующий", new: "Новый", child: 
 
 export function TaskAddForm({ seed, data, model, cancel, done }: Props) {
   const { scope, projects } = data;
-  const { sidebar, threads, rows } = model;
-  const add = useMutation({ contract, method: "tasks_add" });
-  const bind = useMutation({ contract, method: "tasks_action" });
+  const { sidebar, workThreads: threads, rows } = model;
+  const add = useMutation({ ...work, method: "tasks_add" });
+  const bind = useMutation({ ...work, method: "tasks_action" });
   const sending = add.isPending;
   const parent = rows.find(row => row.task.id === seed.parentId);
   const presetRow = rows.find(row => row.task.id === seed.taskId);
@@ -39,7 +39,7 @@ export function TaskAddForm({ seed, data, model, cancel, done }: Props) {
 
   const links = model.jira.data;
   const fromThread = seed.threadId ? links?.[seed.threadId] ?? [] : [];
-  const value = raw ?? preset?.key ?? (fromThread.length === 1 ? fromThread[0].key : "");
+  const value = raw ?? preset?.key ?? seed.title ?? (fromThread.length === 1 ? fromThread[0].key : "");
   const draft = draftTask(value, model.instance);
   const key = preset?.key ?? (draft.jira ? draft.key : localKey ?? draft.key ?? "");
   const jira = !!draft.jira && !preset;
@@ -48,7 +48,7 @@ export function TaskAddForm({ seed, data, model, cancel, done }: Props) {
     const timer = setTimeout(() => setLookup(jira ? key : ""), 350);
     return () => clearTimeout(timer);
   }, [jira, key]);
-  const detail = useQuery({ contract, method: "tasks_issue", input: { scope, key: lookup }, enabled: !!lookup && lookup === key });
+  const detail = useQuery({ ...work, method: "tasks_issue", input: { scope, key: lookup }, enabled: !!lookup && lookup === key });
   const matches = data.tasks.filter(t => t.key === key);
   const project = parent?.task.project || preset?.project || chosenProject ||
     (matches.length === 1 ? matches[0].project : projects.length === 1 ? projects[0] : "");

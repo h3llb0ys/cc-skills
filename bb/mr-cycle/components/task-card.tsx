@@ -58,7 +58,8 @@ function Progress({ run }: { run: Card }) {
   if (run.stopped || !progress) return null;
   const { route, index, current, position } = progress;
   const complete = run.step === "done";
-  const waiting = run.pending && !run.pending.submitted && !run.pending.missingReport && !run.paused && !run.error;
+  const waiting =
+    run.pending && !run.pending.submitted && !run.pending.missingReport && !run.paused && !run.error;
   const title = complete
     ? `Пройдено этапов · ${position}`
     : `Этап ${current} из ${route.length} · ${names[run.step]}`;
@@ -78,7 +79,15 @@ function Progress({ run }: { run: Card }) {
   );
 }
 
-export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: boolean }) {
+export function TaskCard({
+  run: r,
+  expanded = false,
+  drafts,
+}: {
+  run: Card;
+  expanded?: boolean;
+  drafts?: Map<string, string>;
+}) {
   const [view, setView] = useState(expanded ? "detail" : "");
   useEffect(() => {
     if (expanded) setView((current) => current || "detail");
@@ -102,6 +111,7 @@ export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: b
     setError("");
     try {
       await rpc.call("change", { ...input, id: r.id });
+      if (input.action === "answer" && r.issue) drafts?.delete(r.id + "#" + r.issue.question);
       setView(expanded ? "detail" : "");
     } catch (e) {
       setError(String(e));
@@ -113,7 +123,12 @@ export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: b
   return (
     <article className="pc pc-card" aria-busy={busy}>
       <div className="pc-row">
-        <Button className="pc-main" aria-expanded={!!view} title={r.request.goal} onClick={() => toggle("detail")}>
+        <Button
+          className="pc-main"
+          aria-expanded={!!view}
+          title={r.request.goal}
+          onClick={() => toggle("detail")}
+        >
           <i
             className="pc-dot"
             data-state={done ? "done" : r.paused || r.error || r.issue || plan ? "attention" : "active"}
@@ -172,12 +187,24 @@ export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: b
           <strong>{r.request.goal}</strong>
           <div className="pc-sub">
             {extend ? label : names[r.step]}
-            {r.round ? " · раунд " + r.round : ""} · {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+            {r.round ? " · раунд " + r.round : ""} ·{" "}
+            {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
             {r.pending?.submitted ? " · отчёт получен, ждём конца хода" : ""}
           </div>
-          {r.issue && <Question key={r.issue.question} issue={r.issue} act={act} disabled={busy || done} />}
+          {r.issue && (
+            <Question
+              key={r.issue.question}
+              drafts={drafts}
+              draftId={r.id + "#" + r.issue.question}
+              issue={r.issue}
+              act={act}
+              disabled={busy || done}
+            />
+          )}
           {r.author && r.links.length > 0 && <Documents run={r} />}
-          {extend && view !== "menu" && <ContinueTask key={r.profile.stop} run={r} act={act} disabled={busy} />}
+          {extend && view !== "menu" && (
+            <ContinueTask key={r.profile.stop} run={r} act={act} disabled={busy} />
+          )}
           {assist && view !== "menu" && (
             <section>
               <b>
@@ -194,7 +221,11 @@ export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: b
               </p>
               <div className="pc-flex">
                 {!r.assistance && (
-                  <Button className="pc-primary" disabled={busy} onClick={() => void act({ action: "assist" })}>
+                  <Button
+                    className="pc-primary"
+                    disabled={busy}
+                    onClick={() => void act({ action: "assist" })}
+                  >
                     Разобраться и продолжить
                   </Button>
                 )}
@@ -246,12 +277,12 @@ export function TaskCard({ run: r, expanded = false }: { run: Card; expanded?: b
             }).map(
               ([label, id]) =>
                 id && (
-                  <Button key={label} onClick={() => nav.toThread(id)}>
+                  <Button key={label} onClick={() => nav.toThread(id, { split: true })}>
                     {label}
                   </Button>
                 ),
             )}
-            <Button onClick={() => nav.toPluginPanel("pipeline")}>Все задачи</Button>
+            {!expanded && <Button onClick={() => nav.toPluginPanel("pipeline")}>Все задачи</Button>}
           </div>
         </div>
       )}
@@ -291,7 +322,11 @@ function History({ run: r }: { run: Card }) {
                 {h.round || ""} · {h.report.outcome} <code>{h.report.revision?.slice(0, 8)}</code>
               </summary>
               <p>{h.report.summary}</p>
-              {h.report.workCommit && <p>Companion · main · <code>{h.report.workCommit}</code></p>}
+              {h.report.workCommit && (
+                <p>
+                  Companion · main · <code>{h.report.workCommit}</code>
+                </p>
+              )}
               <p>{h.report.proof}</p>
               <p className="pc-sub">{h.report.rules}</p>
               {h.report.evidence?.map((e, i) => (
