@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { launchSchema, profileSchema, type Run, type Report } from "./pipeline";
+import { launchSchema, profileSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -12,6 +12,12 @@ const author = "thr_author",
   parent = "thr_parent";
 
 function harness() {
+  const skills = [
+    { name: "superpowers:brainstorming", filePath: "/other/brainstorming/SKILL.md" },
+    { name: "brainstorming", filePath: "/skills/brainstorming/SKILL.md" },
+    { name: "writing-plans", filePath: "/skills/writing-plans/SKILL.md" },
+  ];
+  const listSkills = vi.fn(async () => ({ skills }));
   const values = new Map<string, unknown>();
   const working = new Set<string>();
   const noEnvironment = new Set<string>();
@@ -31,7 +37,7 @@ function harness() {
       providerId: providers.get(threadId) ?? "acp-antigravity-cli",
     };
   };
-  const send = vi.fn(async ({ threadId, mode }: { threadId: string; mode: string }) => {
+  const send = vi.fn(async ({ threadId, mode }: { threadId: string; mode: string; input: { text: string }[] }) => {
     if (mode === "start") {
       working.add(threadId);
       failed.delete(threadId);
@@ -54,7 +60,7 @@ function harness() {
         list: async (prefix: string) => [...values.keys()].filter((k) => k.startsWith(prefix)),
       },
     },
-    sdk: { threads: { send, spawn, clearContext, get, getPluginMetadata } },
+    sdk: { threads: { send, spawn, clearContext, get, getPluginMetadata }, skills: { list: listSkills } },
     rpc: { experimental_invalidate: () => {} },
   } as unknown as BbPluginApi;
   let engine = runner(bb);
@@ -68,11 +74,23 @@ function harness() {
       summary: "Checked",
       proof: "Test",
       rules: "rules/testing.md",
+      ...(r.step === "spec" ? { skillFile: "/skills/brainstorming/SKILL.md" } : {}),
+      ...(r.step === "plan"
+        ? {
+            skillFile: "/skills/writing-plans/SKILL.md",
+            specRevision: role.document?.skill === "writing-plans" ? role.document.spec.revision : undefined,
+          }
+        : {}),
       revision: r.revision ?? a,
       before: r.revision,
       outcome: r.kind === "review" ? "lgtm" : "done",
       ...(r.step === "0"
-        ? { workspace: r.workspace ?? "/work", baseline: r.baseline ?? "main", planRevision: r.plan?.revision }
+        ? {
+            workspace: r.workspace ?? "/work",
+            baseline: r.baseline ?? "main",
+            planRevision: r.plan?.revision,
+            specRevision: role.implementationSpec?.revision,
+          }
         : {}),
       ...(["verify", "accept"].includes(r.step)
         ? { evidence: r.request.criteria.map((c) => c + " - unit test ok") }
@@ -104,6 +122,10 @@ function harness() {
     idle,
     next,
     send,
+    prompt: () => send.mock.calls.at(-1)![0].input[0].text,
+    values,
+    skills,
+    listSkills,
     spawn,
     clearContext,
     working,
@@ -276,8 +298,9 @@ describe("task profile", () => {
 });
 
 describe("durable tasks", () => {
-  async function task(stop: "local" | "research" = "local") {
+  async function task(stop: "local" | "research" = "local", profile?: Profile) {
     const h = harness();
+    if (profile) await h.engine.save(profile);
     const run = await h.engine.launch(
       launchSchema.parse({
         key: "Task",
@@ -307,11 +330,117 @@ describe("durable tasks", () => {
     return h;
   }
 
+  it("requires the stage skill for authors, reviewers and fixes even without rule refresh", async () => {
+    const profile = profileSchema.parse({ refresh: [], gates: { rules: "off" }, rounds: 1 });
+    const { h } = await task("local", profile);
+    await h.next();
+    for (const [step, skill] of [["spec", "brainstorming"], ["plan", "writing-plans"]]) {
+      for (const kind of ["work", "review", "resolve"]) {
+        expect(await h.state()).toMatchObject({ step, kind });
+        expect(h.prompt()).toContain(skill + "/SKILL.md");
+        expect(h.prompt()).toContain("skillFile");
+        if (kind === "review") expect(h.prompt()).toContain("только чтение");
+        const artifact = "/work/" + step;
+        await expect(h.next({ artifact, skillFile: undefined })).rejects.toThrow(skill);
+        await expect(h.next({ artifact, skillFile: "/other-" + skill + "/SKILL.md" })).rejects.toThrow(skill);
+        if (step === "plan") {
+          expect(h.prompt()).toContain("/work/spec");
+          expect(h.prompt()).toContain(b);
+          expect(h.prompt()).toContain("specRevision");
+          await expect(h.next({ artifact, specRevision: a })).rejects.toThrow(/спецификации/);
+          await expect(h.next({ artifact, specRevision: undefined })).rejects.toThrow(/спецификации/);
+        }
+        await h.next({
+          artifact: kind === "work" ? artifact : undefined,
+          rules: undefined,
+          ...(kind === "resolve" ? { revision: b } : {}),
+        });
+      }
+    }
+    expect(await h.state()).toMatchObject({ step: "approval" });
+  });
+
+  it("can report a missing skill without claiming to have used it", async () => {
+    const { h } = await task();
+    await h.next();
+    const r = await h.next({ outcome: "blocked", summary: "missing skill", skillFile: undefined });
+    expect(r).toMatchObject({ paused: true, step: "spec", error: "missing skill" });
+  });
+
+  it("uses the author's exact skill across reviews and fixes, even after reloading", async () => {
+    const { h } = await task();
+    await h.next();
+    expect(h.listSkills).toHaveBeenCalledWith({ projectId: "proj_one", environmentId: "env_one" });
+    const wrong = { skillFile: "/other/brainstorming/SKILL.md", artifact: "/work/spec" };
+    for (const kind of ["work", "review", "resolve"]) {
+      expect((await h.state()).kind).toBe(kind);
+      expect(h.prompt()).toContain("/skills/brainstorming/SKILL.md");
+      await expect(h.next(wrong)).rejects.toThrow(/skillFile/);
+      h.reload();
+      await h.next({ artifact: "/work/spec" });
+    }
+    expect(h.listSkills).toHaveBeenCalledOnce();
+  });
+
+  it("stops before dispatch if BB has no skill and looks it up again on resume", async () => {
+    const { h, id } = await task();
+    h.skills.length = 0;
+    const count = h.send.mock.calls.length;
+    expect(await h.next()).toMatchObject({ paused: true, step: "spec", error: expect.stringContaining("brainstorming") });
+    expect(h.send).toHaveBeenCalledTimes(count);
+    h.skills.push({ name: "superpowers:brainstorming", filePath: "/other/brainstorming/SKILL.md" });
+    await h.engine.command({ id, action: "resume" });
+    expect(h.prompt()).toContain("/other/brainstorming/SKILL.md");
+  });
+
+  it("accepts a legacy assignment after reload and enforces the skill on the next turn", async () => {
+    const { h, id } = await task();
+    await h.next();
+    const snapshot = h.values.get("run:" + id) as Run;
+    delete snapshot.pending!.document;
+    delete snapshot.pending!.skillFile;
+    h.reload();
+    await h.next({ artifact: "/work/spec", skillFile: undefined });
+    await expect(h.next({ skillFile: undefined })).rejects.toThrow(/brainstorming/);
+  });
+
+  it("preserves the path contract of a document assignment sent by 1.4.0", async () => {
+    const { h, id } = await task();
+    await h.next();
+    const snapshot = h.values.get("run:" + id) as Run;
+    delete snapshot.pending!.skillFile;
+    h.reload();
+    await expect(h.next({ artifact: "/work/spec", skillFile: undefined })).rejects.toThrow(/brainstorming/);
+    await h.next({ artifact: "/work/spec", skillFile: "/other/brainstorming/SKILL.md" });
+    expect(h.prompt()).toContain("/other/brainstorming/SKILL.md");
+  });
+
+  it("uses the replacement spec after stale, a repeat and a new approval", async () => {
+    const h = await reviewedPlan();
+    const { id } = await h.next({ outcome: "stale", specRevision: b });
+    await h.engine.command({ id, action: "repeat", step: "spec", value: "changed scope" });
+    await h.next({ artifact: "/work/new-spec", revision: a });
+    for (let i = 0; i < 3; i++) await h.next();
+    await h.next({ revision: b });
+    expect(h.prompt()).toContain("/work/new-spec = " + b);
+    await expect(h.next({ artifact: "/work/plan", specRevision: a })).rejects.toThrow(/спецификации/);
+    await h.next({ artifact: "/work/plan", revision: b });
+    for (let i = 0; i < 4; i++) await h.next();
+    h.reload();
+    await h.engine.command({ id, action: "approve", revision: b, value: "new approval" });
+    expect(h.prompt()).toContain("/work/new-spec = " + b);
+    await expect(h.next({ specRevision: a })).rejects.toThrow(/спецификации/);
+    expect((await h.next()).step).toBe("1");
+  });
+
   it("only carries approval across the exact plan hash and asks the author to verify it", async () => {
     const h = await reviewedPlan();
     const r = await h.state();
     expect(r).toMatchObject({ step: "0", approval: "User #1", plan: { path: "/work/plan", revision: a } });
     await expect(h.submit(r, { planRevision: b })).rejects.toThrow(/плана/);
+    expect(h.prompt()).toContain("/work/spec = " + a);
+    await expect(h.submit(r, { specRevision: b })).rejects.toThrow(/спецификации/);
+    await expect(h.submit(r, { specRevision: undefined })).rejects.toThrow(/спецификации/);
     await h.next();
     expect((await h.state()).step).toBe("1");
   });
@@ -976,7 +1105,12 @@ describe("coordinator controls", () => {
 
   it("continues after spec through plan review and still requires approval before code", async () => {
     const { h, id } = await milestone("spec");
+    h.reload();
     await h.engine.command({ id, action: "continue", stop: "local", value: "go" }, parent);
+    expect(h.prompt()).toContain("writing-plans/SKILL.md");
+    await expect(h.next({ artifact: "/work/spec" })).rejects.toThrow(/разных файлах/);
+    await expect(h.next({ artifact: "/work/./spec" })).rejects.toThrow(/путь/);
+    await expect(h.next({ artifact: "/work/plan", specRevision: b })).rejects.toThrow(/спецификации/);
     await h.next({ artifact: "/work/plan" });
     for (let i = 0; i < 4; i++) await h.next();
     expect(await h.state()).toMatchObject({ step: "approval" });

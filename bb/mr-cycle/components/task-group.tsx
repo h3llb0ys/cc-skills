@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import { isActive, type Card } from "../pipeline";
+import { PIPELINE_ICON } from "./icons";
 import { TaskCard } from "./task-card";
 
 export function needsAttention(r: Card) {
@@ -20,7 +21,7 @@ export function TaskGroup({ runs }: { runs: Card[] }) {
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <Icon name="ListChecks" />
+        <Icon name={PIPELINE_ICON} />
         <strong>Задачи</strong>
         <span className="pc-count">{runs.length}</span>
         {attention > 0 && <span className="pc-attention">Нужно внимание · {attention}</span>}

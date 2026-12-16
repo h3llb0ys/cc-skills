@@ -11,10 +11,12 @@ import {
   move,
   profileSchema,
   isActive,
+  isDocument,
   repeatable,
   reviewOrder,
   thread,
   settle,
+  sourceSpec,
   steps,
   withRole,
   type Command,
@@ -30,6 +32,7 @@ import { boardTag } from "./contract";
 import { runStore } from "./run-store";
 const PROFILE = "profile";
 const FAILED_TURN = "Ошибка выполнения хода.";
+type AssignmentFiles = Pick<NonNullable<Run["pending"]>, "document" | "skillFile" | "implementationSpec">;
 const assignment = (token: string) => createHash("sha256").update(token).digest("hex");
 const reviewerKey = (project: string, providerId?: string) =>
   "reviewer:" + project + ":" + (providerId ?? "default");
@@ -75,6 +78,28 @@ export function runner(bb: BbPluginApi) {
       throw Error("Тред недоступен или относится к другому проекту.");
     return t;
   }
+
+  async function assignmentFiles(r: Run, environmentId?: string | null): Promise<AssignmentFiles> {
+    if (r.step === "0" && r.profile.mode === "task") return { implementationSpec: sourceSpec(r) };
+    if (!isDocument(r.step)) return {};
+    const document: AssignmentFiles["document"] =
+      r.step === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
+    // Reviewers can be in a different environment with a different edition of the same skill.
+    if (r.kind !== "work") {
+      const last = [...r.history].reverse().find(
+        (h) => h.step === r.step && h.report.outcome !== "blocked" && h.report.outcome !== "stale",
+      );
+      if (last?.report.skillFile) return { document, skillFile: last.report.skillFile };
+    }
+    const authorEnv = r.kind === "review" ? (await participant(r.author!, r.project)).environmentId : environmentId;
+    const { skills } = await bb.sdk.skills.list({ projectId: r.project, environmentId: authorEnv ?? null });
+    const skill =
+      skills.find((s) => s.name === document.skill) ?? skills.find((s) => s.name === "superpowers:" + document.skill);
+    if (!skill?.filePath)
+      throw Error(`В окружении автора не найден /${document.skill}. Проверьте bb skill list --json.`);
+    return { document, skillFile: skill.filePath };
+  }
+
   async function dispatch(r: Run) {
     const review = r.kind === "review";
     const role = review ? "reviewer" : r.step === "accept" ? "coordinator" : "author";
@@ -105,6 +130,7 @@ export function runner(bb: BbPluginApi) {
         r.reviewer = target.id;
       }
     }
+    const files = await assignmentFiles(r, target?.environmentId);
     if (review && actor && (r.step === "6" || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor });
       // Older SDK versions returned only { ok: true }.
@@ -118,7 +144,7 @@ export function runner(bb: BbPluginApi) {
     // Record the assignment before delivery. BB may start the turn but lose the acknowledgement.
     if (review && actor) await kv.set("review-task:" + actor, r.id);
     const token = randomUUID();
-    r.pending = { token, actor };
+    r.pending = { token, actor, ...files };
     r.nextRole = undefined;
     await persist(r);
     const text = prompt(r);

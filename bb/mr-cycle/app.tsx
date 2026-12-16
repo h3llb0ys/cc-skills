@@ -18,7 +18,7 @@ import "./app.css";
 import { rpcContract } from "./contract";
 import { caption, CycleView, heading, ProgressRing } from "./components/cycle-view";
 import { names, type Run } from "./pipeline";
-import { ChecklistIcon, CYCLE_ICON } from "./components/icons";
+import { ChecklistIcon, CYCLE_ICON, PIPELINE_ICON } from "./components/icons";
 import { progress, type Cycle } from "./model";
 
 type Cycles = Record<string, Cycle | null>;
@@ -129,13 +129,13 @@ export default definePluginApp((app) => {
     id: "pipeline",
     path: "pipeline",
     title: "Task Pipeline",
-    icon: "ListChecks",
+    icon: PIPELINE_ICON,
     component: Board,
   });
   app.slots.settingsSection({ id: "profile", title: "Профиль Companion", component: Settings });
   app.slots.experimental_threadAction({
     id: "launch",
-    icon: "ListChecks",
+    icon: PIPELINE_ICON,
     group: groups.open,
     title: "Запустить MR Cycle / Task Pipeline",
     item: ({ thread, navigate }) =>
@@ -143,7 +143,7 @@ export default definePluginApp((app) => {
         ? null
         : {
             label: "Запустить MR Cycle / Task Pipeline",
-            icon: "ListChecks",
+            icon: PIPELINE_ICON,
             run: () => navigate.toPluginPanel("pipeline", { subPath: "new/" + thread.id }),
           },
   });

@@ -1,4 +1,5 @@
 export const CYCLE_ICON = "mr-cycle/checklist";
+export const PIPELINE_ICON = "mr-cycle/pipeline";
 
 export function ChecklistIcon({ className }: { className?: string }) {
   return (

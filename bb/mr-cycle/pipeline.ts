@@ -130,6 +130,8 @@ export const reportSchema = z
     rules: line(600).optional(),
     before: hash.optional(),
     revision: hash.optional(),
+    skillFile: line(800).optional(),
+    specRevision: hash.optional(),
     planRevision: hash.optional(),
     artifact: line(800).optional(),
     productionChanged: z.boolean().optional(),
@@ -146,6 +148,11 @@ export const reportSchema = z
 export type Report = z.infer<typeof reportSchema>;
 const stepSchema = z.enum(steps);
 const kindSchema = z.enum(["work", "review", "resolve"]);
+const documentRef = z.object({ path: z.string(), revision: hash });
+const documentAssignment = z.discriminatedUnion("skill", [
+  z.object({ skill: z.literal("brainstorming") }),
+  z.object({ skill: z.literal("writing-plans"), spec: documentRef }),
+]);
 export const runSchema = z.object({
   id: z.string(),
   project: z.string(),
@@ -170,6 +177,10 @@ export const runSchema = z.object({
     .object({
       token: line(64),
       actor: thread.optional(),
+      // Only enforce instructions actually sent with this token, including across plugin upgrades.
+      document: documentAssignment.optional(),
+      skillFile: line(800).optional(),
+      implementationSpec: documentRef.optional(),
       report: reportSchema.optional(),
       answered: z.string().optional(),
       missingReport: z.boolean().optional(),
@@ -192,7 +203,7 @@ export const runSchema = z.object({
   approval: z.string().optional(),
   revision: hash.optional(),
   artifact: z.string().optional(),
-  plan: z.object({ path: z.string(), revision: hash }).optional(),
+  plan: documentRef.optional(),
   afterAnswer: z.enum(["finish", "resume"]).optional(),
   links: z.array(z.string()),
   resumed: z.boolean(),
@@ -328,6 +339,33 @@ export const isDocument = (step: Step) => step === "spec" || step === "plan";
 export const isFinalCheck = (step: Step) => step === "verify" || step === "accept";
 export const isReport = (step: Step) => isFinalCheck(step) || step === "9";
 export const checkProduction = (step: Step) => step.startsWith("7.") || step === "8";
+
+export function sourceSpec(r: Run) {
+  // Only the work report must include the path. The final resolution may have changed the hash.
+  const spec = r.history.filter((h) => h.step === "spec" && h.report.outcome === "done");
+  const path = spec.filter((h) => h.kind === "work").at(-1)?.report.artifact;
+  const revision = spec.at(-1)?.report.revision;
+  if (!path || !revision) throw Error("Нет исходной спецификации. Повторите этап spec.");
+  return { path, revision };
+}
+
+function checkDocumentInputs(pending: NonNullable<Run["pending"]>, result: Report, artifact?: string) {
+  const { document, skillFile } = pending;
+  const spec = document?.skill === "writing-plans" ? document.spec : pending.implementationSpec;
+  if (spec && result.specRevision !== spec.revision)
+    throw Error("Сверьте specRevision с SHA-256 исходной спецификации. При расхождении верните stale.");
+  if (!document) return;
+  // 1.4.0 asked for a skill by name without specifying its installation path.
+  const suffix = "/" + document.skill + "/SKILL.md";
+  const matches = skillFile
+    ? result.skillFile === skillFile
+    : result.skillFile?.startsWith("/") && result.skillFile.endsWith(suffix);
+  if (!matches)
+    throw Error("Укажите в skillFile путь к прочитанному " + (skillFile ?? suffix) + " или верните blocked.");
+  if (spec && (result.artifact ?? artifact) === spec.path)
+    throw Error("План и спецификация должны быть в разных файлах.");
+}
+
 export function checkReport(r: Run, result: Report) {
   const reviewing = r.kind === "review";
   if (!r.pending || r.pending.token !== result.token) throw Error("Устаревший запрос.");
@@ -348,9 +386,13 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Рабочее дерево изменилось. Верните stale.");
   if (r.step !== "setup" && r.workspace && result.baseline && r.baseline !== result.baseline)
     throw Error("База изменилась. Верните stale.");
+  checkDocumentInputs(r.pending, result, r.artifact);
   const document = isDocument(r.step);
-  if (document && r.kind === "work" && !result.artifact?.startsWith("/"))
-    throw Error("Укажите абсолютный путь к документу.");
+  if (document && r.kind === "work") {
+    const path = result.artifact;
+    if (!path?.startsWith("/") || path.split("/").slice(1).some((part) => !part || part === "." || part === ".."))
+      throw Error("Укажите нормализованный абсолютный путь к документу.");
+  }
   if (r.kind !== "work" && result.artifact && result.artifact !== r.artifact)
     throw Error("Артефакт изменился. Верните stale.");
   if (!["setup", "research"].includes(r.step) && !result.revision) throw Error("Укажите revision.");
