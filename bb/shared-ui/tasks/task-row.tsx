@@ -1,6 +1,9 @@
 import {
   BookOpen,
   Play,
+  Pause,
+  Pin,
+  PinOff,
   GitBranch,
   MessageSquareCheck,
   ChevronDown,
@@ -27,6 +30,7 @@ import {
 } from "lucide-react";
 import { experimental_ThreadActionsMenu as ThreadMenu, UrlLink } from "@get-bb/plugin-sdk/app";
 import type { BoardTools } from "./board-tools";
+import { PanelWidth } from "./preferences";
 import { ToolButton } from "./tool-button";
 import { mrUrl, type Badge } from "./task-board-model";
 import { hasWork } from "./task-contract";
@@ -170,7 +174,11 @@ type RowProps = {
   tools?: BoardTools;
   detail: Detail;
   queueLabel?: string;
-  launch(threadId: string): void;
+  favorite: boolean;
+  toggleFavorite(): void;
+  previous?: () => void;
+  next?: () => void;
+  change(id: string, action: "pause" | "resume"): void;
   register(row: Row): void;
   remove(id: string): void;
   done(id: string): void;
@@ -186,20 +194,54 @@ type RowProps = {
 };
 
 function runStatus(run: NonNullable<Row["run"]>) {
+  if (run.pending?.missingReport && !run.pending.submitted) return "Проверить";
   if (run.error) return "Ошибка";
   if (run.issue) return "Вопрос";
   if (run.warning) return "Внимание";
   if (run.paused) return "Пауза";
-  return run.step === "approval" ? "Сверить план" : run.label;
+  return run.step === "approval" ? "Согласовать" : run.step === "0" ? "Код" : run.label;
 }
 
-function rowStage({ conflict, run, ready, last, stage, ticket }: Row, managed: boolean) {
-  if (conflict) return "Привязка";
-  if (run && managed) return [runStatus(run), run.position].filter(Boolean).join(" ") || stage;
-  if (last?.continuable) return "Продолжить";
-  if (ready) return "К закрытию";
-  if (last) return last.stopped ? "Остановлен" : "Завершён";
-  return stage || (ticket?.status && ticket.status + (ticket.stale ? " · ?" : ""));
+function rowStage({ row, tools, expand, open }: RowProps) {
+  const { conflict, run, ready, last, stage, ticket, live, progress } = row;
+  const task = () => expand("task");
+  const showRun = () => expand("run");
+  if (conflict) return { label: "Привязка", hint: conflict, tone: "red", click: task };
+  if (run && tools)
+    return {
+      label: [runStatus(run), run.position].filter(Boolean).join(" ") || stage,
+      hint: [run.paused && "Пауза", run.position, run.label].filter(Boolean).join(" · "),
+      tone:
+        run.error || (run.pending?.missingReport && !run.pending.submitted) || live.label === "Ошибка"
+          ? "red"
+          : live.reason
+            ? "amber"
+            : stageTone(run.label || stage),
+      click: showRun,
+    };
+  if (live.label === "Ждёт ответа" || live.label === "Ошибка") {
+    const error = live.label === "Ошибка";
+    return {
+      label: error ? "Ошибка" : "Ответить",
+      hint: live.reason,
+      tone: error ? "red" : "amber",
+      click: () => (live.primary ? open(live.primary) : task()),
+    };
+  }
+  const click = tools && last ? showRun : task;
+  if (last?.continuable) return { label: "Продолжить", tone: "amber", click };
+  if (ready) return { label: "К закрытию", tone: "green", click };
+  if (last)
+    return { label: last.stopped ? "Остановлен" : "Завершён", tone: last.stopped ? "blue" : "green", click };
+  if (stage)
+    return { label: stage, tone: stageTone(stage), click: () => (progress ? open(progress) : task()) };
+  return {
+    label: ticket?.status && ticket.status + (ticket.stale ? " · ?" : ""),
+    hint: ticket?.hint,
+    color: ticket?.color,
+    tone: "blue",
+    click: task,
+  };
 }
 
 export function TaskRow(props: RowProps) {
@@ -225,10 +267,11 @@ export function TaskRow(props: RowProps) {
     folder,
     model,
   } = props;
-  const { task: t, live, ticket } = row;
+  const { task: t, live } = row;
   const { tools } = props;
   const run = row.run;
-  const stage = rowStage(row, !!tools);
+  const status = rowStage(props);
+  const stage = status.label;
   const editor = tools && !run && !row.last?.continuable && !!row.launchThread;
   const allowRegistration =
     !!tools &&
@@ -244,18 +287,31 @@ export function TaskRow(props: RowProps) {
       {label}
     </button>
   );
-  const stageHint = row.run?.label
-    ? [row.run.paused && "Пауза", row.run.position, row.run.label].filter(Boolean).join(" · ")
-    : row.stage || ticket?.hint;
   const { id } = t;
-  const reason = live.reason === t.title ? live.label : live.reason;
+  const attention = live.reason && !live.approval && live.reason !== t.title ? live.reason : "";
+  const summary = t.summary.replace(/\[([^\]]+)\]\(https:\/\/[^)]+\)/g, "$1");
   const next =
-    t.problem ||
-    row.conflict ||
-    (lifted && reason) ||
-    t.next ||
-    t.summary.replace(/\[([^\]]+)\]\(https:\/\/[^)]+\)/g, "$1") ||
-    "Открыть сведения";
+    [t.problem, row.conflict, attention, t.next, summary].find(
+      text =>
+        text &&
+        text !== t.title &&
+        text !== run?.label &&
+        text !== stage &&
+        !(live.approval && text === "Согласовать план"),
+    ) || "";
+  const quick =
+    tools &&
+    run &&
+    !run.error &&
+    !run.issue &&
+    !run.warning &&
+    !run.needsRepeat &&
+    !run.afterAnswer &&
+    !run.pending?.missingReport &&
+    run.step !== "approval" &&
+    !row.conflict;
+  const change = () => run && props.change(run.id, run.paused ? "resume" : "pause");
+  const pinLabel = props.favorite ? "Открепить" : "Закрепить наверху";
   const soloLabel = focused ? "Выйти из Solo" : "Solo · Треды задачи и все сабтреды";
   const primary = model.threads.find(t => t.id === live.primary);
   const threadName = row.related.find(t => t.id === live.primary)?.displayTitle ?? live.primary;
@@ -289,7 +345,11 @@ export function TaskRow(props: RowProps) {
         }}
       >
         <span className="cb-marker">
-          {!row.temporary && <MessageSquareCheck size={14} aria-label="Companion" />}
+          {props.favorite ? (
+            <Pin size={14} aria-label="Закреплено" />
+          ) : (
+            !row.temporary && <MessageSquareCheck size={14} aria-label="Companion" />
+          )}
           {!row.temporary && (
             <input
               type="checkbox"
@@ -314,7 +374,6 @@ export function TaskRow(props: RowProps) {
             {lifted && <small className="cb-project">{t.project}</small>}
           </div>
           <div className="cb-line cb-sub">
-            {lifted && <small className="cb-project">{t.project} · </small>}
             {t.parent && !parentVisible && (
               <button onClick={() => showParent(t.parent)}>
                 <CornerDownRight size={13} /> {t.parent.split("/")[1]}
@@ -327,38 +386,53 @@ export function TaskRow(props: RowProps) {
           </div>
         </div>
         <div className="cb-state">
+          <div className="cb-quick">
+            {quick && (
+              <ToolButton
+                label={run.paused ? "Продолжить" : "Пауза после текущего хода"}
+                icon={run.paused ? Play : Pause}
+                disabled={busy}
+                onClick={change}
+              />
+            )}
+            {editor && <ToolButton label="Запустить из треда" icon={Play} onClick={() => expand("launch")} />}
+            {solo && (
+              <ToolButton
+                label={soloLabel}
+                icon={Focus}
+                aria-pressed={focused}
+                disabled={busy}
+                onClick={solo}
+              />
+            )}
+            <ToolButton
+              icon={props.favorite ? PinOff : Pin}
+              label={pinLabel}
+              onClick={props.toggleFavorite}
+            />
+          </div>
           {stage && (
             <button
-              title={stageHint}
-              aria-label={stageHint}
-              style={row.stage ? undefined : { color: ticket?.color }}
+              title={status.hint || stage}
+              aria-label={stage}
+              style={status.color ? { color: status.color } : undefined}
               className="cb-stage"
-              data-tone={
-                row.conflict || run?.error
-                  ? "red"
-                  : live.reason
-                    ? "amber"
-                    : stageTone(row.run?.label || stage)
-              }
-              onClick={() => (tools && runId ? expand("run") : row.progress ? open(row.progress) : expand())}
+              data-tone={status.tone}
+              onClick={status.click}
             >
               {stage}
               {row.progress && <Progress stage={run?.position || row.stage} />}
             </button>
           )}
-          {editor && (
-            <ToolButton
-              className="cb-play"
-              label="Запустить из треда"
-              icon={Play}
-              onClick={() => expand("launch")}
-            />
-          )}
         </div>
         <div className="cb-actions">
           {closing ? (
             <RefreshCw size={15} role="status" aria-label="Закрывается…" />
-          ) : (live.primary ? live.count > 1 || live.running || live.reason : !row.temporary) ? (
+          ) : (
+              live.primary
+                ? live.count > 1 || live.running || (run && live.label === "Ждёт ответа")
+                : !row.temporary
+            ) ? (
             <ToolButton
               icon={live.primary ? MessageSquare : MessageSquarePlus}
               className={"cb-status " + (live.reason ? "wait" : live.running ? "running" : "")}
@@ -369,6 +443,7 @@ export function TaskRow(props: RowProps) {
             </ToolButton>
           ) : null}
           <ToolButton
+            className="cb-chevron"
             icon={expanded ? ChevronUp : ChevronDown}
             label={expanded ? "Свернуть" : "Детали · " + t.title}
             aria-expanded={expanded}
@@ -385,15 +460,17 @@ export function TaskRow(props: RowProps) {
         {menu === id && (
           <div className="cb-actions-menu cb-popup">
             <strong>{t.key || t.title}</strong>
+            <button onClick={() => expand("task")}>Детали задачи</button>
+            {editor && <button onClick={() => expand("launch")}>Запустить из треда…</button>}
+            {quick && (
+              <button disabled={busy} onClick={change}>
+                {run.paused ? "Продолжить" : "Пауза после текущего хода"}
+              </button>
+            )}
+            <button onClick={props.toggleFavorite}>{pinLabel}</button>
             {primary && (
               <>
                 <button onClick={() => open(primary.id)}>Открыть тред рядом</button>
-                {tools && row.last && !run && row.launchThread && (
-                  <button onClick={() => props.launch(row.launchThread!)}>
-                    <Play size={15} />
-                    Новый запуск из треда
-                  </button>
-                )}
                 <ActionMenu thread={primary} />
               </>
             )}
@@ -438,12 +515,27 @@ export function TaskRow(props: RowProps) {
       {expanded && (
         <aside className="cb-inspector">
           <div className="cb-inside">
-            <div className="cb-line">
-              <strong>
-                {t.key || t.project} · {t.title}
-              </strong>
-              <ToolButton icon={X} label="Свернуть" onClick={() => expand(props.detail)} />
+            <PanelWidth />
+            <div className="cb-line cb-inspector-head">
+              <Cluster row={row} />
+              <small>{t.project}</small>
+              <div className="cb-actions">
+                <ToolButton
+                  icon={ChevronUp}
+                  label="Предыдущая задача · ↑"
+                  disabled={!props.previous}
+                  onClick={props.previous}
+                />
+                <ToolButton
+                  icon={ChevronDown}
+                  label="Следующая задача · ↓"
+                  disabled={!props.next}
+                  onClick={props.next}
+                />
+                <ToolButton icon={X} label="Свернуть панель" onClick={() => expand(props.detail)} />
+              </div>
             </div>
+            <strong className="cb-inspector-title">{t.title}</strong>
             {tools && (runId || editor) && (
               <div className="cb-modes">
                 {tab("task", "Задача")}
@@ -494,11 +586,6 @@ function TaskDetails({
     <div className="cb-detail">
       {t.updated && <small>Обновлено {t.updated}</small>}
       {t.summary !== t.title && <p>{t.summary}</p>}
-      <div className="cb-line cb-links">
-        {links.map(b => (
-          <LinkBadge key={b.url} badge={b} />
-        ))}
-      </div>
       <small>
         {links
           .filter(b => b.status)

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import {
   experimental_FileLink as FileLink,
   experimental_Icon as Icon,
@@ -89,9 +89,6 @@ export function TaskCard({
   drafts?: Map<string, string>;
 }) {
   const [view, setView] = useState(expanded ? "detail" : "");
-  useEffect(() => {
-    if (expanded) setView((current) => current || "detail");
-  }, [expanded]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const nav = useBbNavigate();
@@ -103,7 +100,7 @@ export function TaskCard({
   const extend = nextStops(r).length > 0;
   const assist = canAssist(r);
   const toggle = (to: string) => {
-    setView(view === to ? "" : to);
+    setView(view === to ? (expanded ? "detail" : "") : to);
     setError("");
   };
   async function act(input: Omit<Command, "id">) {
@@ -123,41 +120,47 @@ export function TaskCard({
   return (
     <article className="pc pc-card" aria-busy={busy}>
       <div className="pc-row">
-        <Button
-          className="pc-main"
-          aria-expanded={!!view}
-          title={r.request.goal}
-          onClick={() => toggle("detail")}
-        >
-          <i
-            className="pc-dot"
-            data-state={done ? "done" : r.paused || r.error || r.issue || plan ? "attention" : "active"}
-          />
-          <strong>{r.request.key}</strong>
-          <span className="pc-label">{label}</span>
-          <Progress run={r} />
-          <span className="pc-hint">{r.round ? `${names[r.step]} · раунд ${r.round}` : hint}</span>
-        </Button>
-        {extend && (
-          <Button className="pc-next" onClick={() => toggle("continue")}>
-            Продолжить
-            <Icon name="ArrowRight" />
-          </Button>
-        )}
-        {assist && (
-          <Button className="pc-warn" onClick={() => toggle("help")}>
-            {r.assistance === "uncertain" ? "Сверить тред" : r.assistance ? "Отправлено" : "Разобраться"}
-          </Button>
-        )}
-        {r.issue && (
-          <Button className="pc-warn" title={r.issue.question} onClick={() => toggle("question")}>
-            <Icon name="CircleHelp" />1<span> вопрос</span>
-          </Button>
-        )}
-        {plan && !done && (
-          <Button className="pc-warn" onClick={() => toggle("plan")}>
-            План
-          </Button>
+        {expanded ? (
+          <strong className="pc-board-step">{label}</strong>
+        ) : (
+          <>
+            <Button
+              className="pc-main"
+              aria-expanded={!!view}
+              title={r.request.goal}
+              onClick={() => toggle("detail")}
+            >
+              <i
+                className="pc-dot"
+                data-state={done ? "done" : r.paused || r.error || r.issue || plan ? "attention" : "active"}
+              />
+              <strong>{r.request.key}</strong>
+              <span className="pc-label">{label}</span>
+              <Progress run={r} />
+              <span className="pc-hint">{r.round ? `${names[r.step]} · раунд ${r.round}` : hint}</span>
+            </Button>
+            {extend && (
+              <Button className="pc-next" onClick={() => toggle("continue")}>
+                Продолжить
+                <Icon name="ArrowRight" />
+              </Button>
+            )}
+            {assist && (
+              <Button className="pc-warn" onClick={() => toggle("help")}>
+                {r.assistance === "uncertain" ? "Сверить тред" : r.assistance ? "Отправлено" : "Разобраться"}
+              </Button>
+            )}
+            {r.issue && (
+              <Button className="pc-warn" title={r.issue.question} onClick={() => toggle("question")}>
+                <Icon name="CircleHelp" />1<span> вопрос</span>
+              </Button>
+            )}
+            {plan && !done && (
+              <Button className="pc-warn" onClick={() => toggle("plan")}>
+                План
+              </Button>
+            )}
+          </>
         )}
         {!done && !r.afterAnswer && (!assist || !r.paused) && (
           <Button
@@ -173,9 +176,11 @@ export function TaskCard({
             <Icon name="Ellipsis" />
           </Button>
         )}
-        <Button title={view ? "Свернуть" : "Развернуть"} onClick={() => toggle(view || "detail")}>
-          <Icon name={view ? "ChevronUp" : "ChevronDown"} />
-        </Button>
+        {!expanded && (
+          <Button title={view ? "Свернуть" : "Развернуть"} onClick={() => toggle(view || "detail")}>
+            <Icon name={view ? "ChevronUp" : "ChevronDown"} />
+          </Button>
+        )}
       </div>
       {(error || ((!assist || view) && (r.error || r.warning))) && (
         <div role="status" className="pc-error">
@@ -184,13 +189,28 @@ export function TaskCard({
       )}
       {view && (
         <div className="pc-details">
-          <strong>{r.request.goal}</strong>
-          <div className="pc-sub">
-            {extend ? label : names[r.step]}
-            {r.round ? " · раунд " + r.round : ""} ·{" "}
-            {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
-            {r.pending?.submitted ? " · отчёт получен, ждём конца хода" : ""}
-          </div>
+          {expanded ? (
+            <>
+              <div className="pc-board-meta">
+                <span>
+                  {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+                  {r.round ? " · раунд " + r.round : ""}
+                </span>
+                <Progress run={r} />
+              </div>
+              {r.pending?.submitted && <span className="pc-sub">Отчёт получен, ждём конца хода</span>}
+            </>
+          ) : (
+            <>
+              <strong>{r.request.goal}</strong>
+              <div className="pc-sub">
+                {extend ? label : names[r.step]}
+                {r.round ? " · раунд " + r.round : ""} ·{" "}
+                {r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline"}
+                {r.pending?.submitted ? " · отчёт получен, ждём конца хода" : ""}
+              </div>
+            </>
+          )}
           {r.issue && (
             <Question
               key={r.issue.question}
@@ -268,7 +288,16 @@ export function TaskCard({
               disabled={busy}
             />
           )}
-          {view === "detail" && <History run={r} />}
+          {view === "detail" &&
+            (expanded ? (
+              <details className="pc-evidence">
+                <summary>Цель, критерии и история</summary>
+                <p>{r.request.goal}</p>
+                <History run={r} />
+              </details>
+            ) : (
+              <History run={r} />
+            ))}
           <div className="pc-flex pc-nav">
             {Object.entries({
               Координатор: r.coordinator !== r.author ? r.coordinator : undefined,

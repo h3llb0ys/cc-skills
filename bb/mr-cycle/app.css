@@ -492,3 +492,14 @@
 .cb-board .pc label { display:grid;gap:4px;font-size:12px }
 .cb-inside .pc-card,.cb-add .pc-launch { border:0;background:none;padding:0;box-shadow:none }
 .cb-board .pc-fields { flex-wrap:wrap }
+.cb-inside .pc-row { padding:0; height:auto }
+.cb-inside .pc-primary { background:var(--cb-green)!important; color:var(--background)!important }
+.pc-board-step { flex:1; white-space:normal; font-size:13px }
+.cb-inside .pc-details { border:0;padding:0;overflow:visible;max-height:none;min-width:0 }
+.pc-board-meta { color:var(--muted-foreground);font-size:11.5px;display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px }
+.pc-board-meta .pc-progress { display:contents }
+.pc-board-meta .pc-progress span { grid-column:1/-1;display:flex;width:100%;margin-bottom:5px }
+.pc-evidence { border-top:1px solid var(--border);padding-top:8px }
+.pc-evidence>summary { color:var(--muted-foreground);cursor:pointer }
+.cb-inside .pc-nav { border-top:1px solid var(--border);margin-top:4px;padding-top:6px;gap:4px }
+.cb-inside .pc-nav button { padding:4px;color:var(--muted-foreground) }

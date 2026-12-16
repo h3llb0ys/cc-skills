@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { fireEvent } from "@testing-library/react";
 import { begin, card, launchSchema, profileSchema } from "./pipeline";
@@ -21,8 +21,9 @@ it("registers the plugin app and mounts the empty task board using BB's app runt
   );
   try {
     await slot.findByText("Нет открытых задач");
-    fireEvent.click(slot.getByLabelText("Другие фильтры"));
-    expect(slot.getByText("Очередь ревью").textContent).toContain("0");
+    expect(slot.queryByText("Очередь ревью")).toBeNull();
+    slot.getByText("Запуски");
+    slot.getByLabelText("История запусков · 0");
   } finally {
     slot.lifecycle.unmount();
   }
@@ -53,7 +54,7 @@ it("loads evidence from BB only when a task's details are opened", async () => {
     },
   );
   try {
-    const row = await slot.findByText("Код и юнит-тесты 1/12");
+    const row = await slot.findByText("Код 1/12");
     expect(slot.inspection.rpcCalls.some((call) => call.method === "history")).toBe(false);
     fireEvent.click(row);
     await slot.findByText("unit evidence");
@@ -61,4 +62,34 @@ it("loads evidence from BB only when a task's details are opened", async () => {
   } finally {
     slot.lifecycle.unmount();
   }
+});
+
+it("exposes one Tasks submenu, routes each mode and never pins a known run again", async () => {
+  const app = await loadPluginApp(() => import("./app"));
+  expect(app.threadActions).toHaveLength(1);
+  const action = app.threadActions[0];
+  const call = vi.fn();
+  const toPluginPanel = vi.fn();
+  const menu = (rows: unknown[]) =>
+    action.item({
+      thread: { id: "thr_a", projectId: "proj" },
+      data: { rows, project: "proj", rpc: { call }, solo: { canFocus: () => true } },
+      navigate: { toPluginPanel },
+    } as unknown as Parameters<typeof action.item>[0])!;
+  const choose = (item: ReturnType<typeof menu>, value: string) =>
+    item.run({ value, requestRename: vi.fn() });
+  const fresh = menu([]);
+  expect(fresh.choices?.items.map((i) => i.id)).toEqual(["board", "add", "task", "cycle"]);
+  await choose(fresh, "task");
+  expect(toPluginPanel).toHaveBeenLastCalledWith("pipeline", { subPath: "task/thr_a" });
+  await choose(fresh, "cycle");
+  expect(toPluginPanel).toHaveBeenLastCalledWith("pipeline", { subPath: "cycle/thr_a" });
+  const bound = menu([{ ids: ["thr_a"], temporary: false, run: { id: "run1" } }]);
+  expect(bound.choices?.items.map((i) => i.id)).toEqual(["board", "run/run1", "solo"]);
+  await choose(bound, "run/run1");
+  expect(toPluginPanel).toHaveBeenLastCalledWith("pipeline", { subPath: "run/run1" });
+  await choose(bound, "board");
+  expect(call).not.toHaveBeenCalled();
+  await choose(fresh, "board");
+  expect(call).toHaveBeenCalledWith("pin", { action: "pin", threadId: "thr_a" });
 });

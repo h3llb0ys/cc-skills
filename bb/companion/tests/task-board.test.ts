@@ -286,6 +286,11 @@ test("attention rows appear once before projects and keep project order when fil
       ["web", [b]],
     ],
   );
+  assert.deepEqual([...taskSections([a, b, c], true, row => row === c)], [
+    ["/favorites", [c]],
+    ["", [b]],
+    ["api", [a]],
+  ]);
   assert.deepEqual([...taskSections([a], true)], [["api", [a]]]);
   assert.deepEqual([...taskSections([c], true)], [["", [c]]]);
 });

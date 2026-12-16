@@ -48,7 +48,7 @@ export function closeTarget<T extends Executor>(groups: string[][], threads: rea
 export const taskKey = (key: string) => jiraKey.test(key.toUpperCase()) ? key.toUpperCase() : key;
 export const pipelineId = (run: PipelineRun) => "pipeline:" + run.id;
 
-type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "issue" | "error" | "position" | "label"> &
+type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "pending" | "issue" | "error" | "position" | "label"> &
   { paused?: boolean; warning?: string };
 
 export function indexThreads(threads: readonly LiveThread[]) {
@@ -84,7 +84,8 @@ export function activity(threads: LiveThread[], run?: Progress) {
   const failure = live.find(t => t.status === "error" || t.queuedWork === "failed");
   const work = live.find(hasWork);
   const approval = run?.step === "approval";
-  const decision = run?.issue?.question || (approval ? "Согласовать план" : run?.error || run?.warning);
+  const missing = run?.pending?.missingReport && !run.pending.submitted;
+  const decision = run?.issue?.question || (missing ? "Ход завершён без отчёта" : approval ? "Согласовать план" : run?.error || run?.warning);
   const primary = pending[0]?.id || (decision && run?.coordinator) || failure?.id || work?.id || live[0]?.id ||
     run?.author || run?.coordinator;
   const reason = pending[0]?.displayTitle || decision || (failure && "Ошибка · " + failure.displayTitle) || "";
@@ -311,18 +312,20 @@ export function badges(
   return [...ordered.flatMap(group => group.slice(0, 1)), ...ordered.flatMap(group => group.slice(1))];
 }
 
-// Project names are non-empty. The empty key is the board's attention section.
+export const pinnedKey = "/favorites";
 export function taskSections<T extends { task: { project: string }; live: { reason: string } }>(
   rows: T[],
   liftAttention: boolean,
+  favorite?: (row: T) => boolean,
 ) {
-  const sections = new Map<string, T[]>([["", []]]);
+  const sections = new Map<string, T[]>([[pinnedKey, []], ["", []]]);
   for (const row of rows) {
-    const key = liftAttention && row.live.reason ? "" : row.task.project;
+    const key = favorite?.(row) ? pinnedKey : liftAttention && row.live.reason ? "" : row.task.project;
     const group = sections.get(key);
     if (group) group.push(row);
     else sections.set(key, [row]);
   }
+  if (!sections.get(pinnedKey)!.length) sections.delete(pinnedKey);
   if (!sections.get("")!.length) sections.delete("");
   return sections;
 }

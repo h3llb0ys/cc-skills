@@ -6,15 +6,15 @@ import {
   experimental_useRpcKeyedQuery as useRpcKeyedQuery,
   useComposer,
   useRpc,
-  experimental_useRpcQuery,
   type ExperimentalThreadContextCardProps,
   type ExperimentalThreadRowMetadataDataInput,
   type ExperimentalThreadRowMetadataProps,
 } from "@get-bb/plugin-sdk/app";
 
-import { work } from "../shared-ui/tasks/contract";
+import { useLive } from "../shared-ui/tasks/task-hooks";
+import { useTaskSolo } from "../shared-ui/tasks/use-solo";
 import { TaskContext } from "../shared-ui/tasks/task-board";
-import { Board, useBoardBadge } from "./components/board";
+import { Board, useBoardBadge, useFeed } from "./components/board";
 import { Settings } from "./components/settings";
 import { TaskGroup } from "./components/task-group";
 import { TaskCard } from "./components/task-card";
@@ -135,49 +135,51 @@ export default definePluginApp((app) => {
   });
   app.slots.experimental_threadAction({
     id: "board-pin",
-    title: "На доску",
+    title: boardPanel.title,
     group: groups.open,
     icon: PIPELINE_ICON,
     useData: () => {
       const rpc = useRpc<typeof rpcContract>();
-      const pins = experimental_useRpcQuery({ contract: rpcContract, method: "pins", input: null });
-      const tasks = experimental_useRpcQuery({ ...work, method: "tasks_get", input: null });
-      const ids = new Set(pins.data?.map((pin) => pin.threadId));
-      if (!tasks.error && tasks.data) {
-        for (const task of tasks.data.tasks) for (const id of tasks.data.bindings[task.id] ?? []) ids.add(id);
-      }
-      return { rpc, ids };
+      const live = useLive(false, useFeed());
+      const solo = useTaskSolo(live);
+      return { rpc, rows: live.rows, project: live.data?.project, solo };
     },
-    item: ({ thread, data, navigate }) =>
-      thread.archivedAt || thread.isHidden
-        ? null
-        : {
-            label: data.ids.has(thread.id) ? "На доске · открыть" : "На доску",
-            icon: PIPELINE_ICON,
-            run: async () => {
-              if (!data.ids.has(thread.id))
-                await data.rpc.call("pin", { action: "pin", threadId: thread.id });
-              navigate.toPluginPanel("pipeline", { subPath: "thread/" + thread.id });
-            },
-          },
-  });
-  app.slots.experimental_threadAction({
-    id: "add-work",
-    title: "Добавить в Companion",
-    icon: PIPELINE_ICON,
-    group: groups.open,
-    useData: () => {
-      const query = experimental_useRpcQuery({ ...work, method: "tasks_get", input: null });
-      return query.error ? undefined : query.data?.project;
+    item: ({ thread, data, navigate }) => {
+      if (thread.archivedAt || thread.isHidden) return null;
+      const matches = data.rows.filter((row) => row.ids.includes(thread.id));
+      const row = matches.length === 1 ? matches[0] : undefined;
+      const runs = matches.flatMap((row) => (row.run ? [row.run] : []));
+      const items = [{ id: "board", label: matches.length ? "Открыть на доске" : "Добавить на доску" }];
+      if (thread.projectId === data.project && matches.every((r) => r.temporary))
+        items.push({ id: "add", label: "Вести в Companion…" });
+      if (runs.length)
+        for (const run of runs)
+          items.push({
+            id: "run/" + run.id,
+            label: runs.length === 1 ? "К запуску" : "К запуску · " + run.request.key,
+          });
+      else items.push({ id: "task", label: "Task Pipeline…" }, { id: "cycle", label: "MR Cycle…" });
+      if (row && data.solo.canFocus(row))
+        items.push({ id: "solo", label: data.solo.focused === row ? "Выйти из Solo" : "Solo с сабтредами" });
+      return {
+        label: boardPanel.title,
+        icon: PIPELINE_ICON,
+        choices: { items },
+        run: async ({ value }) => {
+          if (!value) return;
+          if (value === "solo" && row) {
+            await data.solo.toggle(row);
+            return;
+          }
+          if (value === "board" && !matches.length)
+            await data.rpc.call("pin", { action: "pin", threadId: thread.id });
+          const subPath = value.startsWith("run/")
+            ? value
+            : (value === "board" ? "thread" : value) + "/" + thread.id;
+          navigate.toPluginPanel(boardPanel.id, { subPath });
+        },
+      };
     },
-    item: ({ data, thread, navigate }) =>
-      thread.archivedAt || thread.isHidden || thread.projectId !== data
-        ? null
-        : {
-            label: "Добавить в Companion",
-            icon: PIPELINE_ICON,
-            run: () => navigate.toPluginPanel("pipeline", { subPath: "add/" + thread.id }),
-          },
   });
   const tasks = {
     id: "work",
@@ -189,20 +191,6 @@ export default definePluginApp((app) => {
   };
   app.slots.experimental_threadContextCardSection(tasks);
   app.slots.settingsSection({ id: "profile", title: "Профиль Companion", component: Settings });
-  app.slots.experimental_threadAction({
-    id: "launch",
-    icon: PIPELINE_ICON,
-    group: groups.open,
-    title: "Запустить MR Cycle / Task Pipeline",
-    item: ({ thread, navigate }) =>
-      thread.archivedAt
-        ? null
-        : {
-            label: "Запустить MR Cycle / Task Pipeline",
-            icon: PIPELINE_ICON,
-            run: () => navigate.toPluginPanel("pipeline", { subPath: "new/" + thread.id }),
-          },
-  });
   app.experimental_icons.register({ name: CYCLE_ICON, component: ChecklistIcon });
   // SDK 0.6.132 requires a title. Newer hosts retain it as legacyTitle.
   const section = {

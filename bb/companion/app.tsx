@@ -6,7 +6,7 @@ import {
   experimental_DetailRow as DetailRow, experimental_InfoSection as InfoSection,
   experimental_THREAD_INFO_SECTION_GROUPS as groups, experimental_useRpcKeyedQuery as useKeyedQuery,
   experimental_THREAD_ACTION_GROUPS as actions, useSettings,
-  useComposer, useRpc, experimental_useSidebarNavigation, useBbNavigate,
+  useComposer, useRpc, experimental_useRpcQuery, useBbNavigate,
 } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 
@@ -149,15 +149,11 @@ function Banner() {
   return scope.kind === "thread" ? <CompanionCard key={scope.threadId} threadId={scope.threadId} /> : null;
 }
 
+// Navigation may be hidden or localized. The pins RPC belongs to the unified board.
+const unified = { pins: { input: z.null(), output: z.array(z.unknown()) } } as const;
 function useFallback() {
-  const { items } = experimental_useSidebarNavigation();
-  return !items.some(
-    item =>
-      item.id === "mr-cycle/" + boardPanel.id &&
-      item.label === boardPanel.title &&
-      !item.isLoading &&
-      !item.isDisabled,
-  );
+  const board = experimental_useRpcQuery({ contract: unified, pluginId: "mr-cycle", method: "pins", input: null });
+  return !!board.error;
 }
 
 function WorkContext({ threadId }: { threadId: string }) {
@@ -174,36 +170,25 @@ export default definePluginApp(app => {
   app.slots.settingsSection({ id: "work", title: "Задачи", component: BoardShortcut });
   app.slots.experimental_threadAction({
     id: "work-board",
-    title: "Задачи Companion",
-    group: actions.open,
-    icon: "companion/task-chat",
-    useData: useFallback,
-    item: ({ data, navigate }) =>
-      data
-        ? {
-            label: "Задачи Companion",
-            icon: "companion/task-chat",
-            run: () => navigate.toPluginPanel("tasks"),
-          }
-        : null,
-  });
-  app.slots.experimental_threadAction({
-    id: "add-task",
-    title: "Добавить в Companion",
+    title: boardPanel.title,
     icon: "companion/task-chat",
     group: actions.open,
     useData: () => {
       const project = useSettings().values?.project;
-      return useFallback() ? project : undefined;
+      return { fallback: useFallback(), project };
     },
-    item: ({ data, thread, navigate }) =>
-      thread.archivedAt || thread.isHidden || thread.projectId !== data
-        ? null
-        : {
-            label: "Добавить в Companion",
-            icon: "companion/task-chat",
-            run: () => navigate.toPluginPanel("tasks", { subPath: "add/" + thread.id }),
-          },
+    item: ({ data, thread, navigate }) => {
+      if (!data.fallback) return null;
+      const items = [{ id: "open", label: "Открыть доску" }];
+      if (!thread.archivedAt && !thread.isHidden && thread.projectId === data.project)
+        items.push({ id: "add", label: "Вести в Companion…" });
+      return {
+        label: boardPanel.title,
+        icon: "companion/task-chat",
+        choices: { items },
+        run: ({ value }) => navigate.toPluginPanel("tasks", value === "add" ? { subPath: "add/" + thread.id } : undefined),
+      };
+    },
   });
   app.slots.navPanel({
     id: "tasks",

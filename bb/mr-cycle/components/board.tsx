@@ -246,7 +246,7 @@ export function Launch({
 function Editor(props: EditorProps & { profile?: Profile }) {
   const { profile, threadId, row, work } = props;
   const [choice, setMode] = useState<string>();
-  const mode = choice ?? (threadId ? (profile?.mode ?? "task") : "thread");
+  const mode = choice ?? props.mode ?? (threadId ? (profile?.mode ?? "task") : "thread");
   return (
     <div className="pc pc-stack">
       <div className="cb-modes">
@@ -282,7 +282,7 @@ function Editor(props: EditorProps & { profile?: Profile }) {
   );
 }
 
-function useFeed() {
+export function useFeed() {
   const config = { contract: rpcContract, input: null };
   const query = experimental_useRpcQuery({ ...config, method: "runs" });
   const pins = experimental_useRpcQuery({ ...config, method: "pins" });
@@ -330,9 +330,14 @@ export function Board({ subPath }: { subPath: string }) {
       );
     },
     error: feed.error || profile.error?.message,
+    change: (id, action) => rpc.call("change", { id, action }),
     remove: (threadId) => rpc.call("pin", { action: "remove", threadId }),
     editor: (props) => (
-      <Editor key={JSON.stringify([props.row?.task.id, props.threadId])} {...props} profile={profile.data} />
+      <Editor
+        key={JSON.stringify([props.row?.task.id, props.threadId, props.mode])}
+        {...props}
+        profile={profile.data}
+      />
     ),
     card: (id) => {
       const run = runs.find((r) => r.id === id);

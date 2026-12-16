@@ -7,6 +7,7 @@ import type { BoardData } from "./task-contract";
 export const boardPanel = { id: "pipeline", title: "Задачи" } as const;
 
 export type EditorProps = {
+  mode?: "task" | "cycle";
   threadId?: string;
   row?: Row;
   work?: BoardData;
@@ -21,6 +22,7 @@ export type BoardTools = Feed & {
   history(query: string): ReactNode;
   historyCount: number;
   queue: Map<string, string>;
+  change(id: string, action: "pause" | "resume"): Promise<unknown>;
   remove(id: string): Promise<unknown>;
   error?: string;
 };

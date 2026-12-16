@@ -27,6 +27,9 @@ export const pipelineRun = z.object({
   issue: z.object({ question: text }).optional(),
   error: text.optional(),
   warning: text.optional(),
+  pending: z.object({ submitted: z.boolean(), missingReport: z.boolean().optional() }).optional(),
+  afterAnswer: text.optional(),
+  needsRepeat: z.boolean().optional(),
   continuable: z.boolean().optional(),
   boardOrigin: z.union([z.object({ scope: text, taskId: text }), z.object({ threadId: text })]).optional(),
 });

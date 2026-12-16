@@ -14,6 +14,20 @@ export type Entry = Binding & {
   conflict?: string;
 };
 
+// A pin or a run can become part of a registered task while the board is open.
+export function rowKeys(row: Entry) {
+  return [
+    row.task.id,
+    row.run && pipelineId(row.run),
+    row.last && pipelineId(row.last),
+    row.pin && "thread:" + row.pin.threadId,
+  ];
+}
+
+export function rowAt<T extends Entry>(rows: T[], id?: string) {
+  if (id) return rows.find(row => rowKeys(row).includes(id));
+}
+
 // Only links recorded before this pass count as evidence. A coordinator can run unrelated tasks.
 function match(rows: Entry[], scope: string | undefined, run: PipelineRun, participants: string[]) {
   const origin = run.boardOrigin;

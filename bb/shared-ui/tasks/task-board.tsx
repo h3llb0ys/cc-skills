@@ -5,7 +5,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Focus,
-  ListFilter,
+  History,
   Settings2,
   MessageSquareCheck,
   MessageSquareText,
@@ -17,7 +17,6 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   experimental_useRpcMutation as useMutation,
-  experimental_useRpcQuery as useQuery,
   experimental_copyToClipboard,
   useBbNavigate,
   useSidebarSplitLayout,
@@ -25,7 +24,10 @@ import {
 import { work } from "./contract";
 import { sources } from "./task-integrations";
 import { useBoard, useLive, type BoardModel, type Row } from "./task-hooks";
-import { pipelineId, soloRoots, taskSections } from "./task-board-model";
+import { rowAt } from "./board-feed";
+import { useTaskSolo } from "./use-solo";
+import { useFavorites } from "./preferences";
+import { pinnedKey, taskSections } from "./task-board-model";
 import type { BoardData, CloseRequest } from "./task-contract";
 import { ToolButton } from "./tool-button";
 import { boardPanel, type BoardTools } from "./board-tools";
@@ -116,8 +118,11 @@ function Board({
   const panel = tools ? boardPanel.id : "tasks";
   const [detail, setDetail] = useState<Detail>("task");
   const [editor, edit] = useState(false);
-  const launchThread = tools && subPath.startsWith("new/") ? subPath.slice(4) : "";
-  const { threads, rows, sidebar } = model;
+  const launch = tools && /^(new|task|cycle)\/(thr_[^/]+)$/.exec(subPath);
+  const launchThread = launch?.[2] ?? "";
+  const mode = launch?.[1];
+  const { rows } = model;
+  const { favorite, toggleFavorite } = useFavorites(scope);
   const nav = useBbNavigate();
   const getPreview = useMutation({ ...work, method: "tasks_preview" });
   const close = useMutation({ ...work, method: "tasks_close" });
@@ -126,8 +131,6 @@ function Board({
   const list = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<View>(() => views.get(viewKey) ?? { filter: 0, query: "", collapsed: [] });
-  const [showMore, setMore] = useState(false);
-  const more = showMore || view.filter >= 3;
   const update = (patch: Partial<View>) => setView(prev => ({ ...prev, ...patch }));
   const [searching, setSearching] = useState(!!view.query);
   const [selected, select] = useState<string[]>([]);
@@ -160,34 +163,12 @@ function Board({
     list.current?.querySelector(".cb-actions-menu")?.scrollIntoView({ block: "nearest" });
     if (menu === "solo") list.current?.querySelector<HTMLButtonElement>(".cb-solo-picker button")?.focus();
   }, [menu]);
-  const soloOpts = { pluginId: "sidebar-solo", contract: sources };
-  const solo = useQuery({ ...soloOpts, method: "getState", input: null });
-  const focus = useMutation({ ...soloOpts, method: "setSolo" });
-  const exit = useMutation({ ...soloOpts, method: "stopSolo" });
+  const { available: soloAvailable, focused, taskOwner, canFocus, toggle: focus, stop } = useTaskSolo(model);
   const openFolder = useMutation({ pluginId: "open-in-workspace", contract: sources, method: "open" });
-  const owner = solo.data?.treeOwner;
-  // Keep the inspector and Solo on the same row when a pin or launch gains a Work id.
-  function rowAt(id?: string) {
-    if (!id) return;
-    return rows.find(
-      r =>
-        r.task.id === id ||
-        (r.run && pipelineId(r.run) === id) ||
-        (r.last && pipelineId(r.last) === id) ||
-        (r.pin && "thread:" + r.pin.threadId === id),
-    );
-  }
-  const expanded = rowAt(view.expanded);
-  const taskOwner = owner?.startsWith(scope + "/") ? owner : undefined;
-  const focused = rowAt(taskOwner?.slice(scope.length + 1));
+  const expanded = rowAt(rows, view.expanded);
   const soloLabel = focused?.temporary
     ? focused.task.key || focused.task.title
     : (focused?.task.id ?? taskOwner?.slice(scope.length + 1));
-  const soloAvailable = solo.data?.treeOwner !== undefined && (!solo.data.active || !!taskOwner);
-  const focusable = new Map(
-    soloAvailable ? soloRoots([...new Set(rows.flatMap(r => r.ids))], threads).map(t => [t.id, t]) : [],
-  );
-  const canFocus = (row: Row) => row.ids.some(id => focusable.has(id));
   const soloOptions = menu === "solo" ? rows.filter(canFocus) : [];
   const history = !!tools && view.filter === 5;
   const attention = rows.filter(r => r.live.reason);
@@ -208,18 +189,12 @@ function Board({
   const threadId = target.startsWith("thread/") ? target.slice(7) : "";
   const fromRun = target.startsWith("run/");
   const peek = threadId
-    ? (rowAt("thread:" + threadId) ?? rows.find(r => r.ids.includes(threadId)))
+    ? (rowAt(rows, "thread:" + threadId) ?? rows.find(r => r.ids.includes(threadId)))
     : fromRun
-      ? rowAt("pipeline:" + target.slice(4))
+      ? rowAt(rows, "pipeline:" + target.slice(4))
       : target.startsWith(scope + "/")
-        ? rowAt(target.slice(scope.length + 1))
+        ? rowAt(rows, target.slice(scope.length + 1))
         : undefined;
-  useEffect(() => {
-    if (!peek) return;
-    setDetail(fromRun ? "run" : "task");
-    setSearching(false);
-    update({ filter: 0, query: "", collapsed: [], expanded: peek.task.id });
-  }, [target, !!peek]);
   useLayoutEffect(() => {
     if (expanded && expanded.task.id !== view.expanded)
       update({
@@ -231,12 +206,21 @@ function Board({
   const running = rows.filter(r => r.run);
   const byRun = new Map(running.map(r => [r.run!.id, r]));
   const queue = Array.from(tools?.queue.keys() ?? []).flatMap(id => byRun.get(id) ?? []);
-  const lists = [rows, attention, rows.filter(r => r.ready), running, queue, []];
-  const visible = lists[view.filter].filter(r => r.search.includes(query));
+  const lists = [rows, attention, rows.filter(r => r.ready), running, queue];
+  useEffect(() => {
+    if (view.filter === 4 && !queue.length) update({ filter: 3 });
+  }, [view.filter, queue.length]);
+  useEffect(() => {
+    if (!peek) return;
+    setDetail(fromRun ? "run" : "task");
+    setSearching(false);
+    update({ filter: 0, query: "", collapsed: [], expanded: peek.task.id });
+  }, [target, !!peek]);
+  const visible = (lists[view.filter] ?? []).filter(r => r.search.includes(query));
   const sections =
     view.filter === 4 && visible.length
       ? new Map([["Очередь ревью", visible]])
-      : taskSections(visible, !view.filter && !query);
+      : taskSections(visible, !view.filter && !query, view.filter === 0 ? favorite : undefined);
   function show(row: Row, mode: Detail) {
     hideAdd();
     const id = row.task.id;
@@ -262,9 +246,16 @@ function Board({
     const hidden = view.collapsed.filter(p => !foldable.includes(p));
     update({ collapsed: expandAll ? hidden : hidden.concat(foldable) });
   }
-  const candidates = [...sections].flatMap(([key, group]) =>
-    collapsed(key) ? [] : group.filter(r => !r.blocked && !data.closing.includes(r.task.id)),
-  );
+  const ordered = [...sections].flatMap(([key, group]) => (collapsed(key) ? [] : group));
+  const candidates = ordered.filter(r => !r.blocked && !data.closing.includes(r.task.id));
+  const cursor = expanded ? ordered.indexOf(expanded) : -1;
+  function step(delta: number) {
+    const next = ordered[cursor + delta];
+    if (!next || cursor < 0) return;
+    setDetail(next.run || next.last ? "run" : "task");
+    update({ expanded: next.task.id });
+    list.current?.focus({ preventScroll: true });
+  }
   const chosen = candidates.filter(r => selected.includes(r.task.id));
   const waiting = attention.find(r => r.live.primary !== recent);
   const canAdvance = recent && !attention.some(r => r.live.primary === recent) && waiting;
@@ -319,30 +310,7 @@ function Board({
   const folder = (threadId: string) => void act(() => openFolder.mutate({ threadId, application: "finder" }));
   function soloTask(row: Row) {
     setMenu(undefined);
-    void act(async () => {
-      if (focused === row && taskOwner) return exit.mutate({ treeOwner: taskOwner });
-      if (solo.data?.treeOwner === undefined) throw Error("Нужен Sidebar Solo с поддержкой дерева задач");
-      const eligibleRoots = row.ids.flatMap(id => focusable.get(id) ?? []);
-      if (!eligibleRoots.length)
-        throw Error("Нет доступных тредов для Solo. Закреплённые треды всегда видны.");
-      const groups = eligibleRoots.flatMap(({ root: thread }) => {
-        const mode = solo.data?.organizationMode;
-        if (mode === "project")
-          return [
-            sidebar.projects.find(p => p.id === thread.projectId)?.isPersonal
-              ? "threads"
-              : "project:" + thread.projectId,
-          ];
-        if (mode === "machine") return ["machine:" + (thread.host?.id || "no-machine")];
-        return [thread.sectionId ? "section:" + thread.sectionId : "threads"];
-      });
-      return focus.mutate({
-        treeOwner: scope + "/" + row.task.id,
-        ...(taskOwner ? { previousTreeOwner: taskOwner } : {}),
-        threadIds: eligibleRoots.map(t => t.id),
-        keepGroups: [...new Set(groups)],
-      });
-    });
+    void act(() => focus(row));
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
@@ -409,7 +377,9 @@ function Board({
     tools,
     detail,
     register,
-    launch: (threadId: string) => nav.toPluginPanel(panel, { subPath: "new/" + threadId }),
+    previous: cursor > 0 ? () => step(-1) : undefined,
+    next: cursor >= 0 && cursor < ordered.length - 1 ? () => step(1) : undefined,
+    change: (id: string, action: "pause" | "resume") => void act(() => tools!.change(id, action)),
     remove: (thread: string) => void act(() => tools!.remove(thread)),
     done,
     menu,
@@ -433,6 +403,25 @@ function Board({
       className={"cb-board" + (chosen.length ? " selecting" : "")}
       tabIndex={0}
       onScroll={remember}
+      onKeyDown={e => {
+        if (
+          cursor < 0 ||
+          e.altKey ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.shiftKey ||
+          e.defaultPrevented ||
+          !e.currentTarget.contains(e.target as Node) ||
+          (e.target as Element).closest(
+            "dialog,input,textarea,select,summary,[contenteditable=true],.cb-popup,.pc-launch",
+          )
+        )
+          return;
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          step(e.key === "ArrowDown" ? 1 : -1);
+        }
+      }}
       onClick={e => {
         // Native thread submenus render in a portal but bubble through this React tree.
         if (!e.currentTarget.contains(e.target as Node)) return;
@@ -469,11 +458,7 @@ function Board({
               aria-pressed={!!taskOwner}
               aria-expanded={menu === "solo"}
               disabled={busy}
-              onClick={() =>
-                taskOwner
-                  ? void act(() => exit.mutate({ treeOwner: taskOwner }))
-                  : setMenu(menu === "solo" ? undefined : "solo")
-              }
+              onClick={() => (taskOwner ? void act(stop) : setMenu(menu === "solo" ? undefined : "solo"))}
             />
           )}
           <ToolButton
@@ -528,6 +513,7 @@ function Board({
         {tools && editor && (
           <aside className="cb-add">
             {tools.editor({
+              mode: mode === "task" || mode === "cycle" ? mode : undefined,
               threadId: launchThread || undefined,
               row: selectedRow,
               work: model.data,
@@ -575,30 +561,25 @@ function Board({
             </div>
           )}
           <nav>
-            {tabs.slice(0, more ? (tools ? 6 : 4) : 3).map((tab, i) => (
-              <button key={tab} aria-pressed={view.filter === i} onClick={() => update({ filter: i })}>
-                {tab}
-                <small>{i === 5 ? tools?.historyCount : lists[i].length}</small>
+            {[0, 1, 3, 2, ...(tools && queue.length ? [4] : [])].map(i => (
+              <button key={i} aria-pressed={view.filter === i} onClick={() => update({ filter: i })}>
+                {tabs[i]}
+                <small>{lists[i].length}</small>
               </button>
             ))}
-            <ToolButton
-              label="Другие фильтры"
-              icon={ListFilter}
-              aria-expanded={more}
-              onClick={() => {
-                if (view.filter >= 3) update({ filter: 0 });
-                setMore(!more);
-              }}
-            />
+            {tools && (
+              <ToolButton
+                icon={History}
+                label={"История запусков · " + tools.historyCount}
+                aria-pressed={history}
+                onClick={() => update({ filter: history ? 0 : 5 })}
+              />
+            )}
           </nav>
           {taskOwner && (
             <div className="cb-notice focus">
               <Focus size={15} /> Solo · {soloLabel}
-              <ToolButton
-                icon={X}
-                label="Снять фокус"
-                onClick={() => void act(() => exit.mutate({ treeOwner: taskOwner }))}
-              />
+              <ToolButton icon={X} label="Снять фокус" onClick={() => void act(stop)} />
             </div>
           )}
           {subPath && !fromThread && !launchThread && (
@@ -666,7 +647,7 @@ function Board({
                 onClick={() => update({ collapsed: toggle(view.collapsed, key) })}
               >
                 {collapsed(key) ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                {key || "Ждут тебя"}
+                {key === pinnedKey ? "Закреплено" : key || "Ждут тебя"}
                 <small className={!key && fresh ? "fresh" : ""}>{group.length}</small>
                 {!key && fresh && "Есть новый вопрос"}
               </button>
@@ -678,16 +659,16 @@ function Board({
                       key={id}
                       {...actions}
                       row={row}
-                      lifted={!key}
+                      favorite={favorite(row)}
+                      toggleFavorite={() => toggleFavorite(row)}
+                      lifted={!key || key === pinnedKey}
                       selected={chosen.includes(row)}
                       expanded={row === expanded}
                       closing={data.closing.includes(id)}
-                      current={
-                        peek === row || !!layout?.panes.some(p => row.related.some(x => x.id === p.threadId))
-                      }
+                      current={!!layout?.panes.some(p => row.related.some(x => x.id === p.threadId))}
                       parentVisible={group.some(r => r.task.id === parent)}
                       focused={focused === row}
-                      solo={focused === row || canFocus(row) ? () => soloTask(row) : undefined}
+                      solo={canFocus(row) ? () => soloTask(row) : undefined}
                       toggleSelected={() => select(toggle(selected, id))}
                       queueLabel={view.filter === 4 && row.run ? tools?.queue.get(row.run.id) : undefined}
                       expand={(mode = "task") => show(row, mode)}
