@@ -1,10 +1,18 @@
-import { sources } from "../shared-ui/tasks/task-integrations";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 import { pinInput, pinSchema, pinsTag } from "./board-pins";
 import { boardOrigin, cardSchema, commandSchema, launchSchema, profileSchema, runSchema } from "./pipeline";
 import { cycleSchema } from "./model";
+
+// BB reloads local server entries inside the plugin directory. Keep the wire schema local.
+const issue = z.object({
+  key: z.string(),
+  url: z.string(),
+  summary: z.string().optional(),
+  workflowStatus: z.object({ id: z.string(), name: z.string(), category: z.string().optional() }).optional(),
+});
+export const jiraLinks = z.record(z.string(), z.array(issue));
 
 export const cycleTag = (threadId: string) => `cycle:${threadId}`;
 
@@ -17,7 +25,7 @@ const rowStatusSchema = runSchema
 export type RowStatus = z.infer<typeof rowStatusSchema>;
 
 export const rpcContract = defineRpcContract({
-  board_jira: sources.board_jira,
+  board_jira: { input: z.object({ ids: z.array(z.string()) }), output: jiraLinks.nullable() },
   pins: { input: z.null(), output: z.array(pinSchema), tags: () => [pinsTag] },
   pin: { input: pinInput, output: z.string() },
   runs: { input: z.null(), output: z.array(cardSchema), tags: () => [boardTag] },

@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { rpcContract } from "./contract";
+import { sources } from "../shared-ui/tasks/task-integrations";
 import { begin, profileSchema, launchSchema, cardSchema, runSchema } from "./pipeline";
 
 it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle event and CLI", async () => {
@@ -191,5 +193,25 @@ it("batches all Jira links including threads beyond the first 200", async () => 
     expect(await load()).toBeNull();
   } finally {
     await harness.lifecycle.dispose();
+  }
+});
+
+it("keeps the local Jira RPC compatible with the shared board client", () => {
+  const links = {
+    thr_author: [
+      {
+        key: "DEV-1",
+        url: "https://jira.example/browse/DEV-1",
+        summary: "Review",
+        workflowStatus: { id: "1", name: "Ready", category: "done" },
+      },
+    ],
+  };
+  const server = rpcContract.board_jira;
+  const client = sources.board_jira;
+  const request = { ids: ["thr_author"] };
+  expect(server.input.parse(client.input.parse(request))).toEqual(request);
+  for (const result of [links, null]) {
+    expect(client.output.parse(server.output.parse(result))).toEqual(result);
   }
 });
