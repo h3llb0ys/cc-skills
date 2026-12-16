@@ -54,12 +54,69 @@ it("expands the compact task row and approves exactly the displayed plan", async
     expect.objectContaining({ id: "one", action: "approve", revision: data.revision }),
   );
 });
+
+it.each(["author", "coordinator"])("shows full task progress for the %s", (role) => {
+  const task = card(run());
+  task.profile.mode = "task";
+  task.pending = { submitted: false };
+  const row = () => role === "author" ? <TaskCard run={task} /> : <TaskGroup runs={[task]} />;
+  const view = render(row());
+  screen.getByText("Код и юнит-тесты", { selector: ".pc-label" });
+  const bar = screen.getByText("Этап 6/19");
+  expect(bar.hasAttribute("data-waiting")).toBe(true);
+  expect(bar.querySelectorAll("[data-state=done]")).toHaveLength(5);
+  expect(bar.querySelector("[data-state=current]")?.getAttribute("title")).toContain("Код и юнит-тесты");
+  expect(bar.querySelectorAll("i")).toHaveLength(19);
+  task.paused = true;
+  view.rerender(row());
+  expect(screen.getByText("Этап 6/19").hasAttribute("data-waiting")).toBe(false);
+});
+
+it.each([
+  ["research", 2, "Исследование готово"],
+  ["spec", 3, "Спецификация готова"],
+  ["plan", 4, "План готов"],
+  ["local", 19, "Локально готово"],
+] as const)("distinguishes the last stage of %s from completion", (stop, total, label) => {
+  const task = card(run());
+  task.profile = { mode: "task", stop };
+  task.step = stop === "local" ? "accept" : stop;
+  if (stop === "spec") {
+    task.kind = "review";
+    task.round = 2;
+  }
+  const view = render(<TaskCard run={task} />);
+  if (stop === "spec") screen.getByText("Спецификация · раунд 2");
+  const bar = screen.getByText(`Этап ${total}/${total}`);
+  expect(bar.querySelectorAll("[data-state=done]")).toHaveLength(total - 1);
+  view.rerender(<TaskCard run={{ ...task, step: "done", paused: true, kind: "work", round: 0 }} />);
+  const done = screen.getByText(`${total}/${total}`);
+  expect(done.querySelectorAll("[data-state=done]")).toHaveLength(total);
+  expect(done.querySelector("[data-state=current]")).toBeNull();
+  screen.getByText(label, { selector: ".pc-label" });
+});
+
+it("moves forwards and back through individual code stages and never counts a stop as success", () => {
+  const data = run();
+  const view = render(<TaskCard run={card(data)} />);
+  screen.getByText("Этап 1/12");
+  for (const [step, current] of [["7.1", 8], ["7.2", 9], ["7.3", 10], ["9", 12], ["7.1", 8]] as const) {
+    data.step = step;
+    view.rerender(<TaskCard run={card(data)} />);
+    screen.getByText(`Этап ${current}/12`);
+    expect(view.container.querySelectorAll(".pc-progress [data-state=done]")).toHaveLength(current - 1);
+  }
+  data.stopped = true;
+  view.rerender(<TaskCard run={card(data)} />);
+  expect(view.container.querySelector(".pc-progress")).toBeNull();
+});
+
 it("allows a question alongside progress, a direct answer, then pause", async () => {
   const data = run();
   data.step = "7.2";
   data.issue = { question: "Which?", blocked: "contract", independent: "storage" };
   render(<TaskCard run={card(data)} />);
-  screen.getByText("7/9");
+  screen.getByText("Этап 9/12");
   fireEvent.click(screen.getByTitle("Which?"));
   fireEvent.change(screen.getByPlaceholderText("Решение по вопросу"), { target: { value: "use A" } });
   fireEvent.click(screen.getByText("Ответить"));

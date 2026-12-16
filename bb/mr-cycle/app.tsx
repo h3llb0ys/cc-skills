@@ -15,7 +15,7 @@ import { Settings } from "./components/settings";
 import { TaskGroup } from "./components/task-group";
 import { TaskCard } from "./components/task-card";
 import "./app.css";
-import { rpcContract } from "./contract";
+import { rpcContract, type RowStatus } from "./contract";
 import { caption, CycleView, heading, ProgressRing } from "./components/cycle-view";
 import { names, type Run } from "./pipeline";
 import { ChecklistIcon, CYCLE_ICON, PIPELINE_ICON } from "./components/icons";
@@ -87,28 +87,25 @@ function ComposerBanner() {
   return scope.kind === "thread" ? <ThreadBanner key={scope.threadId} threadId={scope.threadId} /> : null;
 }
 
-type RowData = {
-  cycles: Cycles;
-  managed: Record<string, Pick<Run, "step" | "updated" | "paused" | "kind"> | null>;
-};
-function useRowCycles({ threads }: ExperimentalThreadRowMetadataDataInput): RowData {
+type RowData = ReturnType<typeof useRowCycles>;
+function useRowCycles({ threads }: ExperimentalThreadRowMetadataDataInput) {
   const keys = threads.map((thread) => thread.id);
   return {
     cycles: useCycles(keys),
-    managed: useRpcKeyedQuery({ contract: rpcContract, method: "row_status", keys }).data ?? {},
+    managed: useRpcKeyedQuery({ contract: rpcContract, method: "row_status", keys }).data,
   };
 }
 
-function badge({ paused, step, kind }: NonNullable<RowData["managed"][string]>) {
-  if (paused) return "Пауза";
+function badge({ paused, step, kind, position }: RowStatus) {
   if (step === "done") return "✓";
+  if (paused) return "Пауза";
   if (kind === "review") return "Ревью";
-  return /^\d/.test(step) ? Math.floor(Number(step)) + "/9" : names[step];
+  return /^\d/.test(step) && position ? position : names[step];
 }
 
 function RowBadge({ thread, data }: ExperimentalThreadRowMetadataProps<RowData>) {
   const cycle = data.cycles[thread.id];
-  const run = currentRun(data.managed[thread.id], cycle);
+  const run = currentRun(data.managed?.[thread.id], cycle);
   if (run) return <span className="text-[11px] text-muted-foreground">{badge(run)}</span>;
   if (cycle == null || cycle.dismissed) return null;
   const { done, total, complete } = progress(cycle);

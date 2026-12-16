@@ -9,6 +9,11 @@ export const cycleTag = (threadId: string) => `cycle:${threadId}`;
 // Shared by server.ts and app.tsx: the frontend needs the runtime contract for keyed reads.
 export const historyTag = (id: string) => "history:" + id;
 export const boardTag = "pipeline";
+const rowStatusSchema = runSchema
+  .pick({ step: true, updated: true, paused: true, kind: true })
+  .extend({ position: z.string().optional() });
+export type RowStatus = z.infer<typeof rowStatusSchema>;
+
 export const rpcContract = defineRpcContract({
   runs: { input: z.null(), output: z.array(cardSchema), tags: () => [boardTag] },
   history: {
@@ -18,10 +23,7 @@ export const rpcContract = defineRpcContract({
   },
   row_status: {
     input: z.object({ keys: z.array(z.string()).max(2000) }),
-    output: z.record(
-      z.string(),
-      runSchema.pick({ step: true, updated: true, paused: true, kind: true }).nullable(),
-    ),
+    output: z.record(z.string(), rowStatusSchema.nullable()),
     keyTags: () => [boardTag],
   },
   by_coordinator: {

@@ -252,6 +252,19 @@ export const cardSchema = runSchema
     lastSummary: z.string().optional(),
   });
 export type Card = z.infer<typeof cardSchema>;
+
+// Step IDs are protocol names. The visible ordinal follows the selected route, including repeats.
+export function stageProgress({ profile, step }: Pick<Card, "profile" | "step">) {
+  const cycle = profile.mode === "cycle";
+  const first = cycle ? "0" : "setup";
+  const last = cycle ? "9" : profile.stop === "local" ? "accept" : profile.stop;
+  const route = steps.slice(steps.indexOf(first), steps.indexOf(last) + 1);
+  const index = step === "done" ? route.length : route.indexOf(step);
+  if (index < 0) return null;
+  const current = Math.min(index + 1, route.length);
+  return { route, index, current, position: `${current}/${route.length}` };
+}
+
 export function card(r: Run): Card {
   return jsonData(
     cardSchema.parse({

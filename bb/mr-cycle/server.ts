@@ -2,7 +2,7 @@ import { once } from "node:events";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
-import { card, isActive, nextStops, jsonData, reportSchema, type Card, type Run } from "./pipeline";
+import { card, isActive, nextStops, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
 import { runner } from "./runner";
 import { rpcContract } from "./contract";
 import { metadataStore } from "./store";
@@ -39,7 +39,10 @@ export default async function plugin(bb: BbPluginApi) {
       }),
     by_author: ({ keys }) => byAuthor(keys, card),
     row_status: ({ keys }) =>
-      byAuthor(keys, ({ step, updated, paused, kind }) => ({ step, updated, paused, kind })),
+      byAuthor(keys, (r) => {
+        const { step, updated, paused, kind } = r;
+        return { step, updated, paused, kind, position: stageProgress(r)?.position ?? "" };
+      }),
     launch: async ({ coordinator, request }) => card(await engine.launch(request, coordinator)),
     change: async (input) => card(await engine.command(input)),
     profile: () => engine.profile(),

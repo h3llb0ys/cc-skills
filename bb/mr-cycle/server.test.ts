@@ -29,7 +29,7 @@ it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle eve
     const saved = runSchema.parse(await bb.storage.kv.get("run:" + run.id));
     expect(JSON.stringify(run)).not.toContain(saved.pending!.token);
     expect(await api.callRpc("row_status", { keys: [thread.id, "thr_empty"] })).toMatchObject({
-      thr_author: { step: "0", kind: "work", paused: false },
+      thr_author: { step: "0", kind: "work", paused: false, position: "1/12" },
       thr_empty: null,
     });
     const result = await api.callAgentTool(
@@ -51,6 +51,9 @@ it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle eve
     await api.emitThreadEvent("thread.idle", { thread, lastAssistantText: "done" });
     const list = await api.callRpc("runs", null);
     expect(list).toMatchObject([{ step: "1", repeatable: ["0"] }]);
+    expect(await api.callRpc("row_status", { keys: [thread.id] })).toMatchObject({
+      thr_author: { step: "1", position: "2/12" },
+    });
     expect(JSON.stringify(list)).not.toContain(saved.pending!.token);
     expect(await api.callRpc("history", { id: run.id })).toMatchObject([{ step: "0", report: { proof: "unit" } }]);
     expect(send).toHaveBeenCalledTimes(2);
