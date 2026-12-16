@@ -364,6 +364,7 @@ function History({ run: r }: { run: Card }) {
       {error && <p role="alert">{String(error)}</p>}
       {history.length > 0 && (
         <div className="pc-history">
+          {r.step === "done" && <p>{history.at(-1)?.report.summary}</p>}
           {history.map((h) => (
             <details key={h.report.token}>
               <summary>

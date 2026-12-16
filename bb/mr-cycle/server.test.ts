@@ -121,7 +121,7 @@ it("reconciles an offline completion on service start and ignores a late idle ev
   }
 });
 
-it("groups only active delegated runs and the latest resumable milestone per key", async () => {
+it("keeps completed results per coordinator and hides only the dismissed group", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "mr-cycle" });
   const seed = begin(
     "base",
@@ -155,7 +155,7 @@ it("groups only active delegated runs and the latest resumable milestone per key
       profile: { ...seed.profile, mode: "cycle" },
       request: { ...seed.request, key: "E" },
     },
-    { ...seed, id: "other", coordinator: "thr_else", request: { ...seed.request, key: "F" } },
+    { ...seed, id: "other", coordinator: "thr_else", request: { ...seed.request, key: "C" } },
   ];
   try {
     for (const [updated, r] of rows.entries())
@@ -166,12 +166,24 @@ it("groups only active delegated runs and the latest resumable milestone per key
     });
     expect(result).toMatchObject({
       thr_parent: [
-        { id: "milestone", position: "2/2" },
         { id: "active", position: "1/2" },
+        { id: "finished" },
+        { id: "milestone", position: "2/2" },
       ],
       thr_empty: [],
     });
     expect(JSON.stringify(result)).not.toContain("private");
+    const group = () => harness.behavior.callRpc("by_coordinator", { keys: [seed.coordinator, "thr_else"] });
+    const dismiss = (ids: string[]) =>
+      harness.behavior.callRpc("dismiss_group", { coordinator: seed.coordinator, ids });
+    // A delayed dismissal must never hide a newly arrived task.
+    await dismiss(["milestone", "finished"]);
+    expect(await group()).toMatchObject({
+      thr_parent: [{ id: "active" }, { id: "finished" }, { id: "milestone" }],
+    });
+    await dismiss(["milestone", "finished", "active"]);
+    expect(await group()).toMatchObject({ thr_parent: [], thr_else: [{ id: "other" }] });
+    expect(await harness.behavior.callRpc("runs", null)).toHaveLength(rows.length);
   } finally {
     await harness.lifecycle.dispose();
   }

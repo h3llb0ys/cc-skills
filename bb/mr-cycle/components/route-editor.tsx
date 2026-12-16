@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { ArrowUp, ArrowDown, Copy, Trash2, GripVertical, Pause, Plus, LockKeyhole } from "lucide-react";
-import { builtIn, performers, isCustom, isFixed, type Stage, type Recipe } from "../routes";
-import { type SettingsData } from "../pipeline";
+import { performers, isCustom, isFixed, type Stage, type Recipe } from "../routes";
+import { catalog, type SettingsData } from "../pipeline";
 
 const newId = () => "x-" + crypto.randomUUID();
 export function copyRecipe(m: Recipe): Recipe {
@@ -284,27 +284,63 @@ export function ModeLibrary({
 }) {
   const [id, select] = useState("");
   const [confirm, ask] = useState(false);
-  const all = cfg.presets ?? [];
+  const all = catalog(cfg);
+  const presets = cfg.presets ?? [];
   const current = all.find((m) => m.id === id);
+  const builtin = id === "task" || id === "cycle";
   function pick(id: string) {
     select(id);
     ask(false);
   }
   function add(m: Recipe) {
-    edit({ presets: [...all, m] });
+    edit({ presets: [...presets, m] });
     pick(m.id);
   }
+  function change(next: Recipe) {
+    ask(false);
+    if (builtin) edit({ overrides: { ...cfg.overrides, [id]: next.stages } });
+    else edit({ presets: presets.map((m) => (m.id === id ? next : m)) });
+  }
   function remove() {
+    if (builtin) {
+      const overrides = { ...cfg.overrides };
+      delete overrides[id];
+      edit({ overrides: Object.keys(overrides).length ? overrides : undefined });
+      ask(false);
+      return;
+    }
     edit({
-      presets: all.filter((m) => m !== current),
+      presets: presets.filter((m) => m.id !== id),
       defaultId: cfg.defaultId === id ? undefined : cfg.defaultId,
     });
     pick("");
   }
   return (
-    <details className="pc-advanced">
-      <summary>Режимы работы · {2 + all.length}</summary>
+    <details className="pc-advanced" open>
+      <summary>Режимы работы · {all.length}</summary>
       <div className="pc-stack">
+        {all.map((m) => {
+          const modified = (m.id === "cycle" || m.id === "task") && cfg.overrides?.[m.id];
+          return (
+            <div key={m.id} className="pc-flex">
+              <strong style={{ flex: 1 }}>{m.name || "Без названия"}</strong>
+              <span className="pc-sub">
+                {modified && "Изменён · "}Этапов {m.stages.length}
+              </span>
+              <button
+                type="button"
+                className="pc-outline"
+                aria-label={(m.id === id ? "Свернуть " : "Редактировать ") + m.name}
+                onClick={() => pick(m.id === id ? "" : m.id)}
+              >
+                {m.id === id ? "Свернуть" : "Редактировать"}
+              </button>
+              <button type="button" aria-label={"Копировать " + m.name} onClick={() => add(copyRecipe(m))}>
+                Копировать
+              </button>
+            </div>
+          );
+        })}
         <div className="pc-flex">
           <button
             type="button"
@@ -313,53 +349,30 @@ export function ModeLibrary({
           >
             ＋ Создать режим
           </button>
-          {(["task", "cycle"] as const).map((base) => {
-            const m = builtIn(base, cfg.refresh);
-            return (
-              <button key={base} type="button" onClick={() => add(copyRecipe(m))}>
-                Копировать {m.name}
-              </button>
-            );
-          })}
         </div>
-        {all.length > 0 && (
-          <div className="pc-flex">
-            <select
-              aria-label="Редактировать режим"
-              value={current?.id ?? ""}
-              onChange={(e) => pick(e.target.value)}
-            >
-              <option value="">Выберите свой режим…</option>
-              {all.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-            {current && (
-              <>
-                <button type="button" onClick={() => add(copyRecipe(current))}>
-                  Копировать
-                </button>
-                <button type="button" onClick={() => (confirm ? remove() : ask(true))}>
-                  {confirm ? "Подтвердить удаление" : "Удалить режим"}
-                </button>
-                {confirm && (
-                  <button type="button" onClick={() => ask(false)}>
-                    Отмена
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
         {current && (
-          <RouteEditor
-            key={id}
-            value={current}
-            rename
-            change={(next) => edit({ presets: all.map((m) => (m.id === id ? next : m)) })}
-          />
+          <>
+            <div className="pc-flex">
+              <strong>{current.name}</strong>
+              {(!builtin || cfg.overrides?.[id]) && (
+                <button type="button" onClick={() => (confirm ? remove() : ask(true))}>
+                  {builtin
+                    ? confirm
+                      ? "Подтвердить восстановление"
+                      : "Восстановить оригинал"
+                    : confirm
+                      ? "Подтвердить удаление"
+                      : "Удалить режим"}
+                </button>
+              )}
+              {confirm && (
+                <button type="button" onClick={() => ask(false)}>
+                  Отмена
+                </button>
+              )}
+            </div>
+            <RouteEditor key={id} value={current} rename={!builtin} change={change} />
+          </>
         )}
         <p className="pc-sub">
           Изменения вступят в силу после сохранения настроек. У запущенных задач останется своя версия.

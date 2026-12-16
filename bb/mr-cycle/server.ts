@@ -2,24 +2,16 @@ import { once } from "node:events";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
-import {
-  listModes,
-  card,
-  isActive,
-  nextStops,
-  jsonData,
-  reportSchema,
-  stageProgress,
-  type Card,
-  type Run,
-} from "./pipeline";
+import { listModes, card, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
 import { boardPins } from "./board-pins";
 import { runner } from "./runner";
-import { publicContract, jiraLinks, rpcContract } from "./contract";
+import { boardTag, publicContract, jiraLinks, rpcContract } from "./contract";
 import { metadataStore } from "./store";
 
 export default async function plugin(bb: BbPluginApi) {
   const store = metadataStore(bb);
+  const hiddenKey = (thread: string) => "hidden-group:" + thread;
+  const membership = (ids: string[]) => JSON.stringify([...ids].sort());
   const engine = runner(bb);
   const now = () => new Date().toISOString();
   async function byAuthor<T>(keys: string[], pick: (r: Run) => T): Promise<Record<string, T | null>> {
@@ -88,20 +80,35 @@ export default async function plugin(bb: BbPluginApi) {
     },
     runs: () => engine.read((rows) => rows.map(card)),
     history: ({ id }) => engine.read((rows) => jsonData(rows.find((r) => r.id === id)?.history ?? [])),
-    by_coordinator: ({ keys }) =>
-      engine.read((rows) => {
+    dismiss_group: async ({ coordinator, ids }) => {
+      await bb.storage.kv.set(hiddenKey(coordinator), membership(ids));
+      bb.rpc.experimental_invalidate([boardTag]);
+      return null;
+    },
+    by_coordinator: async ({ keys }) => {
+      const grouped = await engine.read((rows) => {
         const grouped = new Map(keys.map((id) => [id, [] as Card[]]));
         const seen = new Set<string>();
         for (const r of rows) {
-          const key = JSON.stringify([r.project, r.request.key]);
+          const group = grouped.get(r.coordinator);
+          if (!group) continue;
+          const key = JSON.stringify([r.coordinator, r.request.key]);
           if (seen.has(key)) continue;
           seen.add(key);
-          const group = grouped.get(r.coordinator);
-          if (group && r.author !== r.coordinator && (isActive(r) || nextStops(r).length))
-            group.push(card(r));
+          if (r.author !== r.coordinator && !r.stopped) group.push(card(r));
         }
-        return Object.fromEntries(grouped);
-      }),
+        return grouped;
+      });
+      await Promise.all(
+        [...grouped].map(async ([thread, group]) => {
+          if (!group.length) return;
+          const hidden = await bb.storage.kv.get<string>(hiddenKey(thread));
+          if (hidden === membership(group.map((r) => r.id))) grouped.set(thread, []);
+          else group.sort((a, b) => Number(a.step === "done") - Number(b.step === "done"));
+        }),
+      );
+      return Object.fromEntries(grouped);
+    },
     by_author: ({ keys }) => byAuthor(keys, card),
     row_status: ({ keys }) =>
       byAuthor(keys, (r) => {

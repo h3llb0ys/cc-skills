@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   begin,
+  configuredMode,
   canAssist,
   nextStops,
   stopLabels,
@@ -579,6 +580,9 @@ export function runner(bb: BbPluginApi) {
       serial(async () => {
         const current = await profile();
         if (current.version !== cfg.version) throw Error("Настройки изменились. Обновите список режимов.");
+        for (const id of ["cycle", "task"] as const) {
+          if (cfg.overrides?.[id]) validateRoute(configuredMode(cfg, id));
+        }
         const reserved = new Set(["task", "cycle", "mr cycle", "task pipeline"]);
         for (const m of cfg.presets ?? []) {
           validateRoute(m);

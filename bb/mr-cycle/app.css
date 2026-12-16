@@ -371,7 +371,13 @@
   overflow: hidden;
   margin-bottom: 6px;
 }
+.pc-group-header {
+  display: flex;
+  align-items: center;
+}
 .pc button.pc-group-title {
+  flex: 1;
+  min-width: 0;
   color: var(--muted-foreground);
   width: 100%;
   justify-content: flex-start;

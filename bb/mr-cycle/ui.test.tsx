@@ -853,3 +853,50 @@ it("resets a role for one launch even after JSON serialization", async () => {
   });
   expect(begin("one", "proj", "thr_a", request, cfg).profile.reviewer).toEqual({});
 });
+
+it("edits both built-ins directly and restores only the selected mode", async () => {
+  render(<Settings />);
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const prompt = () => screen.getByLabelText("Промпт") as HTMLTextAreaElement;
+  click("Редактировать MR Cycle");
+  const original = prompt().value;
+  fireEvent.change(prompt(), { target: { value: "Проверить даты" } });
+  click("Редактировать Task Pipeline");
+  fireEvent.change(prompt(), { target: { value: "Проверить контекст" } });
+  expect(screen.getAllByText(/Изменён ·/)).toHaveLength(2);
+  click("Редактировать MR Cycle");
+  expect(prompt().value).toBe("Проверить даты");
+  click("Восстановить оригинал");
+  click("Подтвердить восстановление");
+  expect(prompt().value).toBe(original);
+  click("Сбросить настройки");
+  click("Сохранить");
+  await screen.findByText(/Настройки сохранены/);
+  const saved = call.mock.calls[0][1] as { overrides: Record<string, { prompt: string }[]> };
+  expect(Object.keys(saved.overrides)).toEqual(["task"]);
+  expect(saved.overrides.task[0].prompt).toBe("Проверить контекст");
+});
+
+it("collapses completed tasks, reopens on new work and sends the displayed ids on dismissal", async () => {
+  const first = card(run());
+  const second = { ...first, id: "two", step: "done" };
+  const finished = [{ ...first, step: "done" }, second];
+  const view = render(<TaskGroup runs={[first, second]} />);
+  expect(screen.getAllByRole("article")).toHaveLength(2);
+  view.rerender(<TaskGroup runs={finished} />);
+  expect(screen.queryAllByRole("article")).toHaveLength(0);
+  fireEvent.click(screen.getByText("2 из 2"));
+  expect(screen.getAllByRole("article")).toHaveLength(2);
+  fireEvent.click(screen.getByTitle("Скрыть задачи до нового запуска"));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith("dismiss_group", {
+      coordinator: first.coordinator,
+      ids: ["one", "two"],
+    }),
+  );
+  view.rerender(<TaskGroup runs={[]} />);
+  expect(screen.queryByText("Задачи")).toBeNull();
+  view.rerender(<TaskGroup runs={[{ ...first, id: "three" }, ...finished]} />);
+  expect(screen.getAllByRole("article")).toHaveLength(3);
+  screen.getByText("2 из 3");
+});

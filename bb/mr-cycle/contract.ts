@@ -80,6 +80,10 @@ export const rpcContract = defineRpcContract({
     output: z.record(z.string(), rowStatusSchema.nullable()),
     keyTags: () => [boardTag],
   },
+  dismiss_group: {
+    input: z.object({ coordinator: runSchema.shape.coordinator, ids: z.array(z.string()).min(1) }),
+    output: z.null(),
+  },
   by_coordinator: {
     input: z.object({ keys: z.array(z.string()).max(2000) }),
     output: z.record(z.string(), z.array(cardSchema)),

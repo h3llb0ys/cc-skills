@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
+import { configuredMode, card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -1434,4 +1434,20 @@ describe("named modes in Task Pipeline", () => {
       "done",
     );
   });
+});
+
+it("uses the saved built-in by id and keeps its running snapshot across restore", async () => {
+  const h = harness();
+  const cfg = profileSchema.parse({});
+  const cycle = configuredMode(cfg, "cycle").stages;
+  cycle[0].prompt = "Подтверди границы";
+  await expect(h.engine.save({ ...cfg, overrides: { cycle: cycle.slice(1) } })).rejects.toThrow();
+  const saved = await h.engine.save({ ...cfg, overrides: { cycle } });
+  h.reload();
+  const r = await h.engine.launch(launchSchema.parse({ mode: "cycle", key: "X", goal: "API" }), author);
+  expect(h.prompt()).toContain("Подтверди границы");
+  await h.engine.save({ ...saved, overrides: undefined });
+  h.reload();
+  expect((await h.engine.route(r.id)).recipe.stages).toEqual(cycle);
+  expect(configuredMode(await h.engine.profile(), "cycle")).toEqual(configuredMode(cfg, "cycle"));
 });

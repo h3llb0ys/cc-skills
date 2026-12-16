@@ -10,6 +10,7 @@ import {
 import { ModeLibrary } from "./route-editor";
 import { rpcContract } from "../contract";
 import {
+  catalog,
   jsonData,
   gateLabels,
   profileSchema,
@@ -187,6 +188,7 @@ export function Settings() {
     ? {
         ...profileSchema.parse({}),
         presets: current?.presets,
+        overrides: current?.overrides,
         version: current?.version,
         defaultId: undefined,
       }
@@ -206,7 +208,7 @@ export function Settings() {
         if (conflict) return;
         setBusy(true);
         try {
-          const missing = p.presets?.find(
+          const missing = catalog(p).find(
             (m) => !m.name.trim() || m.stages.some((s) => !s.prompt.trim() || !s.title.trim()),
           );
           if (missing)

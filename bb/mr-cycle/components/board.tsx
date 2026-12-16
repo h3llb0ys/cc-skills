@@ -2,6 +2,7 @@ import { useState } from "react";
 import { experimental_useRpcQuery, experimental_useSidebarThreads, useRpc } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import {
+  configuredMode,
   jsonData,
   launchSchema,
   nextStops,
@@ -16,7 +17,7 @@ import type { EditorProps, BoardTools } from "../../shared-ui/tasks/board-tools"
 import { ThreadForm } from "./thread-form";
 import { TaskCard } from "./task-card";
 import { RouteEditor } from "./route-editor";
-import { type Recipe, validateRoute, builtIn } from "../routes";
+import { type Recipe, validateRoute } from "../routes";
 import { Stop, Model } from "./settings";
 
 export function Launch({
@@ -38,7 +39,7 @@ export function Launch({
   const [notes, note] = useState("");
   const [points, stops] = useState<string[]>([]);
   const [models, setModels] = useState<Partial<Record<"author" | "reviewer" | "coordinator", Role>>>({});
-  const base = preset ?? builtIn(mode, profile.refresh);
+  const base = preset ?? configuredMode(profile, mode);
   const [companion, setCompanion] = useState(profile.companion);
   const [stop, setStop] = useState(profile.stop);
   const stages = (route ?? base).stages;

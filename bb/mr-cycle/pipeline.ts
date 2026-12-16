@@ -78,13 +78,25 @@ export const profileSchema = z.object({
 export type Profile = z.infer<typeof profileSchema>;
 
 export const settingsSchema = profileSchema.extend({
+  overrides: z
+    .object({
+      cycle: recipeSchema.shape.stages.optional(),
+      task: recipeSchema.shape.stages.optional(),
+    })
+    .strict()
+    .optional(),
   presets: z.array(recipeSchema).max(64).optional(),
   defaultId: customId.optional(),
   version: z.number().int().nonnegative().optional(),
 });
 export type SettingsData = z.infer<typeof settingsSchema>;
+export function configuredMode(cfg: SettingsData, id: Profile["mode"]) {
+  const recipe = builtIn(id, cfg.refresh);
+  recipe.stages = cfg.overrides?.[id] ?? recipe.stages;
+  return recipe;
+}
 export function catalog(cfg: SettingsData) {
-  return [builtIn("cycle", cfg.refresh), builtIn("task", cfg.refresh), ...(cfg.presets ?? [])];
+  return [configuredMode(cfg, "cycle"), configuredMode(cfg, "task"), ...(cfg.presets ?? [])];
 }
 export function listModes(cfg: SettingsData) {
   return catalog(cfg).map(({ id, name, base, stages }) => ({
