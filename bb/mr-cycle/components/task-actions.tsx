@@ -1,8 +1,52 @@
-import { stepLabel } from "../routes";
+import { peer, stepLabel } from "../routes";
 import { useState } from "react";
 import { missingParticipant, nextStops, stopLabels, type Command, type Card, type Step } from "../pipeline";
 
 type Actions = { disabled: boolean; act: (input: Omit<Command, "id">) => Promise<void> };
+export function ReviewResult({ run, act, disabled }: Actions & { run: Card }) {
+  const [feedback, edit] = useState<string>();
+  const plan = run.decision?.plan ?? true;
+  const step = plan ? peer(run.step, "plan") : run.step;
+  return (
+    <section>
+      <b>{plan ? "Проверенный план · " + run.revision?.slice(0, 10) : run.label}</b>
+      <p>{run.lastSummary}</p>
+      {feedback === undefined ? (
+        <button type="button" disabled={disabled} onClick={() => edit("")}>
+          Вернуть на доработку
+        </button>
+      ) : (
+        <>
+          <textarea
+            aria-label="Замечания"
+            placeholder="Что исправить?"
+            autoFocus
+            rows={3}
+            maxLength={1200}
+            value={feedback}
+            onChange={(e) => edit(e.target.value)}
+          />
+          <div className="pc-flex">
+            <button
+              type="button"
+              className="pc-primary"
+              disabled={disabled || !feedback.trim()}
+              onClick={() =>
+                void act({ action: "repeat", step, expected: run.updated, value: feedback.trim() })
+              }
+            >
+              Отправить замечания
+            </button>
+            <button type="button" disabled={disabled} onClick={() => edit(undefined)}>
+              Отмена
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function ContinueTask({ run, act, disabled }: Actions & { run: Card }) {
   const stops = nextStops(run);
   const [stop, setStop] = useState(stops[0]);

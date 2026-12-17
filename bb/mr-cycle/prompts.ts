@@ -2,7 +2,17 @@ import { registerWork, documentInstructions, delegation, implementationInputs } 
 import { detailedPrompt } from "./legacy-prompt";
 import { isDocument, needsRules, simpleStep, profileSchema, type Launch, type Run } from "./pipeline";
 
-import { authorStage, needsFullContext, type Stage, op, peer, getStage, canSkip } from "./routes";
+import {
+  needsApproval,
+  usesCheckout,
+  authorStage,
+  needsFullContext,
+  type Stage,
+  op,
+  peer,
+  getStage,
+  canSkip,
+} from "./routes";
 // Same formatter as delivery, without creating a run or a real receipt.
 export function previewPrompt(input: Stage, inherited: string[], launch?: Launch) {
   const stage = authorStage(input);
@@ -12,7 +22,9 @@ export function previewPrompt(input: Stage, inherited: string[], launch?: Launch
   const task = !!skill || ["setup", "research", "verify", "accept"].includes(step);
   const stages = launch?.route?.stages;
   const index = stages?.findIndex((s) => s.id === stage.id) ?? -1;
-  const afterApproval = stages && index > 0 && op(stages[index - 1].id) === "approval";
+  const previous = stages?.[index - 1];
+  const afterApproval =
+    previous && (op(previous.id) === "approval" || (op(previous.id) === "plan" && needsApproval(previous)));
   const { message, text } = prompt({
     id: "{запуск}",
     project: "",
@@ -34,7 +46,8 @@ export function previewPrompt(input: Stage, inherited: string[], launch?: Launch
             },
           ],
         },
-    plan: afterApproval ? { path: "{план}", revision: "{SHA-256 плана}" } : undefined,
+    approval: afterApproval ? "{согласование}" : undefined,
+    plan: afterApproval || step === "approval" ? { path: "{план}", revision: "{SHA-256 плана}" } : undefined,
     notes: launch?.notes,
     baseline: launch?.baseline,
     profile: {
@@ -93,11 +106,14 @@ export function prompt(r: Run) {
     r.notes && "Вводные: " + r.notes,
     r.answers.length && r.answers.join("\n"),
     r.issue && "Отложи зависимую работу: " + JSON.stringify(r.issue),
-    tree && stage.role === "author"
+    tree && (stage.role === "author" || usesCheckout(step))
       ? `Ворктри ${tree.path}, ветка ${tree.branch}. Сверь Git, при необходимости переключи тред с тем же token. При несовпадении верни blocked.`
       : r.workspace && "Рабочее дерево автора: " + r.workspace,
     context && r.baseline && "База: " + r.baseline,
     implementationInputs(r),
+    !r.approval &&
+      r.plan &&
+      `План: ${r.plan.path} = ${r.plan.revision}. Отчёт завершает поручение. Решение принимает пользователь.`,
     step === "setup" && "Верни абсолютный workspace и baseline с SHA.",
     pending?.registerWork && "Канонический Companion: " + r.profile.companion + "\n" + registerWork,
     documentInstructions(r),
@@ -108,8 +124,15 @@ export function prompt(r: Run) {
         (r.profile.companion ? " в " + r.profile.companion : "") +
         ".",
     r.direct &&
-      r.recipe?.stages.slice(r.recipe.stages.indexOf(stage)).some((s) => s.id === peer(r.step, "approval")) &&
+      !r.approval &&
+      (r.plan ||
+        r.recipe?.stages.slice(r.recipe.stages.indexOf(stage)).some((s) => s.id === peer(r.step, "plan"))) &&
       "План ещё не согласован. Не меняй код.",
+    needsApproval(stage) && "Заверши ход отчётом. Плагин отдельно запросит согласование результата.",
+    needsApproval(stage) &&
+      !isDocument(step) &&
+      step !== "approval" &&
+      "Если результат — файл, верни в artifact абсолютный путь и в revision его SHA-256.",
     delegation(r),
     pending?.registerWork
       ? "Любые другие staging и commit запрещены. Запрещены push, MR, deploy и внешние изменения."

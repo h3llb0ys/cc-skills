@@ -27,6 +27,7 @@ import {
   stepLabel,
   getStage,
   promptStage,
+  needsApproval,
   promptLimit,
   authorStage,
   queuedStage,
@@ -318,6 +319,14 @@ export const runSchema = z.object({
   answers: z.array(z.string()),
   workspace: z.string().optional(),
   baseline: z.string().optional(),
+  decision: z
+    .object({
+      receipt: z.number().int().positive(),
+      file: documentRef.optional(),
+      plan: z.boolean(),
+    })
+    .optional(),
+  presenting: z.literal(true).optional(),
   approval: z.string().optional(),
   revision: hash.optional(),
   artifact: z.string().optional(),
@@ -342,6 +351,11 @@ export function rerunDraft(r: Run) {
       coordinator: r.coordinator,
     }),
   );
+}
+// Older snapshots already at the decision must not send another turn.
+export function pendingDecision(r: Pick<Run, "step" | "presenting" | "decision" | "plan">) {
+  if (r.decision) return r.decision;
+  if (op(r.step) === "approval" && !r.presenting) return { plan: true, file: r.plan, receipt: undefined };
 }
 export const isActive = (r: Pick<Run, "step" | "stopped">) => r.step !== "done" && !r.stopped;
 // Only a requested intermediate result can be extended. A stopped or locally complete run stays closed.
@@ -384,6 +398,7 @@ export const cardSchema = runSchema
         ),
       })
       .optional(),
+    documentThreads: z.record(z.string(), thread).optional(),
     position: z.string().optional(),
     label: z.string().optional(),
     pending: z
@@ -418,6 +433,16 @@ export function stageProgress(
   return { route, index, current, position: `${current}/${route.length}` };
 }
 
+export function documentThreads(r: Run): Record<string, string> {
+  const owners: Record<string, string> = {};
+  for (const { step, kind, report, actor } of r.history) {
+    const path = report.artifact;
+    if (!path || kind !== "work" || report.outcome !== "done" || op(step) === "approval") continue;
+    if (path !== r.plan?.path || op(step) === "plan") owners[path] = actor;
+  }
+  return owners;
+}
+
 export function card(r: Run): Card {
   return jsonData(
     cardSchema.parse({
@@ -429,6 +454,7 @@ export function card(r: Run): Card {
           ...r.request.sources.filter((p) => p.startsWith("/") && p.endsWith("/TASK.md")),
         ]),
       ],
+      documentThreads: documentThreads(r),
       specPath: r.history
         .filter((h) => op(h.step) === "spec" && h.kind === "work" && h.report.outcome === "done")
         .at(-1)?.report.artifact,
@@ -440,8 +466,7 @@ export function card(r: Run): Card {
         missingReport: r.pending.missingReport,
       },
       repeatable: repeatable(r),
-      lastSummary:
-        op(r.step) === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
+      lastSummary: pendingDecision(r) || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
     }),
   );
 }
@@ -465,6 +490,7 @@ export const commandSchema = z.object({
   ]),
   route: recipeSchema.optional(),
   expected: z.number().optional(),
+  receipt: z.number().int().positive().optional(),
   breakpoints: breakpoints.optional(),
   notes: notes.optional(),
   value: line(1200).optional(),
@@ -480,8 +506,9 @@ export function repeatable(r: Run) {
   const visited = new Set(r.history.map((h) => h.step));
   const progress = stageProgress(r);
   return (
-    progress?.route.slice(0, progress.index + 1).filter((id) => op(id) !== "approval" && visited.has(id)) ??
-    []
+    progress?.route
+      .slice(0, progress.index + 1)
+      .filter((id) => visited.has(id) && (op(id) !== "approval" || id === r.step)) ?? []
   );
 }
 
@@ -601,11 +628,10 @@ export function begin(
 function validateStops(recipe: Recipe, points?: string[], endAt?: string, current?: string) {
   const ids = recipe.stages.map((s) => s.id);
   const end = endAt ? ids.indexOf(endAt) : ids.length - 1;
-  if (end < 0 || (endAt && op(endAt) === "approval"))
-    throw Error("Выберите последний шаг после старта или сам стартовый шаг.");
+  if (end < 0) throw Error("Выберите последний шаг после старта или сам стартовый шаг.");
   const first = current ? ids.indexOf(current) + 1 : 0;
   const available = new Set(ids.slice(first, end + 1));
-  if (points?.some((id) => op(id) === "approval" || !available.has(id)))
+  if (points?.some((id) => !available.has(id)))
     throw Error("Выберите для паузы предстоящий этап в пределах запуска.");
 }
 
@@ -684,17 +710,18 @@ export function simpleStep(r: Run) {
 
 // Editing the first step after approval must not bypass document verification.
 export function precedingApproval(r: Run) {
-  if (!r.direct) return;
+  if (!r.direct || op(r.step) === "approval") return;
   const ids = routeIds(r);
   const previous = ids[ids.indexOf(r.step) - 1];
-  if (previous && op(previous) === "approval") return previous;
+  if (previous && (op(previous) === "approval" || (op(previous) === "plan" && r.approval))) return previous;
 }
-export function sourceSpec(r: Run, step = r.step) {
+export function sourceDocument(r: Run, step: string, kind: "spec" | "plan") {
   // Only the work report must include the path. The final resolution may have changed the hash.
-  const spec = r.history.filter((h) => h.step === peer(step, "spec") && h.report.outcome === "done");
-  const path = spec.filter((h) => h.kind === "work").at(-1)?.report.artifact;
-  const revision = spec.at(-1)?.report.revision;
-  if (!path || !revision) throw Error("Нет исходной спецификации. Повторите этап spec.");
+  const id = peer(step, kind);
+  const reports = r.history.filter((h) => h.step === id && h.report.outcome === "done");
+  const path = reports.filter((h) => h.kind === "work").at(-1)?.report.artifact;
+  const revision = reports.at(-1)?.report.revision;
+  if (!path || !revision) throw Error("Нет документа. Повторите этап " + stepLabel(r, id));
   return { path, revision };
 }
 
@@ -798,9 +825,11 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Рабочее дерево изменилось. Верните stale.");
   if (op(r.step) !== "setup" && r.baseline && result.baseline && r.baseline !== result.baseline)
     throw Error("База изменилась. Верните stale.");
-  if (simple) return;
   const document = isDocument(r.step);
-  if (document && r.kind === "work") {
+  const stage = getStage(r);
+  const file = !r.presenting && stage && needsApproval(stage) && result.artifact;
+  if (file && !result.revision) throw Error("Для согласования файла нужен SHA-256 в revision.");
+  if (file || (document && r.kind === "work")) {
     const path = result.artifact;
     if (
       !path?.startsWith("/") ||
@@ -811,6 +840,7 @@ export function checkReport(r: Run, result: Report) {
     )
       throw Error("Укажите нормализованный абсолютный путь к документу.");
   }
+  if (simple) return;
   if (r.kind !== "work" && result.artifact && result.artifact !== r.artifact)
     throw Error("Артефакт изменился. Верните stale.");
   if (
@@ -847,13 +877,19 @@ export function needsRules(r: Run) {
   return r.profile.refresh.includes(refresh) || (r.resumed && r.profile.refresh.includes("resume"));
 }
 
-export function move(r: Run, next: Step) {
+export function move(r: Run, next: Step): void {
   if (["setup", "research", "spec", "plan"].includes(op(next))) {
     r.plan = undefined;
     r.approval = undefined;
     delete r.plans?.[peer(next, implementation)];
   }
+  if (op(next) === "approval") {
+    if (r.approval && !r.issue) return afterStage(r, next);
+    r.revision = r.plan?.revision;
+  }
+  r.decision = undefined;
   r.step = next;
+  r.presenting = op(next) === "approval" && !r.approval ? r.promptOnly : undefined;
   pauseBefore(r);
   r.round = 0;
   r.kind = "work";
@@ -901,15 +937,27 @@ export function settle(r: Run) {
   }
   const doc = isDocument(r.step);
   if (r.kind === "work" && (doc || isReviewStage(r))) r.artifact = result.artifact;
-  if (simpleStep(r)) r.revision = undefined;
-  else if (op(r.step) !== "research" && op(r.step) !== "setup") r.revision = result.revision;
-  r.links = [
-    ...new Set([...r.links, ...(result.links ?? []), ...(doc && result.artifact ? [result.artifact] : [])]),
-  ];
-  if (!r.direct && continueReview(r, doc, previous, result.skip)) return;
-  if (op(r.step) === "plan") {
-    r.plan = { path: r.artifact!, revision: r.revision! };
-    if (r.step === "plan" && r.request.approvedRevision === r.revision) r.approval = r.request.approved;
+  const stage = getStage(r);
+  const gated = stage && needsApproval(stage);
+  const artifact = (doc || (gated && !r.presenting)) && result.artifact;
+  r.links = [...new Set([...r.links, ...(result.links ?? []), ...(artifact ? [artifact] : [])])];
+  const step = op(r.step);
+  const plan = step === "plan" || step === "approval";
+  if (!r.presenting) {
+    if (simpleStep(r)) r.revision = undefined;
+    else if (step !== "research" && step !== "setup") r.revision = result.revision;
+    if (!r.direct && continueReview(r, doc, previous, result.skip)) return;
+    if (step === "plan") {
+      r.plan = { path: r.artifact!, revision: r.revision! };
+      if (r.step === "plan" && r.request.approvedRevision === r.revision) r.approval = r.request.approved;
+    }
+  }
+  r.presenting = undefined;
+  if (gated && !(plan && r.approval)) {
+    const { artifact: path, revision } = doc ? r : result;
+    const file = plan ? r.plan : path && revision ? { path, revision } : undefined;
+    r.decision = { receipt: r.history.length, file, plan };
+    return;
   }
   advance(r, !!result.productionChanged);
 }
@@ -918,11 +966,25 @@ export function afterStage(r: Run, id: string) {
   const index = route.indexOf(id);
   if (index < 0) throw Error("Этап отсутствует в маршруте.");
   // The first step after approval may be replaced or omitted in a custom cycle.
-  if (op(id) === "approval" && r.plan && r.approval && route.some((step) => step.includes(":"))) {
+  if (
+    ["plan", "approval"].includes(op(id)) &&
+    r.plan &&
+    r.approval &&
+    route.some((step) => step.includes(":"))
+  ) {
     (r.plans ??= {})[peer(id, implementation)] = { plan: r.plan, approval: r.approval };
   }
-  move(r, route[index + 1] ?? "done");
+  move(r, id === r.request.endAt ? "done" : (route[index + 1] ?? "done"));
 }
+export function acceptResult(r: Run, value: string) {
+  const decision = r.decision;
+  r.decision = undefined;
+  if (!decision || decision.plan) r.approval = value;
+  else r.answers.push(`Согласован результат №${decision.receipt} · ${stepLabel(r, r.step)} — ${value}`);
+  if (op(r.step) === "approval") return afterStage(r, r.step);
+  advance(r, !!r.history.at(-1)?.report.productionChanged);
+}
+
 function advance(r: Run, productionChanged: boolean) {
   const route = routeIds(r);
   const milestone = r.profile.mode === "task" && r.step === r.profile.stop;
@@ -933,7 +995,7 @@ function advance(r: Run, productionChanged: boolean) {
     return;
   }
   if (milestone || last) return move(r, "done");
-  if (op(r.step) === "plan" && r.approval && !r.issue) return afterStage(r, peer(r.step, "approval"));
+  if (op(r.step) === "plan" && r.approval && !r.issue) return afterStage(r, r.step);
   const index = route.indexOf(r.step);
   const repeat = !r.promptOnly && productionChanged && repeatTests(route, index);
   move(r, repeat || route[index + 1] || "done");

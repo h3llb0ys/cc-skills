@@ -58,6 +58,8 @@ export const tasks: Partial<Record<Step, string>> = {
   plan:
     "По указанной спецификации и фактическому коду подготовь простой русский план в docs/plans сервиса. Дай ссылку на спецификацию и свяжи критерии с шагами и проверками. Реализацию не начинай." +
     documentReview,
+  approval:
+    "Представь пользователю краткое резюме плана, ссылку на документ и открытые вопросы. Запроси согласование. Заверши ход без начала реализации.",
   "0": "Реализуй согласованный объём по документам. Сверь аналоги и добавь необходимые тесты.",
   "1": "Проведи ревью всего текущего diff, воспроизведи и исправь подтверждённые ошибки, проверь границы и контракты.",
   "2": "Упрости и сократи код. Убери дублирование и лишние проверки, переиспользуй подходящие компоненты. Сохрани поведение.",
@@ -110,6 +112,7 @@ export const stageSchema = z
     role: z.enum(["author", "reviewer", "coordinator"]),
     prompt: z.string().trim().min(1).max(promptLimit),
     refresh: z.boolean(),
+    requireApproval: z.boolean().optional(),
     trail: z.string().max(7000).optional(),
     // Only persisted pre-1.14 routes carry a counter.
     rounds: z.number().int().min(1).max(3).optional(),
@@ -224,7 +227,6 @@ type Routed = {
 };
 const builtinRole = (id: string) => (id === "accept" || id === "approval" ? "coordinator" : "author");
 export const isCustom = (id: string) => id.startsWith("x-");
-export const isFixed = (id: string) => !isCustom(id) && !/^([1-6]|7\.[123]|8)$/.test(op(id));
 export function routeIds(r: Routed) {
   if (r.recipe && (r.recipe.base === "custom" || r.recipe.base === r.profile.mode))
     return r.recipe.stages.map((s) => s.id);
@@ -247,7 +249,7 @@ export function canSkip(r: { step: string; kind: string; recipe?: Recipe }) {
   return (
     r.kind === "work" &&
     !!stage &&
-    !isFixed(stage.id) &&
+    !stepContract(stage.id) &&
     (isCustom(stage.id) || stage.prompt !== (stage.role === "reviewer" ? oldReviewTask : tasks[op(stage.id)]))
   );
 }
@@ -293,7 +295,7 @@ function builtinStage(id: string, refresh: Refresh[]): Stage {
     id,
     title: names[id],
     role: builtinRole(id),
-    prompt: id === "approval" ? "Дождаться согласования проверенной редакции плана." : tasks[id]!,
+    prompt: tasks[id]!,
     refresh: refresh.includes(refreshByStep[id]),
   };
 }
@@ -340,7 +342,21 @@ export function builtinTemplate(id: Builtin, refresh: Refresh[]): Template {
   }
 }
 
-export const requiresAuthor = (id: string) => ["setup", "spec", "plan", "0"].includes(op(id));
+export const usesCheckout = (id: string) => ["setup", "research", "spec", "plan", "0"].includes(op(id));
+export const needsApproval = (stage: Stage) => stage.requireApproval ?? op(stage.id) === "approval";
+const contracts: Record<string, string> = {
+  setup: "Окружение · Исполнитель возвращает путь рабочего дерева и базовую редакцию.",
+  spec: "Спецификация · /brainstorming, путь к файлу и SHA-256.",
+  plan: "План · /writing-plans по текущей спецификации, путь к файлу и SHA-256.",
+  approval: "Решение относится к проверенной редакции плана.",
+  "0": "При наличии согласованного плана исполнитель сверяет его редакцию перед работой.",
+};
+export const stepContract = (id: string) => contracts[op(id)];
+export function copyAssignment(stage: Stage, id: string): Stage {
+  const { title, role, refresh, prompt } = stage;
+  return { id, title, role, refresh, prompt, requireApproval: needsApproval(stage) };
+}
+export const isTaskBoundary = (id: string) => usesCheckout(id) || op(id) === "approval";
 export function validateRoute({ stages, base }: Recipe): void {
   const ids = stages.map((s) => s.id);
   if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
@@ -354,28 +370,36 @@ export function validateRoute({ stages, base }: Recipe): void {
     const step = op(s.id);
     if (kind === "custom" ? !step.startsWith("7.") : !routeIds({ profile: { mode: kind } }).includes(step))
       throw Error("Проверьте границы вложенного сценария.");
-    if ((requiresAuthor(step) || step === "approval") && s.role !== builtinRole(step))
-      throw Error("Для этого этапа сохраните исходную роль.");
+    if (isTaskBoundary(step) && s.role === "reviewer") throw Error("Выберите автора или координатора.");
   }
   for (const scope of scopes) {
     if (!(scope ? scope.startsWith("t") : base === "task")) continue;
     const [setup, research, spec, plan, approval] = ["setup", "research", "spec", "plan", "approval"].map(
       (k) => ids.indexOf(scope + k),
     );
-    if (spec < 0 || plan <= spec || approval !== plan + 1 || setup > spec || research > spec)
+    const inline = plan >= 0 && needsApproval(stages[plan]);
+    const boundary = approval < 0 ? plan : approval;
+    if (
+      spec < 0 ||
+      plan <= spec ||
+      setup > spec ||
+      research > spec ||
+      (approval >= 0 && approval <= plan) ||
+      (!inline && (approval < 0 || !needsApproval(stages[approval])))
+    )
       throw Error(
-        "Для встроенного Task Pipeline сохраните спецификацию, план и согласование сразу после плана.",
+        "Для встроенного Task Pipeline после спецификации нужен план. Включите согласование на плане или отдельным шагом после него.",
       );
-    if (["setup", "research", "spec", "plan"].includes(op(ids[approval + 1] ?? "")))
+    if (["setup", "research", "spec", "plan"].includes(op(ids[boundary + 1] ?? "")))
       throw Error("Начните следующую задачу после завершения согласованного сценария.");
     const implementation = ids.indexOf(scope + "0");
-    if (implementation > approval && ids.slice(approval + 1, implementation).some((id) => op(id) === "plan"))
+    if (implementation > boundary && ids.slice(boundary + 1, implementation).some((id) => op(id) === "plan"))
       throw Error("Другой план подменит согласованную редакцию. Перенесите вложенный сценарий.");
     // A task may contain other tasks only outside its document/approval boundary.
     const start = Math.min(...[setup, research, spec].filter((i) => i >= 0));
     if (
       ids.some((id, i) => {
-        if (i >= approval || isCustom(id)) return false;
+        if (i >= boundary || isCustom(id)) return false;
         if (peer(id, "") !== scope) return i >= start;
         return !["setup", "research", "spec", "plan"].includes(op(id));
       })

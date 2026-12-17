@@ -62,9 +62,7 @@ export function Launch({
   const stages = recipe.stages;
   const choices = startChoices(recipe, "local");
   const start = startAt ? choices.findIndex((s) => s.id === startAt) : 0;
-  const stopIndex = end
-    ? stages.findIndex((s) => s.id === end && op(s.id) !== "approval")
-    : stages.length - 1;
+  const stopIndex = end ? stages.findIndex((s) => s.id === end) : stages.length - 1;
   const invalidStart = start < 0;
   const invalidRange = invalidStart || stopIndex < start;
   const remaining = invalidRange ? [] : stages.slice(start, stopIndex + 1);
@@ -381,14 +379,11 @@ export function Launch({
                       Выберите шаг
                     </option>
                   )}
-                  {stages.map(
-                    (s, i) =>
-                      op(s.id) !== "approval" && (
-                        <option key={s.id} value={s.id} disabled={i < start}>
-                          {i + 1}. {s.title}
-                        </option>
-                      ),
-                  )}
+                  {stages.map((s, i) => (
+                    <option key={s.id} value={s.id} disabled={i < start}>
+                      {i + 1}. {s.title}
+                    </option>
+                  ))}
                 </select>
               </label>
             )}

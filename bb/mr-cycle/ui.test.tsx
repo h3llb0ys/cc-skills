@@ -122,6 +122,19 @@ it("shows the nested path and global progress in the compact and expanded card",
   render(<TaskCard run={card(data)} expanded />);
   expect(screen.getByText(path)).toBeTruthy();
 });
+it("sends feedback directly to the current stage without the control menu", async () => {
+  const data = run();
+  data.decision = { receipt: 3, plan: false };
+  render(<TaskCard run={card(data)} />);
+  fireEvent.click(screen.getByText("Результат"));
+  fireEvent.click(screen.getByText("Вернуть на доработку"));
+  expect(screen.queryByLabelText("Действие")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Замечания"), {target: {value: "Проверь даты"}});
+  fireEvent.click(screen.getByText("Отправить замечания"));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("change", expect.objectContaining({
+    action: "repeat", step: data.step, expected: data.updated, value: "Проверь даты",
+  })));
+});
 it("approves the displayed revision directly from the compact row", async () => {
   const data = run();
   data.step = "approval";
@@ -715,6 +728,20 @@ it("retains draft modes on reset and allows reloading a conflicting profile", ()
   expect(screen.queryByLabelText("Редактировать Проверка")).toBeNull();
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
+it("uses the same editable fields for every Task Pipeline assignment", async () => {
+  render(<Settings />);
+  fireEvent.click(screen.getByLabelText("Редактировать Task Pipeline"));
+  for (const name of ["Окружение", "Спецификация", "План", "Согласование плана"]) {
+    fireEvent.click(screen.getByText(name, { selector: ".tp-route span" }));
+    for (const field of ["Название", "Исполнитель", "Промпт", "Перечитать правила"])
+      expect((screen.getByLabelText(field) as HTMLInputElement).disabled).toBe(false);
+  }
+  fireEvent.change(screen.getByLabelText("Исполнитель"), { target: { value: "author" } });
+  fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Покажи риски" } });
+  fireEvent.click(screen.getByText("Итоговый промпт"));
+  expect((screen.getByLabelText("Исполнитель") as HTMLSelectElement).value).toBe("author");
+  await waitFor(() => expect(screen.getByText("Итоговый промпт").parentElement?.textContent).toContain("Покажи риски"));
+});
 it("shows the review loop in the author prompt for both built-in modes", () => {
   render(<Settings />);
   for (const mode of ["MR Cycle", "Task Pipeline"]) {
@@ -784,7 +811,9 @@ it("keeps review settings in the prompt and allows coordinator handoff", async (
   input("Название", "Проверка дат");
   input("Промпт", "Сверь дни");
   expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Требовать согласования результата"));
   fireEvent.click(screen.getByTitle("Дублировать как поручение"));
+  expect((screen.getByLabelText("Требовать согласования результата") as HTMLInputElement).checked).toBe(true);
   input("Название", "Ревью дат");
   expect(screen.queryByRole("option", { name: "Ревьюер" })).toBeNull();
   input("Исполнитель", "coordinator");
@@ -1129,6 +1158,19 @@ it("keeps the selection until the active chat accepts one batch", async () => {
   expect(rereadWork).toHaveBeenCalledOnce();
 });
 
+it("copies long prompts intact and keeps checkout steps in their original modes", () => {
+  render(<Settings />);
+  for (const mode of ["Task Pipeline", "MR Cycle"]) {
+    fireEvent.click(screen.getByLabelText("Редактировать " + mode));
+    expect(screen.queryByText("Выделить в сценарий")).toBeNull();
+    backToModes();
+  }
+  fireEvent.click(screen.getByLabelText("Редактировать MR Cycle"));
+  const text = "a".repeat(8400);
+  fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: text } });
+  fireEvent.click(screen.getByTitle("Дублировать как поручение"));
+  expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).value.length).toBe(text.length);
+});
 it("extracts adjacent steps and previews the same inherited instructions in the source editor", async () => {
   render(<Settings />);
   fireEvent.click(screen.getByLabelText("Редактировать MR Cycle"));

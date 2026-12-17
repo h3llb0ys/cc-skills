@@ -472,6 +472,7 @@ describe("task profile", () => {
       await h.next();
     }
     expect(await h.state()).toMatchObject({ step: "approval", revision: b });
+    await h.next();
     // The two review rounds of each document share a context within this task.
     expect(h.clearContext).toHaveBeenCalledOnce();
     const approve = { id: begin.id, action: "approve", value: "User #42", revision: b } as const;
@@ -656,6 +657,7 @@ describe("durable tasks", () => {
     await expect(h.next({ artifact: "/work/plan", specRevision: a })).rejects.toThrow(/спецификации/);
     await h.next({ artifact: "/work/plan", revision: b });
     for (let i = 0; i < 4; i++) await h.next();
+    await h.next();
     h.reload();
     await h.engine.command({ id, action: "approve", revision: b, value: "new approval" });
     expect(h.prompt()).toContain("/work/new-spec = " + b);
@@ -1308,6 +1310,7 @@ describe("coordinator controls", () => {
     }), parent);
     await h.next({ artifact: "/work/spec" });
     await h.next({ artifact: "/work/plan" });
+    if (action === "approve") await h.next();
     const saved = structuredClone(h.values.get("run:" + id));
     const command = { id, action, revision: a, stop: "local" as const, value: "OK" };
     const sends = h.send.mock.calls.length;
@@ -1364,6 +1367,8 @@ describe("coordinator controls", () => {
     await expect(h.next({ artifact: "/work/plan", specRevision: b })).rejects.toThrow(/спецификации/);
     await h.next({ artifact: "/work/plan" });
     for (let i = 0; i < 4; i++) await h.next();
+    expect((await h.state()).pending?.actor).toBe(parent);
+    await h.next();
     expect(await h.state()).toMatchObject({ step: "approval" });
     expect((await h.state()).pending).toBeUndefined();
   });
@@ -1447,6 +1452,120 @@ describe("named modes in Task Pipeline", () => {
   });
   const link = { id: "x-link", include: recipe.id };
   const outer = { ...recipe, id: "x-outer", name: "Сборка", stages: [link] };
+  it("keeps a custom result linked to its creator after approval and reload", async () => {
+    const h = harness();
+    const gated = { ...recipe, stages: [{ ...finish, requireApproval: true }] };
+    await h.engine.save({ ...cfg, presets: [gated] });
+    await h.engine.launch({ ...request, reviewerThread: undefined }, parent);
+    const waiting = await h.next({ artifact: "/result.md", revision: a });
+    h.readFile.mockResolvedValueOnce({ sha256: a });
+    await h.engine.command({ id: waiting.id, action: "approve", receipt: 1, value: "OK" }, parent);
+    h.reload();
+    const done = card(await h.state());
+    expect(done.links).toContain("/result.md");
+    expect(done.documentThreads?.["/result.md"]).toBe(parent);
+  });
+  it("keeps nested decisions across reloads and rejects the previous result after rework", async () => {
+    const h = harness();
+    const gated = { ...recipe, stages: [{ ...task, requireApproval: true }] };
+    await h.engine.save({ ...cfg, presets: [gated, outer], defaultId: outer.id });
+    const { id } = await h.engine.launch({ ...request, reviewerThread: undefined }, parent);
+    const first = await h.next({ revision: undefined });
+    expect(first.pending).toBeUndefined();
+    expect(first.decision?.receipt).toBe(1);
+    const approve = { id, action: "approve", receipt: 1, value: "OK" } as const;
+    h.reload();
+    await h.engine.idle(author);
+    expect(h.send.mock.calls.filter(([m]) => m.mode === "start")).toHaveLength(1);
+    await h.engine.command({ id, action: "repeat", step: first.step, value: "Исправь дату" }, parent);
+    expect(h.prompt()).toContain("Исправь дату");
+    const second = await h.next({ revision: undefined });
+    expect(second.decision?.receipt).toBe(2);
+    await expect(h.engine.command(approve, parent)).rejects.toThrow();
+    await expect(h.engine.command({ ...approve, receipt: 2 }, author)).rejects.toThrow();
+    expect((await h.engine.command({ ...approve, receipt: 2 }, parent)).step).toBe("done");
+  });
+  it("runs extra checks between planning and presentation without losing the plan digest", async () => {
+    const h = harness();
+    const route = configuredMode(profileSchema.parse({}), "task");
+    route.stages.splice(4, 0, { ...task, requireApproval: true });
+    const { id } = await h.engine.launch({ ...request, mode: "task", route, startAt: "spec",
+      criteria: ["API"], reviewerThread: undefined }, parent);
+    await h.next({ artifact: "/spec" });
+    await h.next({ artifact: "/plan", revision: b });
+    const checked = await h.next({revision: undefined});
+    expect(checked.decision?.plan).toBe(false);
+    const approve = { id, action: "approve", value: "OK", receipt: checked.decision!.receipt } as const;
+    const review = await h.engine.command(approve, parent);
+    expect(review.step).toBe("approval");
+    expect(review.revision).toBe(b);
+    const presented = await h.next();
+    await expect(h.engine.command(approve, parent)).rejects.toThrow();
+    const rework = await h.engine.command({
+      id, action: "repeat", step: "plan", expected: presented.updated, value: "Уточни срок",
+    }, parent);
+    expect(rework.approval).toBeUndefined();
+    expect(rework.decision).toBeUndefined();
+    expect(h.prompt()).toContain("Уточни срок");
+    await h.next({ artifact: "/plan", revision: a });
+    const check = await h.next({revision: undefined});
+    await h.engine.command({ ...approve, receipt: check.decision!.receipt }, parent);
+    const final = await h.next();
+    expect(final.decision?.file?.revision).toBe(a);
+    await expect(h.engine.command({ ...approve, receipt: presented.decision!.receipt }, parent)).rejects.toThrow();
+    expect((await h.engine.command({ ...approve, receipt: final.decision!.receipt }, parent)).step).toBe("0");
+  });
+  it("restores the unapproved plan when repeating an earlier nested preflight", async () => {
+    const h = harness();
+    const mode = { ...outer, stages: [{ ...link, include: "task" }, { id: "x-next", include: "task" }] };
+    const [spec, plan, approval] = builtIn("task", cfg.refresh).stages.slice(2, 5);
+    await h.engine.save({ ...cfg, presets: [mode], defaultId: mode.id,
+      overrides: { task: [spec, plan, task, approval, finish] } });
+    const run = await h.engine.launch({ ...request, reviewerThread: undefined, criteria: ["API"] }, parent);
+    for (const revision of [a, b]) {
+      await h.next({ artifact: "/spec" + revision, revision });
+      await h.next({ artifact: "/plan" + revision, revision });
+      await h.next();
+      const waiting = await h.next();
+      await h.engine.command({ id: run.id, action: "approve", value: "ok", receipt: waiting.decision!.receipt }, parent);
+      await h.next({ planRevision: revision, specRevision: revision });
+    }
+    h.reload();
+    const step = run.recipe!.stages[2].id;
+    const repeated = await h.engine.command({ id: run.id, action: "repeat", step, value: "again" }, parent);
+    expect(repeated.plan?.revision).toBe(a);
+    expect(repeated.approval).toBeUndefined();
+    expect(h.prompt()).toContain("Не меняй код");
+    expect(h.prompt()).toContain("/plan" + a);
+    await h.next();
+    expect((await h.next()).decision?.file?.revision).toBe(a);
+  });
+
+  it("checks the result file and never treats a stage decision as permission for code", async () => {
+    const h = harness();
+    const route = configuredMode(profileSchema.parse({}), "task");
+    route.stages.find(s => s.id === "spec")!.requireApproval = true;
+    route.stages.find(s => s.id === "plan")!.requireApproval = true;
+    route.stages = route.stages.filter(s => s.id !== "approval");
+    const { id } = await h.engine.launch({ ...request, mode: "task", route, startAt: "spec",
+      criteria: ["API"], reviewerThread: undefined }, parent);
+    const spec = await h.next({ artifact: "/spec" });
+    const approve = { id, action: "approve", receipt: spec.decision!.receipt, value: "OK" } as const;
+    h.readFile.mockResolvedValueOnce({ sha256: b });
+    await expect(h.engine.command(approve, parent)).rejects.toThrow(/изменился/);
+    h.readFile.mockResolvedValueOnce({ sha256: a });
+    const next = await h.engine.command(approve, parent);
+    expect(next.step).toBe("plan");
+    expect(next.approval).toBeUndefined();
+    const plan = await h.next({ artifact: "/plan" });
+    expect(plan.pending).toBeUndefined();
+    expect(plan.decision?.plan).toBe(true);
+    h.reload();
+    const code = await h.engine.command({ ...approve, receipt: plan.decision!.receipt }, parent);
+    expect(code.step).toBe("0");
+    expect(h.prompt()).toContain("/spec");
+    expect(h.prompt()).toContain("/plan");
+  });
   it("shares the same editable pyramid through MR Cycle and Task Pipeline", async () => {
     const h = harness();
     const before = await h.engine.profile();
@@ -1556,6 +1675,7 @@ describe("named modes in Task Pipeline", () => {
         await h.next();
         await h.next();
       }
+      await h.next();
       h.reload();
       const approval = await h.state();
       expect(approval.step).toBe(steps[offset+4].id);
@@ -1587,6 +1707,7 @@ describe("named modes in Task Pipeline", () => {
     for (const revision of [a, b]) {
       await h.next({ artifact: "/spec", revision });
       await h.next({ artifact: "/plan", revision });
+      await h.next();
       await h.engine.command({ id: run.id, action: "approve", value: "ok", revision }, parent);
       await h.next({ planRevision: revision, specRevision: revision });
     }
@@ -1829,6 +1950,18 @@ it("rechecks the selected checkout on the author host and rejects changed paths"
 
 describe("direct scenarios", () => {
   const launch = { key: "T", mode: "task" as const, criteria: ["API"], sources: [], goal: "fix", authorThread: author };
+  it("checks the actual executor's checkout before a coordinator edits files", async () => {
+    const h = harness();
+    const route = configuredMode(profileSchema.parse({}), "task");
+    route.stages.find(s => s.id === "spec")!.role = "coordinator";
+    h.callRpc.mockResolvedValue({ [author]: checkout, [parent]: { ...checkout, branch: "wrong" } });
+    const start = await h.engine.launch({ ...launch, startAt: "spec", worktree: checkout, route }, parent);
+    expect(start.error).toContain("изменились");
+    expect(h.send).not.toHaveBeenCalled();
+    h.callRpc.mockResolvedValue({ [parent]: checkout });
+    await h.engine.command({ id: start.id, action: "resume" }, parent);
+    expect(h.prompt()).toContain(checkout.branch);
+  });
   it("keeps review inside each document prompt and waits for the current plan after restart", async () => {
     const h = harness();
     h.callRpc.mockResolvedValue({ project: "proj_one", root: "/companion" });
@@ -1847,6 +1980,7 @@ describe("direct scenarios", () => {
     expect(await h.next({artifact: "/work/plan",revision:b})).toMatchObject({step:"approval",kind:"work"});
     expect(h.clearContext).not.toHaveBeenCalled();
     expect(h.send.mock.calls.filter(([msg]) => msg.threadId === author)).toHaveLength(4);
+    await h.next();
     const approve = {id:r.id,action:"approve" as const,value:"Approved"};
     await expect(h.engine.command({...approve,revision:a},parent)).rejects.toThrow();
     expect(await h.engine.command({...approve,revision:b},parent)).toMatchObject({step:"0"});
@@ -1869,6 +2003,7 @@ describe("direct scenarios", () => {
     await h.next();
     await h.next({artifact:"/work/spec"});
     await h.next({artifact:"/work/plan",revision:b});
+    await h.next();
     const next = await h.engine.command({id:r.id,action:"approve",revision:b,value:"yes"},parent);
     expect(next.step).toBe("1");
     expect(h.prompt()).toContain("specRevision");
@@ -2015,11 +2150,57 @@ describe("bounded runs",()=>{
     expect(h.listSkills).toHaveBeenCalledWith({ projectId: "proj_one", environmentId: "env_one" });
     expect(h.spawn).toHaveBeenCalledOnce();
   });
+  it("opens and verifies a plan in its creator's thread when roles change", async () => {
+    const h = harness();
+    const route = configuredMode(profileSchema.parse({}), "task");
+    route.stages.find(s => s.id === "plan")!.role = "coordinator";
+    route.stages.find(s => s.id === "approval")!.role = "author";
+    const { id } = await h.engine.launch({
+      ...input, mode: "task", authorThread: author, startAt: "spec", endAt: "approval", route,
+    }, parent);
+    expect((await h.next({ artifact: "/spec" })).pending?.actor).toBe(parent);
+    await h.next({ artifact: "/plan" });
+    const waiting = await h.next({ artifact: "/plan", revision: undefined });
+    expect(card(waiting).documentThreads).toEqual({ "/spec": author, "/plan": parent });
+    h.noEnvironment.add(author);
+    const done = await h.engine.command({ id, action: "approve", revision: a, value: "OK" }, parent);
+    expect(done.step).toBe("done");
+  });
+  it("delivers the edited approval once after a breakpoint and waits for a separate decision", async () => {
+    const h = harness();
+    const route = configuredMode(profileSchema.parse({}), "task");
+    Object.assign(route.stages.find(s => s.id === "approval")!, {
+      role: "author", prompt: "Покажи риски", refresh: true,
+    });
+    const { id } = await h.engine.launch({
+      ...input, mode: "task", authorThread: author, startAt: "spec", endAt: "approval",
+      route, breakpoints: ["approval"],
+    }, parent);
+    await h.next({ artifact: "/spec" });
+    const paused = await h.next({ artifact: "/plan" });
+    expect(paused.atBreakpoint).toBe(true);
+    const approve = { id, action: "approve", revision: a, value: "OK" } as const;
+    await expect(h.engine.command(approve, parent)).rejects.toThrow();
+    const turn = await h.engine.command({ id, action: "resume" }, parent);
+    expect(turn.pending?.actor).toBe(author);
+    expect(h.prompt()).toContain("Покажи риски");
+    expect(h.prompt()).toContain("Перечитай");
+    expect(h.prompt()).toContain("/plan");
+    await expect(h.engine.command(approve, parent)).rejects.toThrow();
+    const waiting = await h.next({ revision: undefined, links: ["/risks.md"] });
+    expect(waiting.links).toContain("/risks.md");
+    expect(waiting.pending).toBeUndefined();
+    expect(waiting.revision).toBe(a);
+    h.reload();
+    expect((await h.engine.command(approve, parent)).step).toBe("done");
+    expect(h.send.mock.calls.filter(([m]) => m.input.some(i => i.text.includes("Покажи риски")))).toHaveLength(1);
+  });
   it("keeps approval inside a range ending in the nested code cycle", async()=>{
     const h=harness();
     const run=await h.engine.launch({...input,mode:"task",authorThread:author,startAt:"spec",endAt:"1"},parent);
     await h.next({artifact:"/work/spec"});
     expect((await h.next({artifact:"/work/plan",revision:a})).step).toBe("approval");
+    await h.next();
     await h.engine.command({id:run.id,action:"approve",revision:a,value:"yes"},parent);
     expect((await h.next()).step).toBe("1");
     const done=await h.next();

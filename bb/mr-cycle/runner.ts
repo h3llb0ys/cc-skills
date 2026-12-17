@@ -5,6 +5,9 @@ import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   begin,
+  acceptResult,
+  pendingDecision,
+  documentThreads,
   runRecipe,
   afterStage,
   precedingApproval,
@@ -24,7 +27,7 @@ import {
   repeatable,
   thread,
   settle,
-  sourceSpec,
+  sourceDocument,
   withRole,
   type Command,
   type Launch,
@@ -37,6 +40,7 @@ import {
   op,
   peer,
   isImplementation,
+  usesCheckout,
   isReport,
   implementation,
   taskStep,
@@ -111,39 +115,43 @@ export function runner(bb: BbPluginApi) {
     return t;
   }
 
-  async function verifyCheckout(r: Run, environmentId: string | null) {
+  async function verifyCheckout(r: Run, { id, environmentId }: { id: string; environmentId: string | null }) {
     const expected = r.request.worktree;
-    if (!expected || !r.author) return;
+    if (!expected) return;
     const host = environmentId && (await bb.sdk.environments.get({ environmentId })).hostId;
     if (!expected.branch) throw Error("Для повторного использования ворктри выберите ветку.");
     if (host !== expected.hostId)
-      throw Error("Ворктри находится на другой машине. Проверьте окружение автора.");
+      throw Error("Ворктри находится на другой машине. Проверьте окружение исполнителя.");
     const contexts = await bb.sdk.plugins.callRpc({
       pluginId: "workspace-labels",
       method: "worktreeContexts",
-      input: { keys: [r.author] },
+      input: { keys: [id] },
       outputSchema: workspaceRpc.worktreeContexts.output,
     });
-    if (!isDeepStrictEqual(contexts[r.author], expected))
-      throw Error("Ворктри или ветка изменились. Проверьте ворктри автора перед продолжением.");
+    if (!isDeepStrictEqual(contexts[id], expected))
+      throw Error("Ворктри или ветка изменились. Проверьте ворктри исполнителя перед продолжением.");
   }
 
   async function assignmentFiles(r: Run, environmentId?: string | null): Promise<AssignmentFiles> {
     const approval = precedingApproval(r);
     if (approval || (isImplementation(r.step) && taskStep(r.step, r.profile.mode))) {
       if (!r.plan || !r.approval) throw Error("Сначала согласуйте план этой задачи.");
-      return { implementationSpec: sourceSpec(r, approval) };
+      return { implementationSpec: sourceDocument(r, approval ?? r.step, "spec") };
     }
     if (!isDocument(r.step)) return {};
     const document: AssignmentFiles["document"] =
-      op(r.step) === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
+      op(r.step) === "spec"
+        ? { skill: "brainstorming" }
+        : { skill: "writing-plans", spec: sourceDocument(r, r.step, "spec") };
     // Reviewers can be in a different environment with a different edition of the same skill.
     if (r.kind !== "work") {
       const last = [...r.history].reverse().find((h) => h.step === r.step && h.report.outcome === "done");
       if (last?.report.skillFile) return { document, skillFile: last.report.skillFile };
     }
     const authorEnv =
-      r.kind === "review" ? (await participant(r.author!, r.project)).environmentId : environmentId;
+      r.kind === "review"
+        ? (await participant(r.author ?? r.coordinator, r.project)).environmentId
+        : environmentId;
     const { skills } = await bb.sdk.skills.list({ projectId: r.project, environmentId: authorEnv ?? null });
     const skill =
       skills.find((s) => s.name === document.skill) ??
@@ -157,7 +165,7 @@ export function runner(bb: BbPluginApi) {
     const review = r.kind === "review";
     const role = review
       ? "reviewer"
-      : (!r.recipe && op(r.step) === "accept") || (r.kind === "work" && getStage(r)?.role === "coordinator")
+      : (!r.recipe && op(r.step) === "accept") || getStage(r)?.role === "coordinator"
         ? "coordinator"
         : "author";
     const config: Role = withRole(r.profile[role], r.nextRole);
@@ -187,8 +195,14 @@ export function runner(bb: BbPluginApi) {
         r.reviewer = target.id;
       }
     }
-    if (target && role === "author" && r.request.worktree) await verifyCheckout(r, target.environmentId);
-    const parentThreadId = review ? r.author! : r.coordinator;
+    if (
+      target &&
+      r.request.worktree &&
+      (role === "author" || (role === "coordinator" && usesCheckout(r.step)))
+    )
+      await verifyCheckout(r, target);
+    const parentThreadId =
+      review && getStage(r)?.role !== "coordinator" ? (r.author ?? r.coordinator) : r.coordinator;
     const environmentId = actor ? undefined : (await participant(parentThreadId, r.project)).environmentId;
     if (!actor && !environmentId) throw Error("Нет рабочего окружения для дочернего треда.");
     const files = await assignmentFiles(r, target?.environmentId ?? environmentId);
@@ -246,7 +260,7 @@ export function runner(bb: BbPluginApi) {
   async function pump() {
     const list = active().sort(reviewOrder);
     for (const r of list) {
-      if (r.paused || r.pending || op(r.step) === "approval") continue;
+      if (r.paused || r.pending || pendingDecision(r)) continue;
       if (r.kind === "review" && list.some((x) => x.kind === "review" && x.pending && !x.error)) continue;
       try {
         await dispatch(r);
@@ -286,8 +300,8 @@ export function runner(bb: BbPluginApi) {
     await persist(r);
     if (r.issue && r.issue.question !== previousQuestion) await notify(r, r.issue.question);
     else if (r.error) await notify(r, r.error);
-    else if (op(r.step) === "approval" && !r.issue)
-      await notify(r, "План готов. Требуется решение пользователя.");
+    else if (pendingDecision(r) && !r.issue && !coordinatorTurn)
+      await notify(r, "Результат готов. Требуется решение пользователя.");
     else if (r.step === "done" && !coordinatorTurn) await notify(r, "Завершено. " + result.summary);
   }
 
@@ -393,7 +407,7 @@ export function runner(bb: BbPluginApi) {
     if (r.author) {
       const t = r.author === coordinator ? ctx : await participant(r.author, r.project);
       bindProvider(r, "author", t.providerId);
-      await verifyCheckout(r, t.environmentId);
+      await verifyCheckout(r, t);
       if (forAuthor(t.id) || active().some((x) => x.reviewer === t.id)) throw Error("Тред уже занят.");
     }
     if (r.reviewer) {
@@ -475,13 +489,39 @@ export function runner(bb: BbPluginApi) {
   async function verifyPlan(r: Run, revision?: string) {
     if (!r.plan || r.plan.revision !== revision || r.revision !== revision)
       throw Error("Нужна согласованная редакция плана.");
-    const author = r.author && (await participant(r.author, r.project));
-    if (!author || !author.environmentId) throw Error("Недоступно окружение автора плана.");
+    await verifyFile(r, r.plan);
+  }
+
+  async function verifyFile(r: Run, doc: NonNullable<Run["plan"]>) {
+    const actor = documentThreads(r)[doc.path] ?? r.author ?? r.history.at(-1)?.actor;
+    const author = actor && (await participant(actor, r.project));
+    if (!author || !author.environmentId) throw Error("Недоступно окружение создателя документа.");
     const { hostId } = await bb.sdk.environments.get({ environmentId: author.environmentId });
     if (!hostId || (r.request.worktree && hostId !== r.request.worktree.hostId))
-      throw Error("Проверьте машину автора плана.");
-    const file = await bb.sdk.files.read({ hostId, path: r.plan.path });
-    if (file.sha256 !== revision) throw Error("Файл плана изменился. Повторите проверку плана.");
+      throw Error("Проверьте машину создателя документа.");
+    const file = await bb.sdk.files.read({ hostId, path: doc.path });
+    if (file.sha256 !== doc.revision) throw Error("Файл изменился. Повторите проверку документа.");
+  }
+
+  async function approve(r: Run, { value, receipt, revision }: Command) {
+    const decision = pendingDecision(r);
+    if (
+      !decision ||
+      !value ||
+      r.issue ||
+      r.pending ||
+      (receipt !== undefined && receipt !== decision.receipt)
+    )
+      throw Error("Проверьте текущий результат и ответьте на открытые вопросы.");
+    // Prior clients confirm plans by digest. Other results always need their receipt.
+    if (decision.plan) {
+      await verifyPlan(r, revision ?? (receipt ? decision.file?.revision : undefined));
+    } else {
+      if (!receipt || (revision && revision !== decision.file?.revision))
+        throw Error("Нужен текущий результат.");
+      if (decision.file) await verifyFile(r, decision.file);
+    }
+    acceptResult(r, value);
   }
 
   async function extend(r: Run, { stop, value, revision }: Command) {
@@ -496,7 +536,7 @@ export function runner(bb: BbPluginApi) {
     r.answers.push("Продолжение · " + stopLabels[stop] + " — " + value);
     r.profile.stop = stop;
     unpause(r);
-    afterStage(r, from === "plan" ? "approval" : from);
+    afterStage(r, from);
   }
 
   // Send once, even when BB loses the acknowledgement. Only the coordinator can decide to retry a turn.
@@ -527,6 +567,8 @@ export function runner(bb: BbPluginApi) {
   function repeat(r: Run, input: Command) {
     const { value } = input;
     const step = input.step;
+    if (input.expected !== undefined && input.expected !== r.updated)
+      throw Error("Результат изменился. Откройте его заново.");
     if (r.pending || !step || !value || !repeatable(r).includes(step))
       throw Error("Укажите пройденный этап и основание возврата, дождитесь конца хода.");
     checkAvailable(r);
@@ -541,9 +583,16 @@ export function runner(bb: BbPluginApi) {
       .slice(0, index + 1)
       .reverse()
       .find((id) => op(id) === "approval" || isDocument(id) || ["research", "setup"].includes(op(id)));
-    if (boundary && op(boundary) === "approval") {
+    if (boundary && boundary !== step && ["plan", "approval"].includes(op(boundary))) {
+      const beforeApproval =
+        op(boundary) === "plan" &&
+        ids.includes(peer(boundary, "approval")) &&
+        !r.recipe?.stages.find((s) => s.id === boundary)?.requireApproval;
       const saved = r.plans?.[peer(boundary, implementation)];
-      if (saved) Object.assign(r, saved);
+      if (beforeApproval) {
+        r.plan = sourceDocument(r, boundary, "plan");
+        r.approval = undefined;
+      } else if (saved) Object.assign(r, saved);
       else if (ids.slice(index).some((id) => op(id) === "plan" && r.history.some((h) => h.step === id)))
         throw Error("Для этого этапа не сохранено согласование. Повторите подготовку плана.");
     }
@@ -619,19 +668,13 @@ export function runner(bb: BbPluginApi) {
       r.pending = undefined;
     }
     if (action === "resume" || action === "retry") await resume(r, input);
-    if (action === "approve") {
-      if (r.issue || op(r.step) !== "approval" || !value)
-        throw Error("Нужны текущая редакция плана и явное решение пользователя.");
-      await verifyPlan(r, input.revision);
-      r.approval = value;
-      afterStage(r, r.step);
-    }
+    if (action === "approve") await approve(r, input);
     if (action === "answer") {
       if (!r.issue || !value) throw Error("Нет открытого вопроса или ответа.");
       r.answers.push(r.issue.question + " → " + value);
       if (r.pending) r.pending.answered = r.issue.question;
       r.issue = undefined;
-      if (op(r.step) === "approval" && r.approval) afterStage(r, r.step);
+      if (op(r.step) === "approval" && r.approval && !r.decision && !r.pending) afterStage(r, r.step);
       if (r.afterAnswer) {
         if (r.afterAnswer === "finish") move(r, "done");
         r.afterAnswer = undefined;

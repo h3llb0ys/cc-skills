@@ -15,14 +15,15 @@ import {
   builtinTemplate,
   expand,
   dependents,
-  op,
   type Template,
   type Item,
   performers,
   promptStage,
   promptLimit,
   isCustom,
-  requiresAuthor,
+  needsApproval,
+  stepContract,
+  copyAssignment,
   validateRoute,
   type Stage,
   type Recipe,
@@ -119,12 +120,7 @@ export function RouteEditor({
   }
   const limit = endAt ? stages.findIndex((s) => s.id === endAt) : -1;
   const last = limit >= 0 ? limit + 1 : stages.length;
-  const end = stages.findIndex(
-    (s, i) =>
-      i >= index &&
-      !("include" in s) &&
-      (requiresAuthor(s.id) || ["approval", "research"].includes(op(s.id))),
-  );
+  const end = stages.findIndex((s, i) => i >= index && !("include" in s) && !!stepContract(s.id));
   const range = stages.slice(index, end < 0 ? last : Math.min(last, end));
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -290,19 +286,9 @@ export function RouteEditor({
             <button
               type="button"
               title={linked ? "Дублировать сценарий" : "Дублировать как поручение"}
-              disabled={!addable || op(stage.id) === "approval"}
+              disabled={!addable}
               onClick={() =>
-                add(
-                  "include" in stage
-                    ? { ...stage, id: newId() }
-                    : {
-                        id: newId(),
-                        title: stage.title,
-                        role: stage.role,
-                        prompt: stage.prompt,
-                        refresh: stage.refresh,
-                      },
-                )
+                add("include" in stage ? { ...stage, id: newId() } : copyAssignment(stage, newId()))
               }
             >
               <Copy />
@@ -322,9 +308,6 @@ export function RouteEditor({
                 ? "Этот шаг вне запуска."
                 : "Поручение уже выдано. Изменять можно следующие этапы."}
             </small>
-          )}
-          {!frozen && op(stage.id) === "approval" && (
-            <small>Здесь запуск ждёт согласования конкретной редакции плана.</small>
           )}
           {"include" in stage ? (
             <>
@@ -384,7 +367,7 @@ export function RouteEditor({
               <label>
                 Исполнитель
                 <select
-                  disabled={frozen || requiresAuthor(stage.id) || op(stage.id) === "approval"}
+                  disabled={frozen}
                   value={stage.role}
                   onChange={(e) => {
                     const role = e.target.value as Stage["role"];
@@ -408,38 +391,46 @@ export function RouteEditor({
                 <textarea
                   rows={5}
                   maxLength={promptLimit}
-                  disabled={frozen || op(stage.id) === "approval"}
+                  disabled={frozen}
                   value={stage.prompt}
                   onChange={(e) => patch({ prompt: e.target.value })}
                 />
               </label>
-              {op(stage.id) !== "approval" && (
-                <>
-                  <label className="tp-check">
-                    <input
-                      type="checkbox"
-                      disabled={frozen}
-                      checked={stage.refresh}
-                      onChange={(e) => patch({ refresh: e.target.checked })}
-                    />
-                    Перечитать правила
-                  </label>
-                  <Preview stage={stage} launch={launch} inherited={inherited} />
-                  {setStops && !frozen && !pin && (
-                    <label className="tp-check">
-                      <input
-                        type="checkbox"
-                        checked={stops.includes(stage.id)}
-                        onChange={(e) =>
-                          setStops(
-                            e.target.checked ? [...stops, stage.id] : stops.filter((x) => x !== stage.id),
-                          )
-                        }
-                      />
-                      Пауза перед этапом
-                    </label>
-                  )}
-                </>
+              <label className="tp-check">
+                <input
+                  type="checkbox"
+                  disabled={frozen}
+                  checked={stage.refresh}
+                  onChange={(e) => patch({ refresh: e.target.checked })}
+                />
+                Перечитать правила
+              </label>
+              <label className="tp-check">
+                <input
+                  type="checkbox"
+                  disabled={frozen}
+                  checked={needsApproval(stage)}
+                  onChange={(e) => patch({ requireApproval: e.target.checked })}
+                />
+                Требовать согласования результата
+              </label>
+              {stepContract(stage.id) && (
+                <small>
+                  {stepContract(stage.id)} Копия будет обычным поручением без этой автоматической проверки.
+                </small>
+              )}
+              <Preview stage={stage} launch={launch} inherited={inherited} />
+              {setStops && !frozen && !pin && (
+                <label className="tp-check">
+                  <input
+                    type="checkbox"
+                    checked={stops.includes(stage.id)}
+                    onChange={(e) =>
+                      setStops(e.target.checked ? [...stops, stage.id] : stops.filter((x) => x !== stage.id))
+                    }
+                  />
+                  Пауза перед этапом
+                </label>
               )}
             </>
           )}
@@ -453,7 +444,9 @@ export function RouteEditor({
                   id: newId(),
                   name,
                   base: "custom",
-                  stages: range.slice(0, count).map((s) => ({ ...s, id: newId() })),
+                  stages: range
+                    .slice(0, count)
+                    .map((s) => ("include" in s ? { ...s, id: newId() } : copyAssignment(s, newId()))),
                 };
                 const link = { id: newId(), include: child.id };
                 const next = stages.slice();
@@ -471,7 +464,6 @@ export function RouteEditor({
 
 function Preview({ stage, inherited, launch }: { stage: Stage; inherited: string[]; launch?: Launch }) {
   const [open, setOpen] = useState(false);
-  if (op(stage.id) === "approval") return null;
   return (
     <details className="tp-prompt" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Итоговый промпт</summary>

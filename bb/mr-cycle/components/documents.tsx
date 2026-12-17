@@ -12,8 +12,7 @@ import {
   type PluginSidebarThread,
 } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { nextStops, type Card, type Command } from "../pipeline";
-import { op } from "../routes";
+import { pendingDecision, nextStops, type Card, type Command } from "../pipeline";
 
 export const planOpener = "pipeline-plan";
 
@@ -29,32 +28,52 @@ function targetFor(
 }
 
 export function approvalAction(run: Card): Omit<Command, "id"> | undefined {
-  if (run.stopped || !run.revision || run.approval) return;
-  const revision = run.revision;
-  if (op(run.step) === "approval")
-    return { action: "approve", revision, value: "Пользователь подтвердил план в BB" };
+  if (run.stopped || (run.approval && !run.decision)) return;
+  const decision = pendingDecision(run);
+  const revision = decision?.plan ? run.revision : decision?.file?.revision;
+  if (decision && (!decision.plan || revision))
+    return {
+      action: "approve",
+      receipt: decision.receipt,
+      revision,
+      value: "Пользователь подтвердил результат в BB",
+    };
+  if (!run.revision) return;
   if (run.profile.stop === "plan" && nextStops(run).includes("local"))
     return {
       action: "continue",
       stop: "local",
-      revision,
+      revision: run.revision,
       value: "Пользователь выбрал в BB «Согласовать и реализовать»",
     };
 }
 
+function approvalFile(run: Card) {
+  return run.decision ? run.decision.file : run.plan;
+}
+
+function documentTarget(threads: readonly PluginSidebarThread[], run: Card, path: string) {
+  const actor = run.documentThreads?.[path] ?? run.author;
+  return targetFor(
+    threads.find((t) => t.id === actor),
+    path,
+  );
+}
+
 export function Documents({ run, compact = false }: { run: Card; compact?: boolean }) {
   const { threads } = experimental_useSidebarThreads();
-  const author = threads.find((t) => t.id === run.author);
   const nav = useBbNavigate();
   const [failed, setFailed] = useState("");
   const task = run.links.find((p) => p.endsWith("/TASK.md"));
-  const files = [run.plan?.path, run.specPath, task, ...run.links].filter((p): p is string => !!p);
+  const files = [run.decision?.file?.path, run.plan?.path, run.specPath, task, ...run.links].filter(
+    (p): p is string => !!p,
+  );
   const paths = [...new Set(files)];
   if (!paths.length) return null;
   return (
     <div className={compact ? "pc-doc" : "pc-links"}>
       {(compact ? paths.filter((p) => p.startsWith("/")).slice(0, 1) : paths).map((path) => {
-        const target = targetFor(author, path);
+        const target = documentTarget(threads, run, path);
         const plan = path === run.plan?.path;
         const name = plan
           ? "План"
@@ -74,7 +93,7 @@ export function Documents({ run, compact = false }: { run: Card; compact?: boole
               const opened = nav.experimental_openFilePreview({
                 target,
                 location: null,
-                ...(plan && approvalAction(run) && { opener: planOpener }),
+                ...(path === approvalFile(run)?.path && approvalAction(run) && { opener: planOpener }),
               });
               setFailed(opened ? "" : path);
             }}
@@ -98,11 +117,9 @@ export function PlanPreview({ path, source, Original }: PluginFileOpenerProps) {
   const { data } = experimental_useRpcQuery({ contract: rpcContract, method: "runs", input: null });
   const { threads } = experimental_useSidebarThreads();
   const matches = (data ?? []).flatMap((run) => {
-    if (!run.plan || !approvalAction(run)) return [];
-    const target = targetFor(
-      threads.find((t) => t.id === run.author),
-      run.plan.path,
-    );
+    const file = approvalFile(run);
+    if (!file || !approvalAction(run)) return [];
+    const target = documentTarget(threads, run, file.path);
     if (!target || target.path !== path || target.kind !== source.kind) return [];
     const sameSource =
       target.kind === "workspace"
@@ -115,7 +132,9 @@ export function PlanPreview({ path, source, Original }: PluginFileOpenerProps) {
   return (
     <FilePreview
       target={target}
-      renderPreview={({ content }) => <PlanBody key={run.id + run.revision} run={run} content={content} />}
+      renderPreview={({ content }) => (
+        <PlanBody key={run.id + (run.decision?.receipt ?? run.revision)} run={run} content={content} />
+      )}
     />
   );
 }
@@ -135,19 +154,22 @@ function PlanBody({ run, content }: { run: Card; content: string }) {
       if (current) setVerified({ text: content, hash });
     }
     void check().catch(() => {
-      if (current) setError("Не удалось проверить редакцию плана.");
+      if (current) setError("Не удалось проверить редакцию документа.");
     });
     return () => {
       current = false;
     };
   }, [content]);
   const hash = verified?.text === content ? verified.hash : undefined;
-  const valid = hash === run.revision && hash === run.plan?.revision;
+  const file = approvalFile(run)!;
+  const valid = hash === file.revision && hash === action.revision;
   return (
     <div className="pc-plan-preview">
       <div className="pc pc-flex">
         <strong>{run.request.key}</strong>
-        <span className="pc-sub">План · {run.revision?.slice(0, 10)}</span>
+        <span className="pc-sub">
+          {run.decision ? run.label : "План"} · {file.revision.slice(0, 10)}
+        </span>
         <button
           type="button"
           className="pc-primary"
@@ -165,7 +187,7 @@ function PlanBody({ run, content }: { run: Card; content: string }) {
           {action.action === "continue" ? "Согласовать и реализовать" : "Согласовать"}
         </button>
         {run.issue && <span>Сначала ответьте на вопрос в задаче.</span>}
-        {hash && !valid && <span role="alert">Файл изменился. Повторите проверку плана.</span>}
+        {hash && !valid && <span role="alert">Файл изменился. Повторите проверку документа.</span>}
         {error && <span role="alert">{error}</span>}
       </div>
       <div className="pc-page">
