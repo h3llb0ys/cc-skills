@@ -19,6 +19,7 @@ export function Settings() {
   const ids = [
     ...new Set([
       ...snapshot.rows.map((r) => r.id),
+      ...(draft.providers["acp-grok"] ? ["acp-grok"] : []),
       ...providers.filter((p) => p.available).map((p) => p.id),
     ]),
   ];

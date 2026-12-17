@@ -12,3 +12,5 @@ Select `provider-limits/rail` in `sidebar.navigationProvider` to show rings. The
 For Antigravity CLI (`acp-antigravity-cli`), the plugin can read Gemini quota windows from `agy -p /usage --output-format json` on the BB server when the SDK does not report that provider. This requires `agy` and an existing CLI login.
 
 The UI displays refresh intervals in minutes; RPC storage remains in seconds. Defaults: 1800 seconds (30 minutes), iconSize 36 px.
+
+On macOS, when acp-grok is missing or not_installed and acp-cursor is absent, the enabled Grok row can show Cursor CLI quotas via Keychain and Cursor Dashboard. Cursor pooled spend is a shared budget.

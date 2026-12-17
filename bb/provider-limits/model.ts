@@ -30,6 +30,7 @@ export const rowSchema = z.object({
     "error",
   ]),
   plan: z.string().nullable(),
+  source: z.literal("cursor").optional(),
   observedAt: z.number().nullable().optional(),
   windows: z.array(windowSchema),
 });

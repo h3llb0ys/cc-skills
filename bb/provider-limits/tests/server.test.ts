@@ -1,8 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import plugin from "../server";
+import { registerLimits } from "../server";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { optionsSchema, visibleRows, type Snapshot } from "../model";
+const plugin = (bb: BbPluginApi) => registerLimits(bb, async () => null);
+
 test("coalesces parallel requests, respects cache and strips account details", async () => {
   let calls = 0;
   const { bb, harness } = createFakePluginHost({
@@ -298,5 +301,53 @@ test("falls back to default options on corrupted KV value without overwriting it
     assert.deepEqual(await bb.storage.kv.get("options"), { refreshSeconds: "broken" });
   } finally {
     await harness.lifecycle.dispose();
+  }
+});
+
+test("uses Cursor only when Grok is missing and enabled", async () => {
+  const cursor = {
+    id: "acp-grok", status: "ok", plan: "Cursor", source: "cursor",
+    windows: [{ label: "Cursor plan", usedPercent: 12, resetsAt: null }],
+  } as const;
+  for (const scenario of ["missing", "not_installed", "disabled", "ok", "unauthenticated", "error"] as const) {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "provider-limits",
+      sdk: {
+        providers: { list: async () => [] },
+        system: {
+          usageLimits: async () => {
+            if (scenario === "missing") return {} as Record<string, never>;
+            const status = scenario === "disabled" ? "not_installed" : scenario;
+            return { "acp-grok": {
+              status, accountEmail: null, planLabel: "Grok", message: "Unavailable",
+              windows: [{ label: "Weekly", usedPercent: 60, resetsAt: null }],
+            } };
+          },
+        },
+      },
+    });
+    try {
+      if (scenario === "disabled") {
+        await bb.storage.kv.set("options", { providers: { "acp-grok": { enabled: false, windows: null } } });
+      }
+      let reads = 0;
+      registerLimits(bb, async () => {
+        reads++;
+        return { ...cursor, windows: [...cursor.windows] };
+      });
+      const { rows } = await harness.behavior.callRpc("snapshot", null) as Snapshot;
+      const fallback = scenario === "missing" || scenario === "not_installed";
+      assert.equal(reads, fallback ? 1 : 0, scenario);
+      assert.equal(rows.length, 1, scenario);
+      if (fallback) assert.deepEqual(rows[0], cursor);
+      if (scenario === "disabled") {
+        await harness.behavior.callRpc("save", optionsSchema.parse({}));
+        const next = await harness.behavior.callRpc("snapshot", null) as Snapshot;
+        assert.deepEqual(next.rows, [cursor]);
+      }
+      if (scenario === "ok") assert.equal(rows[0].windows[0].label, "Weekly");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
   }
 });

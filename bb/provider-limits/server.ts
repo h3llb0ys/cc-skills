@@ -1,5 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { readCursorUsage } from "./cursor";
 import { antigravityProviderId, readAntigravityUsage } from "./antigravity";
 import { optionsSchema, rowSchema, snapshotSchema, type Snapshot } from "./model";
 export const rpcContract = defineRpcContract({
@@ -8,6 +9,10 @@ export const rpcContract = defineRpcContract({
   snapshot: { input: z.null(), output: snapshotSchema },
 });
 export default function plugin(bb: BbPluginApi) {
+  registerLimits(bb, readCursorUsage);
+}
+
+export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsage) {
   let cache: Snapshot = { rows: [], updatedAt: null, error: null };
   let lastAttempt: number | null = null;
   const lifecycle = new AbortController();
@@ -61,15 +66,23 @@ export default function plugin(bb: BbPluginApi) {
             windows: result.status === "ok" ? result.windows : [],
           }),
         );
-        if (!Object.hasOwn(usage, antigravityProviderId)) {
-          const fallback = await readAntigravityUsage(bb.sdk.providers, signal);
-          if (fallback) rows.push(fallback);
-        }
+        const grok = rows.findIndex(({ id }) => id === "acp-grok");
+        const needsCursor =
+          (grok < 0 || rows[grok].status === "not_installed") &&
+          !Object.hasOwn(usage, "acp-cursor") &&
+          config.providers["acp-grok"]?.enabled !== false;
+        const [cursor, gemini] = await Promise.all([
+          needsCursor ? readCursor(signal) : null,
+          Object.hasOwn(usage, antigravityProviderId)
+            ? null : readAntigravityUsage(bb.sdk.providers, signal),
+        ]);
+        if (cursor) rows[grok < 0 ? rows.length : grok] = cursor;
+        if (gemini) rows.push(gemini);
         cache = {
           rows: rows.map((row) => {
             if (row.status !== "error") return row;
             const previous = cache.rows.find(({ id }) => id === row.id);
-            if (!previous?.windows.length) return row;
+            if (!previous?.windows.length || previous.source !== row.source) return row;
             return {
               ...previous,
               status: "error",
@@ -97,7 +110,10 @@ export default function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     options,
     save: async (input) => {
+      const previous = await options();
       await bb.storage.kv.set("options", input);
+      if (previous.providers["acp-grok"]?.enabled === false &&
+          input.providers["acp-grok"]?.enabled !== false) lastAttempt = null;
       bb.realtime.publish("options-changed", {});
       return null;
     },
