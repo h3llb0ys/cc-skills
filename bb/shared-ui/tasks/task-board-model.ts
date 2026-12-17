@@ -1,3 +1,4 @@
+import { pipelineStatus } from "./pipeline-status";
 import { canonicalUrl, jiraKey, type JiraIssue, type MR, type PipelineRun } from "./task-integrations";
 import { hasWork, type Task } from "./task-contract";
 
@@ -27,7 +28,7 @@ export function canExecute(t: Executor) {
 export const taskKey = (key: string) => jiraKey.test(key.toUpperCase()) ? key.toUpperCase() : key;
 export const pipelineId = (run: PipelineRun) => "pipeline:" + run.id;
 
-type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "pending" | "issue" | "error" | "position" | "label"> &
+type Progress = Pick<PipelineRun, "author" | "coordinator" | "step" | "decision" | "presenting" | "atBreakpoint" | "pending" | "issue" | "error" | "position" | "label"> &
   { paused?: boolean; warning?: string };
 
 export function indexThreads(threads: readonly LiveThread[]) {
@@ -62,9 +63,7 @@ export function activity(threads: LiveThread[], run?: Progress) {
   const pending = live.filter(t => t.hasPendingInteraction);
   const failure = live.find(t => t.status === "error" || t.queuedWork === "failed");
   const work = live.find(hasWork);
-  const approval = run?.step === "approval";
-  const missing = run?.pending?.missingReport && !run.pending.submitted;
-  const decision = run?.issue?.question || (missing ? "Ход завершён без отчёта" : approval ? "Согласовать план" : run?.error || run?.warning);
+  const { approval = false, reason: decision } = pipelineStatus(run);
   const primary = pending[0]?.id || (decision && run?.coordinator) || failure?.id || work?.id || live[0]?.id ||
     run?.author || run?.coordinator;
   const reason = pending[0]?.displayTitle || decision || (failure && "Ошибка · " + failure.displayTitle) || "";

@@ -6,11 +6,11 @@ import {
   experimental_useSidebarThreads,
   Markdown,
   useBbNavigate,
-  useRpc,
   type ExperimentalLiveFileTarget,
   type PluginFileOpenerProps,
   type PluginSidebarThread,
 } from "@get-bb/plugin-sdk/app";
+import { ReviewResult, useRunCommand } from "./task-actions";
 import { rpcContract } from "../contract";
 import { pendingDecision, nextStops, type Card, type Command } from "../pipeline";
 
@@ -112,7 +112,27 @@ export function Documents({ run, compact = false }: { run: Card; compact?: boole
   );
 }
 
-// BB calls this opener only for plans opened from Task Pipeline.
+export function BoardDecision({ run }: { run: Card }) {
+  const { busy, error, submit } = useRunCommand(run);
+  const action = approvalAction(run);
+  if (!action || !approvalFile(run)) return null;
+  return (
+    <div className="pc pc-flex tp-decision">
+      <Documents run={run} compact />
+      <button
+        type="button"
+        className="pc-primary"
+        disabled={busy || !!run.issue}
+        onClick={() => void submit(action)}
+      >
+        Согласовать
+      </button>
+      {error && <span role="alert">{error}</span>}
+    </div>
+  );
+}
+
+// BB calls this opener only for documents opened from Task Pipeline.
 export function PlanPreview({ path, source, Original }: PluginFileOpenerProps) {
   const { data } = experimental_useRpcQuery({ contract: rpcContract, method: "runs", input: null });
   const { threads } = experimental_useSidebarThreads();
@@ -140,10 +160,8 @@ export function PlanPreview({ path, source, Original }: PluginFileOpenerProps) {
 }
 
 function PlanBody({ run, content }: { run: Card; content: string }) {
-  const rpc = useRpc<typeof rpcContract>();
   const [verified, setVerified] = useState<{ text: string; hash: string }>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, submit } = useRunCommand(run);
   const action = approvalAction(run)!;
   useEffect(() => {
     let current = true;
@@ -159,10 +177,11 @@ function PlanBody({ run, content }: { run: Card; content: string }) {
     return () => {
       current = false;
     };
-  }, [content]);
+  }, [content, setError]);
   const hash = verified?.text === content ? verified.hash : undefined;
   const file = approvalFile(run)!;
   const valid = hash === file.revision && hash === action.revision;
+  const disabled = busy || !!run.issue;
   return (
     <div className="pc-plan-preview">
       <div className="pc pc-flex">
@@ -173,19 +192,12 @@ function PlanBody({ run, content }: { run: Card; content: string }) {
         <button
           type="button"
           className="pc-primary"
-          disabled={!valid || busy || !!run.issue}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await rpc.call("change", { ...action, id: run.id });
-            } catch (e) {
-              setError(String(e));
-              setBusy(false);
-            }
-          }}
+          disabled={!valid || disabled}
+          onClick={() => void submit(action)}
         >
           {action.action === "continue" ? "Согласовать и реализовать" : "Согласовать"}
         </button>
+        {action.action === "approve" && <ReviewResult preview run={run} act={submit} disabled={disabled} />}
         {run.issue && <span>Сначала ответьте на вопрос в задаче.</span>}
         {hash && !valid && <span role="alert">Файл изменился. Повторите проверку документа.</span>}
         {error && <span role="alert">{error}</span>}

@@ -32,6 +32,7 @@ import { experimental_ThreadActionsMenu as ThreadMenu, UrlLink } from "@get-bb/p
 import type { BoardTools } from "./board-tools";
 import { PanelWidth } from "./preferences";
 import { ToolButton } from "./tool-button";
+import { pipelineStatus } from "./pipeline-status";
 import { mrUrl, type Badge } from "./task-board-model";
 import { hasWork } from "./task-contract";
 import type { BoardModel, Row, Thread } from "./task-hooks";
@@ -198,9 +199,10 @@ function runStatus(run: NonNullable<Row["run"]>) {
   if (run.pending?.missingReport && !run.pending.submitted) return "Проверить";
   if (run.error) return "Ошибка";
   if (run.issue) return "Вопрос";
+  if (pipelineStatus(run).approval) return "Ждёт решения";
   if (run.warning) return "Внимание";
   if (run.paused) return "Пауза";
-  return run.step === "approval" ? "Согласовать" : run.step === "0" ? "Код" : run.label;
+  return run.step === "0" ? "Код" : run.label;
 }
 
 function rowStage({ row, tools, expand, open }: RowProps) {
@@ -298,7 +300,7 @@ export function TaskRow(props: RowProps) {
         text !== t.title &&
         text !== run?.label &&
         text !== stage &&
-        !(live.approval && text === "Согласовать план"),
+        !(live.approval && text === live.reason),
     ) || "";
   const quick =
     tools &&
@@ -309,7 +311,7 @@ export function TaskRow(props: RowProps) {
     !run.needsRepeat &&
     !run.afterAnswer &&
     !run.pending?.missingReport &&
-    run.step !== "approval" &&
+    !pipelineStatus(run).approval &&
     !row.conflict;
   const change = () => run && props.change(run.id, run.paused ? "resume" : "pause");
   const pinLabel = props.favorite ? "Открепить" : "Закрепить наверху";
@@ -458,6 +460,7 @@ export function TaskRow(props: RowProps) {
             onClick={() => setMenu(menu === id ? undefined : id)}
           />
         </div>
+        {!expanded && !closing && !row.conflict && live.approval && run && tools?.decision?.(run.id, () => expand("run"))}
         {menu === id && (
           <div className="cb-actions-menu cb-popup">
             <strong>{t.key || t.title}</strong>

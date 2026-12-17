@@ -8,7 +8,7 @@ import { TaskCard } from "./components/task-card";
 import { Settings } from "./components/settings";
 import { Board, Launch } from "./components/board";
 import { TaskGroup } from "./components/task-group";
-import { rerunDraft, card, begin, launchSchema, profileSchema, type Run } from "./pipeline";
+import { rerunDraft, card, begin, launchSchema, profileSchema, type SettingsData, type Run } from "./pipeline";
 
 const toThread = vi.fn();
 const openFile = vi.fn(()=>true);
@@ -16,7 +16,7 @@ let documentText = "# Plan";
 const toPluginPanel = vi.fn();
 const call = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ id: "new" }));
 const profile = profileSchema.parse({ reviewer: {} });
-let settings = { ...profile, version: undefined as number | undefined };
+let settings: SettingsData = { ...profile, version: undefined as number | undefined };
 const checkout = {
   path: "/repo/DEV-1",
   branch: "feature/DEV-1",
@@ -142,6 +142,7 @@ it("approves the displayed revision directly from the compact row", async () => 
   render(<TaskCard run={card(data)} />);
   fireEvent.click(screen.getByText("Согласовать"));
   await waitFor(() => expect(call).toHaveBeenCalledOnce());
+  expect(call.mock.calls[0][1]).not.toHaveProperty("receipt");
   expect(call).toHaveBeenCalledWith(
     "change",
     expect.objectContaining({ id: "one", action: "approve", revision: data.revision }),
@@ -230,13 +231,17 @@ it("allows a question alongside progress, a direct answer, then pause", async ()
   const data = run();
   data.step = "7.2";
   data.issue = { question: "Which?", blocked: "contract", independent: "storage" };
-  render(<TaskCard run={card(data)} />);
+  const view = render(<TaskCard run={card(data)} />);
   screen.getByText("Этап 9/12");
+  fireEvent.click(screen.getByTitle("Управление"));
+  screen.getByText("Поставить на паузу");
   fireEvent.click(screen.getByTitle("Which?"));
   fireEvent.change(screen.getByPlaceholderText("Решение по вопросу"), { target: { value: "use A" } });
   fireEvent.click(screen.getByText("Ответить"));
   await waitFor(() => expect(screen.queryByText("Ответить")).toBeNull());
   expect(call).toHaveBeenCalledWith("change", { id: "one", action: "answer", value: "use A" });
+  data.issue = undefined;
+  view.rerender(<TaskCard run={card(data)} />);
   fireEvent.click(screen.getByTitle("Пауза после текущего хода"));
   await waitFor(() => expect(call).toHaveBeenLastCalledWith("change", { id: "one", action: "pause" }));
 });
@@ -247,26 +252,26 @@ function backToModes() {
 it("keeps only mode preferences and lets the user undo a reset before saving", async () => {
   render(<Settings />);
   expect(screen.queryByRole("tab")).toBeNull();
-  const mode = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
-  fireEvent.change(mode, { target: { value: "task" } });
+  const mode = screen.getByLabelText("По умолчанию · Task Pipeline");
+  fireEvent.click(mode);
   fireEvent.click(screen.getByText("Сбросить настройки"));
-  expect(mode.value).toBe("cycle");
+  expect(mode.getAttribute("aria-pressed")).toBe("false");
   expect(call).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Отменить сброс"));
-  expect(mode.value).toBe("task");
+  expect(mode.getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByText("Сохранить"));
   await waitFor(() => expect(call).toHaveBeenCalledWith("save_profile", expect.objectContaining({ mode: "task" })));
 });
 
 it("labels the defaults and preserves the task milestone while editing the code-only mode", () => {
   render(<Settings />);
-  const mode = screen.getByLabelText("Режим по умолчанию");
+  const mode = screen.getByLabelText("По умолчанию · Task Pipeline");
   expect(screen.queryByLabelText("Точка остановки")).toBeNull();
-  fireEvent.change(mode, { target: { value: "task" } });
+  fireEvent.click(mode);
   fireEvent.change(screen.getByLabelText("Точка остановки"), { target: { value: "plan" } });
-  fireEvent.change(mode, { target: { value: "cycle" } });
+  fireEvent.click(screen.getByLabelText("По умолчанию · MR Cycle"));
   expect(screen.queryByLabelText("Точка остановки")).toBeNull();
-  fireEvent.change(mode, { target: { value: "task" } });
+  fireEvent.click(mode);
   expect((screen.getByLabelText("Точка остановки") as HTMLSelectElement).value).toBe("plan");
   expect(call).not.toHaveBeenCalled();
 });
@@ -382,7 +387,7 @@ it("keeps the answer draft and count in a collapsed coordinator group", () => {
   question.id = "three";
   question.issue = { question: "Boundary?", blocked: "dates", independent: "tests" };
   render(<TaskGroup runs={[active, plan, question].map(card)} />);
-  screen.getByText("Нужно внимание · 1");
+  screen.getByText("Ждут тебя · 1");
   const toggle = screen.getByRole("button", { name: /Задачи 3/ });
   fireEvent.click(screen.getByTitle("Boundary?"));
   fireEvent.change(screen.getByPlaceholderText("Решение по вопросу"), { target: { value: "draft" } });
@@ -483,7 +488,7 @@ it("starts from a plain pin as the author and asks for a distinct coordinator, w
   threads = [author, { ...author, id: "thr_coord", displayTitle: "Coordinator" }];
   render(<Board subPath="thread/thr_a" />);
   fireEvent.click(screen.getByLabelText("Запустить из треда"));
-  fireEvent.click(screen.getByText("Task Pipeline", { selector: "button" }));
+  fireEvent.change(screen.getByLabelText("Режим"), { target: { value: "task" } });
   expect(screen.queryByText("Вести в Companion")).toBeNull();
   expect(screen.getByDisplayValue("Pinned discussion")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Роль текущего треда"), { target: { value: "author" } });
@@ -733,13 +738,18 @@ it("uses the same editable fields for every Task Pipeline assignment", async () 
   fireEvent.click(screen.getByLabelText("Редактировать Task Pipeline"));
   for (const name of ["Окружение", "Спецификация", "План", "Согласование плана"]) {
     fireEvent.click(screen.getByText(name, { selector: ".tp-route span" }));
-    for (const field of ["Название", "Исполнитель", "Промпт", "Перечитать правила"])
+    for (const field of ["Название", "Промпт", "Перечитать правила"])
       expect((screen.getByLabelText(field) as HTMLInputElement).disabled).toBe(false);
   }
-  fireEvent.change(screen.getByLabelText("Исполнитель"), { target: { value: "author" } });
+  expect((screen.getByLabelText("Требовать согласования результата") as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByText(/К шагам · 5/));
+  expect(document.querySelector(".tp-grid")?.getAttribute("data-detail")).toBe("false");
+  fireEvent.click(screen.getByText("Согласование плана", { selector: ".tp-route span" }));
+  expect(document.querySelector(".tp-grid")?.getAttribute("data-detail")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Автор" }));
   fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Покажи риски" } });
   fireEvent.click(screen.getByText("Итоговый промпт"));
-  expect((screen.getByLabelText("Исполнитель") as HTMLSelectElement).value).toBe("author");
+  expect(screen.getByRole("button", { name: "Автор", pressed: true })).toBeTruthy();
   await waitFor(() => expect(screen.getByText("Итоговый промпт").parentElement?.textContent).toContain("Покажи риски"));
 });
 it("shows the review loop in the author prompt for both built-in modes", () => {
@@ -751,7 +761,7 @@ it("shows the review loop in the author prompt for both built-in modes", () => {
       fireEvent.click(screen.getByText("Редактировать сценарий ↗"));
     }
     fireEvent.click(screen.getByText("Внешний ревьюер"));
-    expect((screen.getByLabelText("Исполнитель") as HTMLSelectElement).value).toBe("author");
+    expect(screen.getByRole("button", { name: "Автор", pressed: true })).toBeTruthy();
     expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).value).toContain("до трёх раундов");
     expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
     if (mode === "Task Pipeline") fireEvent.click(screen.getByText("‹ Назад"));
@@ -816,20 +826,18 @@ it("keeps review settings in the prompt and allows coordinator handoff", async (
   expect((screen.getByLabelText("Требовать согласования результата") as HTMLInputElement).checked).toBe(true);
   input("Название", "Ревью дат");
   expect(screen.queryByRole("option", { name: "Ревьюер" })).toBeNull();
-  input("Исполнитель", "coordinator");
+  fireEvent.click(screen.getByRole("button", { name: "Координатор" }));
   expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
   fireEvent.click(screen.getByTitle("Поднять"));
   backToModes();
-  const selector = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
-  const modeId = Array.from(selector.options).find(o => o.text === "Контроль")!.value;
-  input("Режим по умолчанию", modeId);
+  fireEvent.click(screen.getByLabelText("По умолчанию · Контроль"));
   call.mockResolvedValueOnce(profile);
   fireEvent.click(screen.getByText("Сохранить"));
   await waitFor(() =>
     expect(call).toHaveBeenCalledWith(
       "save_profile",
       expect.objectContaining({
-        defaultId: modeId,
+        defaultId: expect.stringMatching(/^x-/),
         presets: [
           expect.objectContaining({
             name: "Контроль",
@@ -1345,4 +1353,92 @@ it("only approves the version visible in the matching preview", async () => {
   r.step="0";
   view.rerender(preview());
   screen.getByText("Обычный просмотр");
+});
+
+it("shows only actionable approvals on the board and sends the exact receipt", async () => {
+  const r = run();
+  r.step = "approval";
+  r.presenting = true;
+  rows = [r];
+  threads = [{...author, environment:{id:"env_a",path:"/repo"}}];
+  const view = render(<Board subPath="" />);
+  expect(screen.queryByText("Согласовать")).toBeNull();
+  r.step = "spec";
+  r.presenting = undefined;
+  r.decision = { plan:false, receipt:3, file:{path:"/repo/spec.md",revision:"a".repeat(64)} };
+  rows = [{...r}];
+  view.rerender(<Board subPath="" />);
+  fireEvent.click(screen.getByText("Ждут тебя", {selector:"nav button"}));
+  screen.getByText(/Ждёт решения/, {selector:".cb-stage"});
+  fireEvent.click(screen.getByText("Согласовать"));
+  expect(call).toHaveBeenCalledWith("change",expect.objectContaining({id:r.id,action:"approve",receipt:3,revision:r.decision.file!.revision}));
+});
+
+it.each([false,true])("returns a document for revision without leaving the preview (changed %s)", async (changed) => {
+  vi.stubGlobal("crypto",webcrypto);
+  const r = run();
+  r.step="approval";
+  documentText = "# Plan";
+  r.revision = createHash("sha256").update(changed ? "previous" : documentText).digest("hex");
+  r.plan = {path:"/repo/plan.md",revision:r.revision};
+  rows = [r];
+  threads = [{...author, environment:{id:"env_a",path:"/repo"}}];
+  render(<PlanPreview path="plan.md" source={{kind:"workspace",environmentId:"env_a",threadId:null,projectId:"proj"}} Original={()=>null}/>);
+  if (changed) await screen.findByText(/Файл изменился/);
+  const revise = screen.getByText("На доработку") as HTMLButtonElement;
+  await waitFor(()=>expect(revise.disabled).toBe(false));
+  fireEvent.click(revise);
+  fireEvent.change(screen.getByLabelText("Замечания"), {target:{value:"Проверь границы"}});
+  fireEvent.click(screen.getByText("Отправить замечания"));
+  expect(call).toHaveBeenCalledWith("change",{id:r.id,action:"repeat",step:"plan",expected:r.updated,value:"Проверь границы"});
+});
+
+it("requires a fresh confirmation for each deleted mode", () => {
+  render(<Settings />);
+  for (const name of ["Один", "Два"]) {
+    fireEvent.click(screen.getByText("＋ Создать режим"));
+    fireEvent.change(screen.getByLabelText("Название режима"), { target: { value: name } });
+    backToModes();
+  }
+  for (const name of ["Один", "Два"]) {
+    fireEvent.click(screen.getByLabelText("Редактировать " + name));
+    fireEvent.click(screen.getByText("Удалить режим"));
+    fireEvent.click(screen.getByText("Подтвердить удаление"));
+  }
+});
+
+it("keeps the mode clean when clicking the already selected role", () => {
+  settings = { ...settings, presets: [{
+    id: "x-old", name: "Архив", base: "custom",
+    stages: [{ id: "x-review", title: "Ревью", role: "reviewer", prompt: "Проверь", refresh: true, rounds: 2 }],
+  }] };
+  render(<Settings />);
+  fireEvent.click(screen.getByLabelText("Редактировать Архив"));
+  fireEvent.click(screen.getByRole("button", { name: "Ревьюер", pressed: true }));
+  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("opens a text-only decision without approving it", () => {
+  const r = run();
+  r.decision = { plan: false, receipt: 1 };
+  rows = [r];
+  render(<Board subPath="" />);
+  fireEvent.click(screen.getByText("Открыть результат"));
+  screen.getByText("Вернуть на доработку");
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("allows selecting the first mode after the selected preset was deleted", () => {
+  settings = { ...settings, presets: [{
+    id: "x-old", name: "Архив", base: "custom",
+    stages: [{ id: "x-review", title: "Ревью", role: "author", prompt: "Проверь", refresh: true }],
+  }] };
+  const view = render(<Board subPath="new/thr_a" />);
+  const mode = screen.getByLabelText("Режим") as HTMLSelectElement;
+  fireEvent.change(mode, { target: { value: "x-old" } });
+  settings = { ...settings, presets: [] };
+  view.rerender(<Board subPath="new/thr_a" />);
+  expect(mode.selectedOptions[0].text).toBe("Режим удалён");
+  fireEvent.change(mode, { target: { value: "task" } });
+  screen.getByLabelText("Роль текущего треда");
 });

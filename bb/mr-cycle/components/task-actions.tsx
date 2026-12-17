@@ -1,19 +1,57 @@
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import { rpcContract } from "../contract";
 import { peer, stepLabel } from "../routes";
 import { useState } from "react";
-import { missingParticipant, nextStops, stopLabels, type Command, type Card, type Step } from "../pipeline";
+import {
+  jsonData,
+  missingParticipant,
+  nextStops,
+  stopLabels,
+  type Command,
+  type Card,
+  type Step,
+} from "../pipeline";
+
+export function useRunCommand(run: Card, onSuccess?: (input: Omit<Command, "id">) => void) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function submit(input: Omit<Command, "id">) {
+    setBusy(true);
+    setError("");
+    try {
+      await rpc.call("change", jsonData({ ...input, id: run.id }));
+      onSuccess?.(input);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, error, setError, submit };
+}
 
 type Actions = { disabled: boolean; act: (input: Omit<Command, "id">) => Promise<void> };
-export function ReviewResult({ run, act, disabled }: Actions & { run: Card }) {
+export function ReviewResult({
+  run,
+  act,
+  disabled,
+  preview = false,
+}: Actions & { run: Card; preview?: boolean }) {
   const [feedback, edit] = useState<string>();
   const plan = run.decision?.plan ?? true;
   const step = plan ? peer(run.step, "plan") : run.step;
   return (
-    <section>
-      <b>{plan ? "Проверенный план · " + run.revision?.slice(0, 10) : run.label}</b>
-      <p>{run.lastSummary}</p>
+    <section className={preview ? "pc-feedback" : undefined}>
+      {!preview && (
+        <>
+          <b>{plan ? "Проверенный план · " + run.revision?.slice(0, 10) : run.label}</b>
+          <p>{run.lastSummary}</p>
+        </>
+      )}
       {feedback === undefined ? (
         <button type="button" disabled={disabled} onClick={() => edit("")}>
-          Вернуть на доработку
+          {preview ? "На доработку" : "Вернуть на доработку"}
         </button>
       ) : (
         <>

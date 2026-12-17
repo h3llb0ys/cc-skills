@@ -338,3 +338,13 @@ test("older pipeline responses retain phase names without inventing a total", ()
   assert.equal(activity([], pipelineRun.parse(pipeline)).stage, "Окружение");
   assert.equal(activity([], { ...pipeline, step: "7.2" }).stage, "Шаг 7.2");
 });
+
+test("pipeline attention follows actual decisions, including nested and custom steps", () => {
+  const status = (fields: object) => activity([], pipelineRun.parse({ ...pipeline, ...fields }));
+  assert.equal(status({ step: "approval", presenting: true }).reason, "");
+  assert.equal(status({ step: "nested:approval" }).reason, "Согласовать план");
+  assert.equal(status({ step: "spec", decision: { plan: false } }).reason, "Согласовать результат");
+  assert.equal(status({ step: "custom", decision: { plan: false } }).approval, true);
+  assert.equal(status({ atBreakpoint: true }).reason, "Пауза перед этапом");
+  assert.equal(status({ decision: { plan: true }, issue: { question: "Почему?" } }).approval, false);
+});

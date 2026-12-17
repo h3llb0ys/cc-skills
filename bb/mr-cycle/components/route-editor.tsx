@@ -1,6 +1,9 @@
 import { useState, useRef, useEffect } from "react";
 import {
   Layers,
+  Star,
+  ChevronRight,
+  ShieldCheck,
   ArrowUp,
   ArrowDown,
   Copy,
@@ -87,6 +90,7 @@ export function RouteEditor({
 }: Props) {
   const { stages } = value;
   const [selection, choose] = useState(initialStage ?? value.stages.find((s) => missingField(s))?.id);
+  const [detail, showDetail] = useState(!!selection);
   const drag = useRef<string | undefined>(undefined);
   const index = Math.max(
     0,
@@ -130,7 +134,7 @@ export function RouteEditor({
     if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop;
     if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight)
       list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
-  }, [index]);
+  }, [index, detail]);
   const pin = stage.id === current;
   const outside = index >= last;
   const frozen = readonly || index < locked || outside;
@@ -158,6 +162,7 @@ export function RouteEditor({
     update(list, stages[from].id);
   }
   function add(item: Item) {
+    showDetail(true);
     if (
       "include" in item &&
       stages.length === 1 &&
@@ -187,7 +192,13 @@ export function RouteEditor({
           />
         </label>
       )}
-      <div className="tp-grid">
+      {problem && <small role="alert">{problem}</small>}
+      {missingField(stage) && (
+        <small role="alert">
+          Шаг {index + 1} · заполните {missingField(stage)}
+        </small>
+      )}
+      <div className="tp-grid" data-detail={detail}>
         <div>
           <div className="pc-flex">
             <strong>Шаги · {stages.length}</strong>
@@ -221,7 +232,10 @@ export function RouteEditor({
                   );
                   drag.current = undefined;
                 }}
-                onClick={() => choose(s.id)}
+                onClick={() => {
+                  choose(s.id);
+                  showDetail(true);
+                }}
               >
                 {movable(i) ? <GripVertical /> : <LockKeyhole />}
                 <span>{i + 1}</span>
@@ -230,16 +244,11 @@ export function RouteEditor({
                   {title(s) || "Без названия"}
                   <small>{"include" in s ? "Сценарий" : performers[s.role]}</small>
                 </span>
+                {!("include" in s) && needsApproval(s) && <ShieldCheck aria-label="С согласованием" />}
                 {stops.includes(s.id) && <Pause aria-label="Запланирована пауза" />}
               </button>
             ))}
           </div>
-          {problem && <small role="alert">{problem}</small>}
-          {missingField(stage) && (
-            <small role="alert">
-              Шаг {index + 1} · заполните {missingField(stage)}
-            </small>
-          )}
           <div className="tp-insert">
             {" "}
             <button className="pc-outline" type="button" disabled={!addable} onClick={() => add(blank())}>
@@ -263,6 +272,9 @@ export function RouteEditor({
         </div>
         <section className="pc-stack tp-fields">
           <div className="pc-flex">
+            <button type="button" className="tp-back" onClick={() => showDetail(false)}>
+              ‹ К шагам · {index + 1}/{stages.length}
+            </button>
             <b>
               {linked ? "Сценарий" : "Этап"} {index + 1}
             </b>
@@ -364,25 +376,23 @@ export function RouteEditor({
                   onChange={(e) => patch({ title: e.target.value })}
                 />
               </label>
-              <label>
-                Исполнитель
-                <select
-                  disabled={frozen}
-                  value={stage.role}
-                  onChange={(e) => {
-                    const role = e.target.value as Stage["role"];
-                    patch({ role, rounds: undefined });
-                  }}
-                >
-                  {Object.entries(performers)
-                    .filter(([v]) => v !== "reviewer" || stage.role === v)
-                    .map(([v, name]) => (
-                      <option key={v} value={v}>
-                        {name}
-                      </option>
-                    ))}
-                </select>
-              </label>
+              <fieldset className="tp-performer" disabled={frozen}>
+                <legend>Исполнитель</legend>
+                {Object.entries(performers)
+                  .filter(([v]) => v !== "reviewer" || stage.role === v)
+                  .map(([role, name]) => (
+                    <button
+                      key={role}
+                      type="button"
+                      aria-pressed={stage.role === role}
+                      onClick={() => {
+                        if (stage.role !== role) patch({ role: role as Stage["role"], rounds: undefined });
+                      }}
+                    >
+                      {name}
+                    </button>
+                  ))}
+              </fieldset>
               {isCustom(stage.id) && stage.role === "reviewer" && !stage.rounds && (
                 <small>Для новых запусков автор поручит проверку независимому ревьюеру в сабтреде.</small>
               )}
@@ -589,7 +599,7 @@ export function ModeLibrary({
       presets: presets.filter((m) => m.id !== id),
       defaultId: cfg.defaultId === id ? undefined : cfg.defaultId,
     });
-    select("");
+    back();
   }
   if (current)
     return (
@@ -642,6 +652,18 @@ export function ModeLibrary({
     );
   return (
     <div className="pc-stack tp-library">
+      <div className="pc-flex">
+        <strong>Режимы</strong>
+        <button
+          disabled={presets.length >= 64}
+          type="button"
+          className="tp-end pc-outline"
+          onClick={() => add({ id: newId(), name: "Новый режим", base: "custom", stages: [blank()] })}
+        >
+          ＋ Создать режим
+        </button>
+      </div>
+      <small>Звёздочка задаёт режим для новых запусков.</small>
       {all.map((m) => {
         let count;
         try {
@@ -650,36 +672,52 @@ export function ModeLibrary({
           /* incomplete draft */
         }
         const modified = isBuiltin(m.id) && cfg.overrides?.[m.id];
+        const selected = (cfg.defaultId ?? cfg.mode) === m.id;
         return (
-          <div key={m.id} className="pc-flex">
-            <strong style={{ flex: 1 }}>{m.name || "Без названия"}</strong>
-            <span className="pc-sub">
-              {modified && "Изменён · "}
-              {count ? "Этапов " + count : "Проверьте шаги"}
-            </span>
+          <div key={m.id} className="tp-mode">
             <button
               type="button"
-              className="pc-outline"
-              aria-label={"Редактировать " + m.name}
-              onClick={() => select(m.id)}
+              aria-pressed={selected}
+              title="По умолчанию"
+              aria-label={"По умолчанию · " + m.name}
+              onClick={() =>
+                edit(
+                  m.id === "task" || m.id === "cycle"
+                    ? { mode: m.id, defaultId: undefined }
+                    : { defaultId: m.id },
+                )
+              }
             >
-              Редактировать
+              <Star fill={selected ? "currentColor" : "none"} />
             </button>
-            <button type="button" aria-label={"Копировать " + m.name} onClick={() => add(copyRecipe(m))}>
-              Копировать
+            <button
+              type="button"
+              className="tp-open"
+              aria-label={"Редактировать " + m.name}
+              onClick={() => {
+                setInitial(undefined);
+                select(m.id);
+              }}
+            >
+              <strong>{m.name || "Без названия"}</strong>
+              <span className="pc-sub">
+                {modified && "Изменён · "}
+                {count ? "Этапов " + count : "Проверьте шаги"}
+              </span>
+              <ChevronRight />
+            </button>
+            <button
+              type="button"
+              title="Копировать"
+              disabled={presets.length >= 64}
+              aria-label={"Копировать " + m.name}
+              onClick={() => add(copyRecipe(m))}
+            >
+              <Copy />
             </button>
           </div>
         );
       })}
-      <div className="pc-flex">
-        <button
-          type="button"
-          className="pc-outline"
-          onClick={() => add({ id: newId(), name: "Новый режим", base: "custom", stages: [blank()] })}
-        >
-          ＋ Создать режим
-        </button>
-      </div>
     </div>
   );
 }

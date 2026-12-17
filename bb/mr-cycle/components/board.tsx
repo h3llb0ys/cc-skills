@@ -23,6 +23,7 @@ import { useAttention } from "../../shared-ui/tasks/task-hooks";
 import { TaskPanel } from "../../shared-ui/tasks/task-board";
 import type { EditorProps, BoardTools } from "../../shared-ui/tasks/board-tools";
 import { ThreadForm } from "./thread-form";
+import { BoardDecision } from "./documents";
 import { TaskCard } from "./task-card";
 import { RouteEditor, missingField } from "./route-editor";
 import { op, hasTask, expand, type Recipe, type Template, validateRoute } from "../routes";
@@ -220,6 +221,7 @@ export function Launch({
         <div className="tp-checkout">
           <strong>{input.goal}</strong>
           <div title={input.worktree?.path}>{input.worktree?.branch}</div>
+          {!!input.criteria.length && <div className="tp-criteria">{input.criteria.join("\n")}</div>}
           <small>
             Автор · {selected?.displayTitle}
             {task && " · Координатор " + coordinatorThread?.displayTitle}
@@ -310,7 +312,7 @@ export function Launch({
             </label>
           )}
           {task && (
-            <div className="pc-stack">
+            <div className="pc-flex pc-fields">
               <label>
                 Роль текущего треда
                 <select
@@ -324,6 +326,23 @@ export function Launch({
                   <option value="author">Автор</option>
                 </select>
               </label>
+              {!asAuthor && (
+                <label>
+                  Автор
+                  <select
+                    name="author"
+                    value={author}
+                    onChange={(e) => {
+                      setAuthor(e.target.value);
+                      setRole(false);
+                      context.changeAuthor();
+                    }}
+                  >
+                    <option value="new">Создать отдельный тред автора</option>
+                    {participants}
+                  </select>
+                </label>
+              )}
               {asAuthor && (
                 <label>
                   Отдельный координатор
@@ -424,25 +443,6 @@ export function Launch({
       <details className="pc-advanced" open={rerun ? true : undefined}>
         <summary>Дополнительные параметры</summary>
         <div className="pc-stack">
-          <div className="pc-flex pc-fields">
-            {task && !asAuthor && (
-              <label>
-                Автор
-                <select
-                  name="author"
-                  value={author}
-                  onChange={(e) => {
-                    setAuthor(e.target.value);
-                    setRole(false);
-                    context.changeAuthor();
-                  }}
-                >
-                  <option value="new">Создать отдельный тред автора</option>
-                  {participants}
-                </select>
-              </label>
-            )}
-          </div>
           {!task && (
             <textarea
               {...context.field("criteria", context.criteria)}
@@ -514,36 +514,30 @@ function Editor(props: EditorProps & { profile?: SettingsData }) {
     choice ?? props.mode ?? (threadId ? (profile?.defaultId ?? profile?.mode ?? "task") : "thread");
   const presets = profile ? otherModes(profile) : [];
   const preset = presets.find((x) => x.id === mode);
+  const missing = profile && mode !== "thread" && mode !== "cycle" && mode !== "task" && !preset;
   return (
     <div className="pc pc-stack">
-      <div className="cb-modes tp-modes">
-        {!threadId && (
-          <button aria-pressed={mode === "thread"} onClick={() => setMode("thread")}>
-            Просто тред
-          </button>
-        )}
-        <button aria-pressed={mode === "task"} onClick={() => setMode("task")}>
-          Task Pipeline
-        </button>
-        <button aria-pressed={mode === "cycle"} onClick={() => setMode("cycle")}>
-          MR Cycle
-        </button>
-        {!!presets.length && (
-          <select aria-label="Свой режим" value={preset?.id ?? ""} onChange={(e) => setMode(e.target.value)}>
-            <option value="" disabled>
-              Другие режимы…
+      <label>
+        Режим
+        <select value={mode} onChange={(e) => setMode(e.target.value)}>
+          {missing && (
+            <option value={mode} disabled>
+              Режим удалён
             </option>
-            {presets.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
+          )}
+          {!threadId && <option value="thread">Просто тред</option>}
+          <option value="task">Task Pipeline</option>
+          <option value="cycle">MR Cycle</option>
+          {presets.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+      </label>
       {mode === "thread" ? (
         <ThreadForm {...props} />
-      ) : profile && mode !== "cycle" && mode !== "task" && !preset ? (
+      ) : missing ? (
         <p role="alert">Режим удалён. Выберите другой.</p>
       ) : profile ? (
         <Launch
@@ -655,6 +649,17 @@ export function Board({ subPath }: { subPath: string }) {
     editor: (props) => (
       <Editor key={JSON.stringify([props.threadId, props.mode])} {...props} profile={profile.data} />
     ),
+    decision: (id, open) => {
+      const run = runs.find((r) => r.id === id);
+      if (!run) return null;
+      return run.decision && !run.decision.file ? (
+        <button className="tp-decision" onClick={open}>
+          Открыть результат
+        </button>
+      ) : (
+        <BoardDecision key={run.id + ":" + run.updated} run={run} />
+      );
+    },
     card: (id) => {
       const run = runs.find((r) => r.id === id);
       return run ? <TaskCard key={run.id} run={run} drafts={drafts} expanded /> : null;

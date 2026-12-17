@@ -1,24 +1,12 @@
 import { useEffect, useState, type ComponentProps } from "react";
-import {
-  experimental_Icon as Icon,
-  useBbNavigate,
-  useRpc,
-  experimental_useRpcQuery,
-} from "@get-bb/plugin-sdk/app";
+import { experimental_Icon as Icon, useBbNavigate, experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
+import { pipelineStatus } from "../../shared-ui/tasks/pipeline-status";
 import { rpcContract } from "../contract";
 import { stepLabel } from "../routes";
 import { approvalAction, Documents } from "./documents";
 import { RunRoute } from "./run-route";
-import {
-  pendingDecision,
-  nextStops,
-  canAssist,
-  isActive,
-  stageProgress,
-  type Command,
-  type Card,
-} from "../pipeline";
-import { ContinueTask, Question, TaskMenu, ReviewResult } from "./task-actions";
+import { pendingDecision, nextStops, canAssist, isActive, stageProgress, type Card } from "../pipeline";
+import { ContinueTask, Question, TaskMenu, ReviewResult, useRunCommand } from "./task-actions";
 
 // The banner can be mounted inside the composer. Its controls must never submit a message.
 function Button(props: ComponentProps<"button">) {
@@ -32,14 +20,14 @@ const completed = {
   local: "Локально готово",
 };
 
-function status(r: Card) {
+function status(r: Card, signal: ReturnType<typeof pipelineStatus>) {
   if (r.stopped) return "Остановлено";
   if (r.step === "done" && r.request.endAt) return "Завершено · " + stepLabel(r, r.request.endAt);
   if (r.step === "done") return r.profile.mode === "cycle" ? "Готово" : completed[r.profile.stop];
   if (r.error) return "Сбой";
   if (r.atBreakpoint) return "Перед этапом";
+  if (signal.approval) return signal.reason;
   if (r.paused) return "Пауза";
-  if (r.decision) return "На согласовании";
   if (r.kind === "review") return r.pending ? "На ревью" : "В очереди";
   if (r.kind === "resolve") return "Разбор ревью";
   return stepLabel(r, r.step);
@@ -111,12 +99,19 @@ export function TaskCard({
   drafts?: Map<string, string>;
 }) {
   const [view, setView] = useState(expanded ? "detail" : "");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
   const nav = useBbNavigate();
-  const rpc = useRpc<typeof rpcContract>();
+  const {
+    busy,
+    error,
+    setError,
+    submit: act,
+  } = useRunCommand(r, (input) => {
+    if (input.action === "answer" && r.issue) drafts?.delete(r.id + "#" + r.issue.question);
+    setView(expanded ? "detail" : "");
+  });
   const done = !isActive(r);
-  const label = status(r);
+  const signal = pipelineStatus(r);
+  const label = status(r, signal);
   const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
   const hint = !done && (r.paused || r.error) ? stepLabel(r, r.step) : r.request.goal;
   const waiting = !!pendingDecision(r);
@@ -129,29 +124,16 @@ export function TaskCard({
     setView(view === to ? (expanded ? "detail" : "") : to);
     setError("");
   };
-  async function act(input: Omit<Command, "id">) {
-    setBusy(true);
-    setError("");
-    try {
-      await rpc.call("change", { ...input, id: r.id });
-      if (input.action === "answer" && r.issue) drafts?.delete(r.id + "#" + r.issue.question);
-      setView(expanded ? "detail" : "");
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
+  const menuPause = waiting || assist || !!r.issue;
   const pauseButton = !done && !r.afterAnswer && (!assist || !r.paused) && (
     <Button
-      className={waiting ? "pc-outline" : undefined}
+      className={menuPause ? "pc-outline" : undefined}
       disabled={busy}
-      title={waiting ? undefined : r.paused ? "Продолжить" : "Пауза после текущего хода"}
+      title={menuPause ? undefined : r.paused ? "Продолжить" : "Пауза после текущего хода"}
       onClick={() => void act({ action: r.paused ? "resume" : "pause" })}
     >
       <Icon name={r.paused ? "Play" : "Pause"} />
-      {waiting && (r.paused ? "Снять паузу" : "Поставить на паузу")}
+      {menuPause && (r.paused ? "Снять паузу" : "Поставить на паузу")}
     </Button>
   );
 
@@ -170,9 +152,7 @@ export function TaskCard({
             >
               <i
                 className="pc-dot"
-                data-state={
-                  done ? "done" : r.paused || r.error || r.issue || waiting ? "attention" : "active"
-                }
+                data-state={done ? "done" : r.paused || signal.reason ? "attention" : "active"}
               />
               <strong>{r.request.key}</strong>
               {(!path || label !== stepLabel(r, r.step)) && <span className="pc-label">{label}</span>}
@@ -222,7 +202,7 @@ export function TaskCard({
             {approval.action === "continue" ? "Согласовать и реализовать" : "Согласовать"}
           </Button>
         )}
-        {!waiting && pauseButton}
+        {!menuPause && pauseButton}
         {!r.stopped && (
           <Button title="Управление" onClick={() => toggle("menu")}>
             <Icon name="Ellipsis" />
@@ -348,7 +328,7 @@ export function TaskCard({
             </div>
           )}
           {view === "route" && <RunRoute key={r.id} run={r} act={act} disabled={busy} />}
-          {view === "menu" && waiting && pauseButton}
+          {view === "menu" && menuPause && pauseButton}
           {view === "menu" && !r.stopped && (
             <TaskMenu
               key={[r.step, r.kind, r.round, !!r.pending, !!r.pending?.submitted].join("-")}

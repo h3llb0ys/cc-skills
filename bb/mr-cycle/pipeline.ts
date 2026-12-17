@@ -1,3 +1,4 @@
+import { legacyApproval } from "../shared-ui/tasks/pipeline-status";
 import { checkProduction, continueReview, repeatTests } from "./legacy-review";
 import { z } from "zod";
 import {
@@ -355,7 +356,7 @@ export function rerunDraft(r: Run) {
 // Older snapshots already at the decision must not send another turn.
 export function pendingDecision(r: Pick<Run, "step" | "presenting" | "decision" | "plan">) {
   if (r.decision) return r.decision;
-  if (op(r.step) === "approval" && !r.presenting) return { plan: true, file: r.plan, receipt: undefined };
+  if (legacyApproval(r)) return { plan: true, file: r.plan, receipt: undefined };
 }
 export const isActive = (r: Pick<Run, "step" | "stopped">) => r.step !== "done" && !r.stopped;
 // Only a requested intermediate result can be extended. A stopped or locally complete run stays closed.

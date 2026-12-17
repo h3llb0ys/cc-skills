@@ -18,6 +18,7 @@ export type EditorProps = {
 
 export type BoardTools = Feed & {
   editor(props: EditorProps): ReactNode;
+  decision?(id: string, open: () => void): ReactNode;
   card(id: string): ReactNode;
   history(query: string): ReactNode;
   historyCount: number;

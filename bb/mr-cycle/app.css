@@ -447,7 +447,7 @@
 
 /* The same editor fits settings, the board inspector and the composer. */
 .tp-editor {container-type:inline-size}
-.tp-grid {display:grid;grid-template-columns: minmax(0,1fr) minmax(0,1.15fr);align-items:start;gap:14px}
+.tp-grid {display:grid;grid-template-columns: minmax(200px,32%) minmax(0,1fr);align-items:start;gap:14px}
 .tp-grid svg{width:15px;height:15px;flex-shrink:0}
 .tp-route{position:relative;max-height:390px;overflow:auto;scrollbar-width:thin;margin-top:6px}
 .pc .tp-route button{width:100%;text-align:left;justify-content:flex-start;gap:8px;overflow-wrap:anywhere;padding:9px 5px}
@@ -467,25 +467,35 @@
 .pc .tp-editor :is(input:not([type=checkbox]),textarea,select){width:100%;min-width:0;box-sizing:border-box}
 @container(max-width:550px){
  .tp-grid{grid-template-columns:minmax(0,1fr)}
- .tp-route{position:relative;max-height:190px}
+ .tp-grid[data-detail=true]>div,.tp-grid[data-detail=false]>.tp-fields,.tp-fields>.pc-flex:first-child>b{display:none}
+ .pc .tp-grid .tp-back{display:inline-flex;color:var(--brand)}
 }
-.pc .tp-modes {flex-wrap:wrap}
-.pc .tp-modes select {flex:1 1 144px;min-width:0}
+.pc button.tp-back {display:none}
+.tp-performer {display:flex;flex-wrap:wrap;gap:3px;padding:3px;border:0;border-radius:8px;min-width:0;margin:0;background:var(--muted)}
+.tp-performer legend {font-size:12px;margin-bottom:4px;float:left;width:100%}
+.tp-performer button {flex:1}
+.pc .tp-performer button[aria-pressed=true] {background:var(--card);box-shadow:0 1px 3px #0001}
 .pc .tp-route button span {min-width:0}
 
 .pc-settings { container-type: inline-size; }
 .pc-settings .tp-content { border: 0; margin: 0; padding: 0; }
 .pc-settings .tp-route button:not([aria-pressed="true"]):not(:hover) { background: transparent; }
 .pc-settings .tp-route button { border: 0; }
-.tp-library > div { padding-top: 10px; border-top: 1px solid var(--border); }
+.tp-library > .tp-mode { padding-top: 10px; border-top: 1px solid var(--border); }
 .tp-footer { border-top: 1px solid var(--border); padding-top: 12px; }
 @container (max-width: 550px) {
   .tp-footer .pc-sub { display: none; }
   .tp-footer .pc-primary { margin-left: auto; }
 }
-@container (max-width: 350px) {
-  .tp-library strong { flex-basis: 100% !important; }
-}
+.tp-mode {display:flex;align-items:center}
+.tp-mode svg {width:15px;height:15px;flex:none}
+.tp-mode button[aria-pressed=true] {color:var(--brand)}
+.pc .tp-open {display:flex;flex:1;min-width:0;text-align:left;gap:8px}
+.tp-open strong {flex:1;min-width:0;overflow-wrap:anywhere}
+.tp-reset summary {cursor:pointer;list-style:none;padding:6px}
+.pc-settings .tp-content {min-width:0}
+.pc-settings .tp-content>label {display:grid;gap:4px}
+.tp-criteria {white-space:pre-line;max-height:6em;overflow:auto;margin-block:6px}
 
 .tp-checkout { border-left: 2px solid var(--border); padding-left: 10px; overflow-wrap: anywhere; }
 .pc-launch .tp-checkout label { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
@@ -517,7 +527,23 @@
 .pc-plan-preview > .pc { padding:10px 14px; border-bottom:1px solid var(--border); }
 .pc-plan-preview .pc-primary { margin-left:auto; }
 .pc-plan-preview .pc-page { min-height:0; padding:16px; }
+
+.pc section.pc-feedback {padding:0;border:0}
+.pc-feedback:has(textarea) {flex-basis:100%}
+.pc-plan-preview .pc-flex:has(.pc-feedback textarea) > .pc-primary {display:none}
+.tp-decision {grid-column:2/-1;font-size:12px}
+.tp-decision svg {width:15px;height:15px}
+.pc-doc button span {max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-group {container-type:inline-size}
+.pc button.pc-all {color:var(--brand);font-size:12px}
+.pc-group .pc-attention {background:color-mix(in srgb,currentColor 9%,transparent);border-radius:5px;padding:1px 5px}
 @container (max-width: 540px) {
-  .pc-doc button span { display:none; }
-  .pc-progress span { display:none; }
+  .pc-row {flex-wrap:wrap;height:auto;justify-content:flex-end}
+  .pc-row button.pc-main,.pc-row .pc-board-step {flex-basis:100%}
+  .pc-row .pc-progress {margin-left:auto}
+  .pc-row .pc-doc {margin-right:auto}
+  .pc-row .pc-doc button span {max-width:90px}
+  .pc-group-header {flex-wrap:wrap}
+  .pc button.pc-group-title {padding:6px;gap:4px;flex-basis:195px}
+  .pc-group-title svg:first-child {display:none}
 }
