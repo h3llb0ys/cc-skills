@@ -6,7 +6,7 @@ import {
   activity,
 
   taskSections,
-  closeTarget,
+  canExecute,
   indexThreads,
   badges,
   resolveThreads,
@@ -224,37 +224,7 @@ test("disabled GitLab only permits Jira-only rows, missing snapshots still block
   assert.equal(resolveMrs(["t"], [], owners, {}).known, false);
 });
 
-test("closing uses the nearest common Companion parent or the task thread", () => {
-  const local = { path: "/companion" };
-  const work = { path: "/service" };
-  const threads = [
-    { id: "top", status: "idle", environment: local },
-    { id: "parent", status: "idle", environment: local, parentThreadId: "top" },
-    { id: "a", status: "idle", environment: work, parentThreadId: "parent" },
-    { id: "b", status: "idle", environment: local, parentThreadId: "parent" },
-    { id: "other", status: "idle", environment: work },
-  ];
-  threads.push(
-    { id: "author", parentThreadId: "other", status: "idle", environment: work },
-    { id: "review", parentThreadId: "other", status: "idle", environment: work },
-  );
-  const target = (...groups: string[][]) => closeTarget(groups, threads, local.path)?.id;
-  assert.equal(target(["b"]), "b");
-  assert.equal(target(["a"]), "parent");
-  assert.equal(target(["a"], ["b"]), "parent");
-  assert.equal(target(["a", "b"]), "parent");
-  assert.equal(target(["other"]), "other");
-  assert.equal(target(["other", "author"]), "other");
-  assert.equal(target(["author"], ["review"]), "other");
-  assert.equal(target(["author"]), "author");
-  assert.equal(target(["b"], ["other"]), undefined);
-  assert.equal(target(["a", "other"]), undefined);
-  assert.equal(target(["b"], []), undefined);
-  threads[1].status = "active";
-  assert.equal(target(["a"]), "top");
-});
-
-test("never dispatch to hidden, archived, queued or waiting threads", () => {
+test("registration excludes hidden, archived, queued or waiting threads", () => {
   const idle = { id: "a", status: "idle", environment: { path: "/root" } };
   for (const flags of [
     { isArchived: true },
@@ -264,7 +234,7 @@ test("never dispatch to hidden, archived, queued or waiting threads", () => {
     { status: "starting" },
     { environment: null },
   ]) {
-    assert.equal(closeTarget([["a"]], [{ ...idle, ...flags }], "/root"), undefined);
+    assert.equal(canExecute({ ...idle, ...flags }), false);
   }
 });
 

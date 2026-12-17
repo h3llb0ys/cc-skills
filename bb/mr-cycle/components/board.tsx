@@ -7,6 +7,7 @@ import {
   launchSchema,
   nextStops,
   isActive,
+  isDocument,
   reviewOrder,
   type SettingsData,
   type Role,
@@ -44,6 +45,7 @@ export function Launch({
 
   const [stop, setStop] = useState(profile.stop);
   const stages = (route ?? base).stages;
+  const queuedReview = stages.some((s) => s.role === "reviewer" || isDocument(s.id));
   const stopIndex = mode === "task" ? stages.findIndex((s) => s.id === stop) : -1;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -318,15 +320,19 @@ export function Launch({
                 </select>
               </label>
             )}
-            <label>
-              Общий ревьюер
-              <select key={thread} name="reviewer">
-                <option value="">Переиспользовать выделенный или создать</option>
-                {participants}
-              </select>
-            </label>
+            {queuedReview && (
+              <label>
+                Общий ревьюер
+                <select key={thread} name="reviewer">
+                  <option value="">Переиспользовать выделенный или создать</option>
+                  {participants}
+                </select>
+              </label>
+            )}
           </div>
-          <p className="pc-sub">При смене задачи и каждом ревью кода контекст ревьюера очищается.</p>
+          {queuedReview && (
+            <p className="pc-sub">Для документов и этапов с исполнителем «Ревьюер».</p>
+          )}
           {mode === "cycle" && (
             <textarea
               {...context.field("criteria", context.criteria)}

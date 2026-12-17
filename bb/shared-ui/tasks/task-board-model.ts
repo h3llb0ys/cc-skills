@@ -24,27 +24,6 @@ export function canExecute(t: Executor) {
   );
 }
 
-// Each selected task must lead to the same executor. Never pick a sibling by list order.
-export function closeTarget<T extends Executor>(groups: string[][], threads: readonly T[], root: string) {
-  if (!groups.length || groups.some(ids => !ids.length)) return;
-  const byId = new Map(threads.map(t => [t.id, t]));
-  const ids = [...new Set(groups.flat())];
-  const paths = ids.map(id => {
-    const parents = new Set<string>();
-    let node = byId.get(id);
-    while (node && !parents.has(node.id)) {
-      parents.add(node.id);
-      node = node.parentThreadId ? byId.get(node.parentThreadId) : undefined;
-    }
-    return parents;
-  });
-  const common = [...paths[0]]
-    .filter(id => paths.every(path => path.has(id)))
-    .map(id => byId.get(id)!)
-    .filter(canExecute);
-  return common.find(t => t.environment?.path === root) ?? common[0];
-}
-
 export const taskKey = (key: string) => jiraKey.test(key.toUpperCase()) ? key.toUpperCase() : key;
 export const pipelineId = (run: PipelineRun) => "pipeline:" + run.id;
 

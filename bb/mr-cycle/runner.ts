@@ -12,6 +12,7 @@ import {
   missingParticipant,
   move,
   settingsSchema,
+  upgradeSettings,
   editRun,
   isActive,
   isDocument,
@@ -47,7 +48,7 @@ export function runner(bb: BbPluginApi) {
   const { threads } = bb.sdk;
   const { runs, serial, persist } = runStore(bb);
   async function profile() {
-    return settingsSchema.parse((await kv.get(PROFILE)) ?? {});
+    return upgradeSettings(settingsSchema.parse((await kv.get(PROFILE)) ?? {}));
   }
   const active = () => [...runs.values()].filter(isActive);
   const forAuthor = (id: string) => active().find((r) => r.author === id);
@@ -107,9 +108,7 @@ export function runner(bb: BbPluginApi) {
       r.step === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
     // Reviewers can be in a different environment with a different edition of the same skill.
     if (r.kind !== "work") {
-      const last = [...r.history]
-        .reverse()
-        .find((h) => h.step === r.step && h.report.outcome !== "blocked" && h.report.outcome !== "stale");
+      const last = [...r.history].reverse().find((h) => h.step === r.step && h.report.outcome === "done");
       if (last?.report.skillFile) return { document, skillFile: last.report.skillFile };
     }
     const authorEnv =
@@ -177,7 +176,7 @@ export function runner(bb: BbPluginApi) {
     if (r.step === "setup" && r.profile.companion) r.pending.registerWork = true;
     r.nextRole = undefined;
     await persist(r);
-    const text = prompt(r);
+    const { message, text } = prompt(r);
     const execution = jsonData({ model: config.model, reasoningLevel: config.reasoningLevel });
     if (actor) {
       await threads.send({
@@ -185,7 +184,10 @@ export function runner(bb: BbPluginApi) {
         mode: "start",
         ...execution,
         originPluginId: bb.pluginId,
-        input: [{ type: "text", visibility: "agent-only", mentions: [], text }],
+        input: [
+          ...(message ? [{ type: "text" as const, mentions: [], text: message }] : []),
+          { type: "text", visibility: "agent-only", mentions: [], text },
+        ],
       });
       return;
     }
@@ -198,7 +200,7 @@ export function runner(bb: BbPluginApi) {
       title: review ? "MR Cycle · Общее ревью" : r.request.key + " · " + r.request.goal.slice(0, 80),
       ...execution,
       pluginMetadata: { assignment: assignment(token) },
-      prompt: text,
+      prompt: message + text,
     });
     r.pending.actor = child.id;
     if (review) r.reviewer = child.id;
@@ -600,6 +602,7 @@ export function runner(bb: BbPluginApi) {
     save: (cfg: SettingsData) =>
       serial(async () => {
         const current = await profile();
+        cfg = upgradeSettings(settingsSchema.parse(cfg));
         if (current.version !== cfg.version) throw Error("Настройки изменились. Обновите список режимов.");
         for (const id of ["cycle", "task"] as const) {
           if (cfg.overrides?.[id]) validateRoute(configuredMode(cfg, id));

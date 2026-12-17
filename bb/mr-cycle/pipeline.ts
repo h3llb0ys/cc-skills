@@ -12,6 +12,7 @@ import {
   builtIn,
   stepLabel,
   getStage,
+  promptStage,
   isReviewStage,
   routeIds,
   validateRoute,
@@ -28,7 +29,6 @@ export const gateLabels = {
   rules: "Перечитывание правил",
   proof: "Доказательства проверок",
   rounds: "Дополнительные раунды документов",
-  review: "Повторное ревью кода",
 };
 const line = (max: number) => z.string().trim().min(1).max(max);
 const hash = z.string().regex(/^[a-f0-9]{64}$/, "Нужен полный SHA-256");
@@ -90,6 +90,18 @@ export const settingsSchema = profileSchema.extend({
   version: z.number().int().nonnegative().optional(),
 });
 export type SettingsData = z.infer<typeof settingsSchema>;
+export function upgradeSettings(cfg: SettingsData) {
+  for (const stages of [
+    cfg.overrides?.task,
+    cfg.overrides?.cycle,
+    ...(cfg.presets ?? []).map((m) => m.stages),
+  ]) {
+    stages?.forEach((s, i) => {
+      stages[i] = promptStage(s);
+    });
+  }
+  return cfg;
+}
 export function configuredMode(cfg: SettingsData, id: Profile["mode"]) {
   const recipe = builtIn(id, cfg.refresh);
   recipe.stages = cfg.overrides?.[id] ?? recipe.stages;
@@ -148,7 +160,7 @@ export type Launch = z.infer<typeof launchSchema>;
 export const reportSchema = z
   .object({
     token: line(64),
-    outcome: z.enum(["done", "lgtm", "changes", "blocked", "stale", "skipped"]),
+    outcome: z.enum(["done", "lgtm", "changes", "blocked", "failed", "stale", "skipped"]),
     summary: line(1400),
     proof: line(1800).optional(),
     rules: line(600).optional(),
@@ -187,6 +199,8 @@ export const boardOrigin = z.union([
   z.object({ threadId: thread }),
 ]);
 export const runSchema = z.object({
+  // Runs already in progress must keep the receipt contract they started with.
+  promptOnly: z.literal(true).optional(),
   boardOrigin: boardOrigin.optional(),
   requestOwner: thread.optional(),
   recipe: recipeSchema.optional(),
@@ -383,7 +397,8 @@ export function begin(
   const chosen = request.modeId ?? request.mode ?? defaults.defaultId ?? defaults.mode;
   const saved = catalog(defaults).find((m) => m.id === chosen || m.name === chosen);
   if (!saved) throw Error("Режим не найден. Проверьте список режимов.");
-  const recipe = route ?? saved;
+  const source = route ?? saved;
+  const recipe = { ...source, stages: source.stages.map(promptStage) };
   if (recipe.id !== saved.id || recipe.base !== saved.base) throw Error("Выбран другой режим.");
   validateRoute(recipe);
   validateStops(recipe, breakpoints);
@@ -417,6 +432,7 @@ export function begin(
   if (profile.mode === "task" && coordinator === author)
     throw Error("Для Task Pipeline нужен отдельный автор.");
   const run: Run = {
+    promptOnly: true,
     id,
     recipe,
     notes,
@@ -465,6 +481,12 @@ export function editRun(r: Run, input: Command) {
   if (input.expected !== r.updated) throw Error("Запуск изменился. Откройте маршрут заново.");
   const old = r.recipe ?? builtIn(r.profile.mode, r.profile.refresh);
   const next = input.route ?? old;
+  if (
+    next.stages.some(
+      (s) => s.rounds && !old.stages.some((prev) => prev.id === s.id && prev.rounds === s.rounds),
+    )
+  )
+    throw Error("Укажите число итераций в промпте автора.");
   if (next.base !== old.base || next.id !== old.id || next.name !== old.name)
     throw Error("Нельзя подменить режим запуска.");
   validateRoute(next);
@@ -499,6 +521,17 @@ export const isFinalCheck = (step: Step) => step === "verify" || step === "accep
 export const isReport = (step: Step) => isFinalCheck(step) || step === "9";
 export const checkProduction = (step: Step) => step.startsWith("7.") || step === "8";
 
+export function simpleStep(r: Run) {
+  return (
+    r.promptOnly &&
+    !!r.recipe &&
+    r.kind === "work" &&
+    r.step !== "setup" &&
+    !isDocument(r.step) &&
+    !isReviewStage(r)
+  );
+}
+
 export function sourceSpec(r: Run) {
   // Only the work report must include the path. The final resolution may have changed the hash.
   const spec = r.history.filter((h) => h.step === "spec" && h.report.outcome === "done");
@@ -525,6 +558,10 @@ function checkDocumentInputs(pending: NonNullable<Run["pending"]>, result: Repor
     throw Error("План и спецификация должны быть в разных файлах.");
 }
 
+function stopsStep({ outcome }: Report) {
+  return outcome === "blocked" || outcome === "failed" || outcome === "stale";
+}
+
 export function checkReport(r: Run, result: Report) {
   const reviewing = r.kind === "review";
   if (!r.pending || r.pending.token !== result.token) throw Error("Устаревший запрос.");
@@ -535,9 +572,10 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Разделите зависимую и независимую работу.");
   if (result.question && r.issue && result.question !== r.issue.question)
     throw Error("Сначала разрешите открытый вопрос.");
-  if (result.outcome === "blocked" || result.outcome === "stale") {
-    return;
-  }
+  if (stopsStep(result)) return;
+  const simple = simpleStep(r);
+  if (result.skip && r.kind !== "resolve")
+    throw Error("Пропуск раунда возможен только при разборе вердикта.");
   const warnings: string[] = [];
   if (result.workSkip) warnings.push("Work без коммита · " + result.workSkip);
   function missing(name: keyof Profile["gates"], message: string) {
@@ -549,14 +587,12 @@ export function checkReport(r: Run, result: Report) {
       !canSkip(r) ||
       result.productionChanged ||
       result.question ||
-      result.skip ||
-      result.revision !== r.revision ||
-      (r.revision && result.before !== r.revision)
+      (!simple && (result.revision !== r.revision || (r.revision && result.before !== r.revision)))
     )
       throw Error(
         "Пропустить можно только неприменимое поручение без изменений. При блокере верните blocked.",
       );
-    if (!result.rules && needsRules(r)) missing("rules", "Нет отчёта о перечитанных правилах.");
+    if (!simple && !result.rules && needsRules(r)) missing("rules", "Нет отчёта о перечитанных правилах.");
     return warnings.join(" ") || undefined;
   }
   if (r.pending.registerWork && !result.workCommit && !result.workSkip)
@@ -566,18 +602,22 @@ export function checkReport(r: Run, result: Report) {
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
   if (r.step === "setup" || r.step === "0") {
-    if (!result.workspace?.startsWith("/") || !result.baseline)
+    if (
+      (result.workspace && !result.workspace.startsWith("/")) ||
+      (!simple && (!result.workspace || !result.baseline))
+    )
       throw Error("Укажите абсолютный workspace и baseline.");
-    if (r.request.worktree && result.workspace !== r.request.worktree.path)
+    if (r.request.worktree && result.workspace && result.workspace !== r.request.worktree.path)
       throw Error("Автор вернул другой ворктри. Сверьте окружение и выбранный путь.");
   }
   if (r.step === "0" && r.plan && (!r.approval || result.planRevision !== r.plan.revision))
     throw Error("Сверьте согласованную редакцию плана. При расхождении верните stale.");
   if (r.step !== "setup" && r.workspace && result.workspace && r.workspace !== result.workspace)
     throw Error("Рабочее дерево изменилось. Верните stale.");
-  if (r.step !== "setup" && r.workspace && result.baseline && r.baseline !== result.baseline)
+  if (r.step !== "setup" && r.baseline && result.baseline && r.baseline !== result.baseline)
     throw Error("База изменилась. Верните stale.");
   checkDocumentInputs(r.pending, result, r.artifact);
+  if (simple) return;
   const document = isDocument(r.step);
   if (document && r.kind === "work") {
     const path = result.artifact;
@@ -609,8 +649,6 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Менялся проверяемый diff. Верните stale и повторите затронутые этапы.");
   if (checkProduction(r.step) && result.productionChanged === undefined)
     throw Error("Укажите productionChanged для решения о повторе пирамиды.");
-  if (result.skip && r.kind !== "resolve")
-    throw Error("Пропуск раунда возможен только при разборе вердикта.");
   if (!result.proof) missing("proof", "Нет доказательств проверки.");
   if (isFinalCheck(r.step) && result.evidence?.length !== r.request.criteria.length)
     missing("proof", "В evidence укажите результат для каждого критерия по порядку.");
@@ -663,7 +701,7 @@ export function settle(r: Run) {
   if (result.question && result.question !== r.pending.answered)
     r.issue = { question: result.question, blocked: result.blocked!, independent: result.independent! };
   r.pending = undefined;
-  if (result.outcome === "blocked" || result.outcome === "stale") {
+  if (stopsStep(result)) {
     r.needsRepeat = result.outcome === "stale";
     r.paused = true;
     r.error = result.summary;
@@ -671,12 +709,13 @@ export function settle(r: Run) {
   }
   if (result.outcome === "skipped") return advance(r, false);
   if (r.step === "setup" || r.step === "0") {
-    r.workspace = result.workspace;
-    r.baseline = result.baseline;
+    r.workspace = result.workspace ?? r.workspace ?? r.request.worktree?.path;
+    r.baseline = result.baseline ?? r.baseline;
   }
   const doc = isDocument(r.step);
   if (r.kind === "work" && (doc || isReviewStage(r))) r.artifact = result.artifact;
-  if (r.step !== "research" && r.step !== "setup") r.revision = result.revision;
+  if (simpleStep(r)) r.revision = undefined;
+  else if (r.step !== "research" && r.step !== "setup") r.revision = result.revision;
   r.links = [
     ...new Set([...r.links, ...(result.links ?? []), ...(doc && result.artifact ? [result.artifact] : [])]),
   ];
@@ -693,7 +732,7 @@ export function settle(r: Run) {
       ? r.round < rounds
       : doc
         ? r.round < r.profile.rounds
-        : r.round < 2 || (r.round === 2 && changed);
+        : r.step === "6" && (r.round < 2 || (r.round === 2 && changed));
     if (repeat && !result.skip) return queueReview(r);
     if (changed) {
       r.warning = "Последние правки после вердикта ревьюер не проверял.";
@@ -718,9 +757,10 @@ function advance(r: Run, productionChanged: boolean) {
   if (milestone || last) return move(r, "done");
   if (r.step === "plan" && r.approval && !r.issue) return move(r, "0");
   const index = route.indexOf(r.step);
-  const firstTest = route.findIndex((id) => id.startsWith("7."));
-  if (productionChanged && checkProduction(r.step) && firstTest >= 0 && firstTest <= index)
-    return move(r, route[firstTest]);
+  if (!r.promptOnly && productionChanged && checkProduction(r.step)) {
+    const firstTest = route.findIndex((id) => id.startsWith("7."));
+    if (firstTest >= 0 && firstTest <= index) return move(r, route[firstTest]);
+  }
   move(r, route[index + 1] ?? "done");
   if (r.issue && isReport(r.step)) {
     r.paused = true;

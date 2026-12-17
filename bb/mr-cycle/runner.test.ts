@@ -19,6 +19,12 @@ const checkout = {
   hostId: "host_a",
 };
 
+// A user-selected reviewer still goes through the shared queue, once.
+const queuedRoute = configuredMode(profileSchema.parse({}), "cycle");
+queuedRoute.stages[6] = {
+  ...queuedRoute.stages[6], id: "x-review", role: "reviewer", prompt: "Check API",
+};
+
 function harness() {
   const skills = [
     { name: "superpowers:brainstorming", filePath: "/other/brainstorming/SKILL.md" },
@@ -133,11 +139,17 @@ function harness() {
     },
     state,
     start,
+    startQueued: (key = "X", who = author, reviewerThread = reviewer) =>
+      engine.launch(launchSchema.parse({ key, goal: "API", reviewerThread, route: queuedRoute }), who),
     submit,
     idle,
     next,
     send,
-    prompt: () => send.mock.calls.at(-1)![0].input[0].text,
+    prompt: () => send.mock.calls.at(-1)![0].input.map(i => i.text).join(""),
+    legacy(id: string) {
+      delete (values.get("run:" + id) as Run).promptOnly;
+      engine = runner(bb);
+    },
     values,
     skills,
     callRpc,
@@ -164,7 +176,7 @@ describe("separate turns", () => {
     await expect(
       h.engine.report(parent, { token: running.pending!.token, summary: "bad", outcome: "done" }),
     ).rejects.toThrow();
-    await expect(h.submit(running, { proof: undefined })).rejects.toThrow(/доказательств/);
+    await expect(h.submit(running, { outcome: "lgtm" })).rejects.toThrow(/тип ответа/);
     await h.idle(author);
     expect((await h.state()).step).toBe("0");
     await h.submit(running);
@@ -180,14 +192,57 @@ describe("separate turns", () => {
     expect((await h.start()).id).toBe(r.id);
     expect(h.send).toHaveBeenCalledTimes(2);
   });
-  it("runs a complete cycle, with two fresh reviews and three distinct test passes", async () => {
+  it("sends one visible prompt per step and finishes a cycle with short receipts only", async () => {
+    const h = harness();
+    const run = await h.engine.launch(launchSchema.parse({
+      key: "SHORT", goal: "Review", criteria: ["criterion".repeat(40)], scope: "Local only",
+    }), author);
+    for (const [index, stage] of run.recipe!.stages.entries()) {
+      const r = await h.state();
+      const [visible, hidden] = h.send.mock.calls.at(-1)![0].input;
+      expect(visible.text).toBe("SHORT · " + stage.title + "\n" + stage.prompt);
+      expect(visible).not.toHaveProperty("visibility");
+      expect(hidden).toMatchObject({ visibility: "agent-only" });
+      expect(hidden.text).toContain(r.pending!.token);
+      expect(hidden.text).toContain("Local only");
+      expect(h.prompt()).not.toMatch(/managed.md|inventory.sh|revision.sh|pyramid.sh|productionChanged/);
+      expect(hidden.text.includes("criterion")).toBe(index === 0 || stage.id === "6");
+      if (index === 2) h.reload();
+      await h.engine.report(author, { token: r.pending!.token, outcome: "done", summary: "OK" });
+      await h.idle(author);
+    }
+    expect((await h.state()).step).toBe("done");
+    expect(h.send).toHaveBeenCalledTimes(12);
+  });
+
+  it("honors refresh only when requested, pauses on failure and restores the brief on resume", async () => {
+    const h = harness();
+    await h.engine.save(profileSchema.parse({ refresh: ["review"], gates: { rules: "block" } }));
+    const r = await h.start();
+    expect(h.prompt()).not.toContain("Перечитай");
+    await h.next();
+    expect(h.prompt()).toContain("Перечитай");
+    await h.engine.report(author, { token: (await h.state()).pending!.token, outcome: "failed", summary: "offline" });
+    await h.idle(author);
+    expect(await h.state()).toMatchObject({ paused: true, error: "offline", step: "1" });
+    await h.engine.command({ id: r.id, action: "resume" }, author);
+    expect(h.prompt()).toContain("Цель: API");
+    expect(h.send).toHaveBeenCalledTimes(3);
+  });
+
+  it("hands the complete review to the author once and runs three distinct test passes", async () => {
     const h = harness();
     await h.start();
     const seen: string[] = [];
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 12; i++) {
       const current = await h.state();
       seen.push(current.step + "-" + current.kind);
-      await h.next();
+      if (current.step === "6") {
+        expect(current.pending?.actor).toBe(author);
+        expect(h.prompt()).toContain("до трёх раундов");
+        expect(h.prompt()).not.toContain("Не делегируй");
+        await h.next({ revision: b });
+      } else await h.next();
     }
     expect(seen).toEqual([
       "0-work",
@@ -197,24 +252,27 @@ describe("separate turns", () => {
       "4-work",
       "5-work",
       "6-work",
-      "6-review",
-      "6-resolve",
-      "6-review",
-      "6-resolve",
       "7.1-work",
       "7.2-work",
       "7.3-work",
       "8-work",
       "9-work",
     ]);
-    expect(h.clearContext).toHaveBeenCalledTimes(2);
+    expect(h.clearContext).not.toHaveBeenCalled();
     expect((await h.state()).step).toBe("done");
-    expect(h.send).toHaveBeenCalledTimes(16);
+    expect(h.send).toHaveBeenCalledTimes(12);
   });
   it("queues reviews across authors, rejects stale verdicts and only sends round 3 after a second fix", async () => {
     const h = harness();
     const first = await h.start(),
       second = await h.start("Y", "thr_two");
+    // Simulate persisted 1.13 snapshots with the original automatic review stage.
+    for (const id of [first.id, second.id]) {
+      const stored = h.values.get("run:" + id) as Run;
+      delete stored.promptOnly;
+      stored.recipe!.stages[6].role = "reviewer";
+    }
+    h.reload();
     for (const id of [first.id, second.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
     expect((await h.state(second.id)).pending).toBeUndefined();
     await expect(h.submit(await h.state(first.id), { revision: b })).rejects.toThrow(/Редакция/);
@@ -229,10 +287,12 @@ describe("separate turns", () => {
     await h.next({ revision: a }, first.id);
     expect(await h.state(first.id)).toMatchObject({ step: "7.1" });
   });
-  it("rechecks the pyramid when comments change executable code", async () => {
+  it("keeps pyramid repeats for legacy snapshots", async () => {
     const h = harness();
-    await h.start();
-    for (let i = 0; i < 14; i++) await h.next();
+    h.legacy((await h.start()).id);
+    await expect(h.submit(await h.state(), { proof: undefined })).rejects.toThrow(/доказательств/);
+    for (let i = 0; i < 10; i++) await h.next();
+    expect(h.prompt()).toContain("managed.md");
     expect((await h.next({ productionChanged: true, revision: b })).step).toBe("7.1");
     await expect(h.next({ before: a })).rejects.toThrow(/редакцию/);
   });
@@ -372,9 +432,27 @@ describe("task profile", () => {
     h.callRpc.mockResolvedValue({ [author]: checkout });
     await h.engine.command({ id: begin.id, action: "resume" }, parent);
     expect(await h.state()).toMatchObject({ step: "0", approval: "User #42" });
-    for (let i = 0; i < 17; i++) await h.next();
-    expect((await h.state()).pending?.actor).toBe(parent);
-    await h.next();
+    for (let i = 0; i < 14; i++) {
+      let { step, pending } = await h.state();
+      if (step === "accept") {
+        expect(pending?.actor).toBe(parent);
+        expect(h.prompt()).toContain("Критерии: one");
+        expect(h.prompt()).toContain("Verified the diff");
+        expect(h.prompt()).not.toContain("переключи тред");
+        await h.engine.report(parent, { token: pending!.token, outcome: "blocked", summary: "offline" });
+        await h.idle(parent);
+        await h.engine.command({ id: begin.id, action: "resume" }, parent);
+        pending = (await h.state()).pending;
+        expect(h.prompt()).toContain("Verified the diff");
+      }
+      await h.engine.report(pending!.actor!, {
+        token: pending!.token,
+        outcome: "done",
+        summary: step === "verify" ? "Verified the diff" : "OK",
+        ...(step === "0" && { planRevision: b, specRevision: b }),
+      });
+      await h.idle(pending!.actor!);
+    }
     expect((await h.state()).step).toBe("done");
   });
   it("requires an explicit author, reuses active work and honors research-only", async () => {
@@ -554,7 +632,8 @@ describe("durable tasks", () => {
 
   it("needs one result per criterion, even if the previous checks were green", async () => {
     const h = await reviewedPlan();
-    for (let i = 0; i < 16; i++) await h.next();
+    h.legacy((await h.state()).id);
+    for (let i = 0; i < 12; i++) await h.next();
     expect((await h.state()).step).toBe("verify");
     await expect(h.next({ evidence: [] })).rejects.toThrow(/каждого критерия/);
     await h.next();
@@ -630,7 +709,7 @@ describe("recovery and control", () => {
 
   it("requires a completed context reset before sending review material", async () => {
     const h = harness();
-    await h.start();
+    await h.startQueued();
     h.clearContext.mockResolvedValueOnce({ ok: true, progress: "in-progress" });
     for (let i = 0; i < 7; i++) await h.next();
     expect(await h.state()).toMatchObject({
@@ -643,7 +722,7 @@ describe("recovery and control", () => {
 
   it("recovers from an archived reviewer with an explicitly chosen replacement", async () => {
     const h = harness();
-    const r = await h.start();
+    const r = await h.startQueued();
     for (let i = 0; i < 7; i++) await h.next();
     const review = await h.state();
     await h.engine.fail(reviewer, "gone", true);
@@ -711,7 +790,7 @@ it("reuses the dedicated reviewer across tasks and clears on a task switch even 
 it("rereads only the selected phases and honors strict and warning gates", async () => {
   const h = harness();
   await h.engine.save(profileSchema.parse({ refresh: ["review"], gates: { rules: "block", proof: "warn" } }));
-  await h.start();
+  h.legacy((await h.start()).id);
   await h.next({ rules: undefined, proof: undefined });
   expect((await h.state()).warning).toContain("доказательств");
   await expect(h.engine.command({ id: (await h.state()).id, action: "assist" })).rejects.toThrow(/Нет сбоя/);
@@ -758,9 +837,9 @@ describe("handoffs", () => {
 
   it("dispatches the next waiting request when the active reviewer is archived", async () => {
     const h = harness();
-    const first = await h.start();
+    const first = await h.startQueued();
     const second = await h.engine.launch(
-      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other", route: queuedRoute }),
       "thr_two",
     );
     for (const id of [first.id, second.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
@@ -771,7 +850,7 @@ describe("handoffs", () => {
 
   it("checks the reviewer's initial snapshot even when the final hash matches", async () => {
     const h = harness();
-    await h.start();
+    await h.startQueued();
     for (let i = 0; i < 7; i++) await h.next();
     await expect(h.next({ before: b, revision: a })).rejects.toThrow(/редакцию/);
   });
@@ -812,7 +891,7 @@ describe("handoffs", () => {
       await next({ artifact: "/work/" + step });
       for (let i = 0; i < 4; i++) await next();
     }
-    for (let i = 0; i < 17; i++) await next();
+    for (let i = 0; i < 13; i++) await next();
     expect((await h.state(other.id)).step).toBe("accept");
     expect((await h.state(other.id)).pending).toBeUndefined();
     await h.engine.command({ id: first.id, action: "finish" });
@@ -823,7 +902,7 @@ describe("handoffs", () => {
 it("waits for a fresh final report after a product question and preserves a coordinator pause", async () => {
   const h = harness();
   const { id } = await h.start();
-  for (let i = 0; i < 15; i++) await h.next();
+  for (let i = 0; i < 11; i++) await h.next();
   await h.engine.command({ id, action: "pause" });
   await h.next({ question: "Include fixtures?", blocked: "scope", independent: "verification" });
   await h.engine.command({ id, action: "answer", value: "yes" });
@@ -835,7 +914,7 @@ it("waits for a fresh final report after a product question and preserves a coor
 
 it("does not reserve the review slot if clearing context fails before delivery", async () => {
   const h = harness();
-  await h.start();
+  await h.startQueued();
   h.clearContext.mockRejectedValueOnce(new Error("provider unavailable"));
   for (let i = 0; i < 7; i++) await h.next();
   const run = await h.state();
@@ -864,9 +943,9 @@ it("can resume a spawn that never started because the environment was unavailabl
 
 it("releases a failed review slot without automatically accepting a saved verdict", async () => {
   const h = harness();
-  const first = await h.start();
+  const first = await h.startQueued();
   const other = await h.engine.launch(
-    launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+    launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other", route: queuedRoute }),
     "thr_two",
   );
   for (const id of [first.id, other.id]) for (let i = 0; i < 7; i++) await h.next({}, id);
@@ -935,7 +1014,7 @@ it("checks existing participants before launch, dropping defaults for a differen
     h.engine.launch(launchSchema.parse({ ...req, reviewer: { providerId: "gemini" } }), author),
   ).rejects.toThrow(/провайдер/);
   expect(h.send).not.toHaveBeenCalled();
-  await h.start();
+  await h.startQueued();
   h.clearContext.mockResolvedValueOnce({ ok: true });
   for (let i = 0; i < 7; i++) await h.next();
   expect((await h.state()).pending?.actor).toBe(reviewer);
@@ -951,11 +1030,7 @@ it("checks the agreed file and hash in code-only mode via CLI", async () => {
   expect((await cli("run", JSON.stringify(req))).exitCode).toBe(1);
   const result = await cli("run", JSON.stringify({ ...req, sources: ["/work/plan"] }));
   expect(result.exitCode).toBe(0);
-  expect(h.send).toHaveBeenCalledWith(
-    expect.objectContaining({
-      input: [expect.objectContaining({ text: expect.stringContaining("/work/plan = " + a) })],
-    }),
-  );
+  expect(h.prompt()).toContain("/work/plan = " + a);
   const { id, pending } = await h.state();
   const report = {
     token: pending!.token,
@@ -978,7 +1053,7 @@ it("checks the agreed file and hash in code-only mode via CLI", async () => {
 it("replaces a deleted cached reviewer but never spawns on a transient lookup failure", async () => {
   const h = harness();
   const queue = async (key: string) => {
-    const r = await h.engine.launch(launchSchema.parse({ key, goal: "code" }), author);
+    const r = await h.engine.launch(launchSchema.parse({ key, goal: "code", route: queuedRoute }), author);
     for (let i = 0; i < 6; i++) await h.next({}, r.id);
     return r.id;
   };
@@ -999,7 +1074,7 @@ it("replaces a deleted cached reviewer but never spawns on a transient lookup fa
 it("cannot reopen a run whose reviewer is now writing code", async () => {
   const h = harness();
   const r = await h.start();
-  for (let i = 0; i < 16; i++) await h.next();
+  for (let i = 0; i < 12; i++) await h.next();
   await h.engine.launch(launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }), reviewer);
   await expect(h.engine.command({ id: r.id, action: "repeat", step: "0", value: "again" })).rejects.toThrow(
     /участника/,
@@ -1009,9 +1084,9 @@ it("cannot reopen a run whose reviewer is now writing code", async () => {
 describe("delivery reconciliation", () => {
   it("releases the queue after an ambiguous send, keeping the original actor reserved", async () => {
     const h = harness();
-    const first = await h.start();
+    const first = await h.startQueued();
     const second = await h.engine.launch(
-      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }),
+      launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other", route: queuedRoute }),
       "thr_two",
     );
     for (let i = 0; i < 6; i++) await h.next({}, first.id);
@@ -1058,7 +1133,7 @@ describe("delivery reconciliation", () => {
 
   it("keeps a failed child paused when its spawn acknowledgement was lost, releasing the review queue", async () => {
     const h = harness();
-    const { id } = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code" }), author);
+    const { id } = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code", route: queuedRoute }), author);
     for (let i = 0; i < 6; i++) await h.next();
     h.spawn.mockRejectedValueOnce(new Error("lost"));
     const lost = await h.next();
@@ -1073,7 +1148,7 @@ describe("delivery reconciliation", () => {
     h.reload();
     await h.engine.recover();
     expect((await h.state(id)).paused).toBe(true);
-    const other = await h.start("Y", "thr_two");
+    const other = await h.startQueued("Y", "thr_two");
     for (let i = 0; i < 7; i++) await h.next({}, other.id);
     expect((await h.state(other.id)).pending?.actor).toBe(reviewer);
     expect(h.spawn).toHaveBeenCalledOnce();
@@ -1219,7 +1294,7 @@ describe("coordinator controls", () => {
     await expect(
       h.engine.command({ id, action: "continue", stop: "local", value: "ok", revision: a }, parent),
     ).rejects.toThrow(/активный/);
-    for (let i = 0; i < 16; i++) await h.next({}, other.id);
+    for (let i = 0; i < 12; i++) await h.next({}, other.id);
     await expect(
       h.engine.command({ id: other.id, action: "continue", stop: "local", value: "ok" }),
     ).rejects.toThrow();
@@ -1280,7 +1355,6 @@ describe("named modes in Task Pipeline", () => {
     title: "Независимо",
     role: "reviewer",
     prompt: "Сверь контракт и даты.",
-    rounds: 2,
   } as const;
   const finish = { ...task, id: "x-last", role: "coordinator", prompt: "Подведи итог." } as const;
   const recipe = { id: "x-case", base: "custom" as const, name: "Даты", stages: [task, review, finish] };
@@ -1290,6 +1364,27 @@ describe("named modes in Task Pipeline", () => {
     goal: "Дата",
     authorThread: author,
     reviewerThread: reviewer,
+  });
+  it("turns old counters into visible author instructions without rewriting the saved template", async () => {
+    const h = harness();
+    const old = { ...review, rounds: 3, prompt: "Gemini Neon High. " + review.prompt };
+    const saved = { ...cfg, presets: [{ ...recipe, stages: [old] }] };
+    h.values.set("profile", saved);
+    const upgraded = await h.engine.profile();
+    const stage = upgraded.presets![0].stages[0];
+    expect(stage.role).toBe("author");
+    expect(stage.prompt).toContain(old.prompt);
+    expect(stage.prompt).toContain("раундов — 3");
+    expect(stage).not.toHaveProperty("rounds");
+    expect(old.rounds).toBe(3);
+    await h.engine.save(upgraded);
+    const run = await h.engine.launch(request, parent);
+    expect(run.pending?.actor).toBe(author);
+    expect(h.prompt()).toContain(stage.prompt);
+    expect(h.prompt()).not.toContain("Не делегируй");
+    expect((await h.next({ revision: undefined })).step).toBe("done");
+    expect(h.send.mock.calls.map(([msg]) => msg.threadId)).toEqual([author, parent]);
+    expect(h.spawn).not.toHaveBeenCalled();
   });
   it("distinguishes a coordinator turn from an unassigned author", async () => {
     const h = harness();
@@ -1346,7 +1441,7 @@ describe("named modes in Task Pipeline", () => {
       "изменился",
     );
   });
-  it("runs two independent reviews, resolves each against the right revision and hands off to the coordinator", async () => {
+  it("runs one reviewer assignment and hands off after the author resolves it", async () => {
     const h = harness();
     await h.engine.save(cfg);
     const run = await h.engine.launch({ ...request, modeId: recipe.name }, parent);
@@ -1358,21 +1453,16 @@ describe("named modes in Task Pipeline", () => {
     const fix = await h.next({ outcome: "changes", summary: "Две даты" });
     expect(fix.pending?.actor).toBe(author);
     expect(h.prompt()).toContain("Две даты");
-    const again = await h.next({ revision: b });
-    expect(again).toMatchObject({ kind: "review", round: 2, revision: b });
-    expect(h.clearContext).toHaveBeenCalledTimes(2);
     h.reload();
     await h.engine.recover();
-    await h.next();
-    expect((await h.next()).pending?.actor).toBe(parent);
+    expect((await h.next({ revision: b })).pending?.actor).toBe(parent);
+    expect(h.clearContext).toHaveBeenCalledOnce();
     expect(h.prompt()).toContain(finish.prompt);
     const done = await h.next();
     expect(done.step).toBe("done");
     expect(done.history.map((h) => h.kind)).toEqual([
       "work",
       "work",
-      "review",
-      "resolve",
       "review",
       "resolve",
       "work",
@@ -1476,7 +1566,7 @@ it("uses the saved built-in by id and keeps its running snapshot across restore"
 
 it("rechecks the selected checkout on the author host and rejects changed paths", async () => {
   const h = harness();
-  const request = launchSchema.parse({ key: "DEV-1", goal: "Check", worktree: checkout, authorThread: author });
+  const request = launchSchema.parse({ key: "DEV-1", goal: "Check", worktree: checkout, authorThread: author, baseline: "main" });
   h.callRpc.mockResolvedValue({ [author]: { ...checkout, branch: "other" } });
   await expect(h.engine.launch(request, parent)).rejects.toThrow("изменились");
   await expect(
@@ -1493,6 +1583,7 @@ it("rechecks the selected checkout on the author host and rejects changed paths"
     }),
   );
   expect(h.prompt()).toContain("feature/DEV-1");
+  await expect(h.submit(run, { baseline: "other" })).rejects.toThrow("База изменилась");
   await expect(h.submit(run, { workspace: "/wrong" })).rejects.toThrow("другой ворктри");
   expect((await h.next()).workspace).toBe("/work");
 });

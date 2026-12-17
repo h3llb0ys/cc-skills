@@ -111,9 +111,8 @@
 .cb-thread { border-top:1px solid var(--border); margin-top:5px; padding-top:5px; flex-wrap:wrap }
 .cb-thread small { margin-right:auto }
 .cb-board .cb-notice,.cb-board footer { width:100%; padding:7px 10px; border-radius:8px; font-size:12px; border:1px solid var(--border); flex-wrap:wrap; background:var(--background); overflow-wrap:anywhere }
-.cb-notice button:first-of-type,.cb-board footer .cb-destination { margin-left:auto }
+.cb-notice button:first-of-type { margin-left:auto }
 .cb-board footer { position:sticky; bottom:6px; margin-top:8px; z-index:8; box-shadow:0 3px 18px #0002 }
-.cb-board footer .cb-destination { max-width:40%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; display:block }
 .cb-board .cb-primary { color:var(--background); background:var(--cb-green); font-weight:600 }
 .cb-board .cb-primary:hover:not(:disabled) { background:var(--cb-green); color:var(--background); filter:brightness(.92) }
 .cb-board footer .cb-primary:nth-of-type(2) { margin-left:auto }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { TaskCard } from "./components/task-card";
 import { Settings } from "./components/settings";
 import { Board, Launch } from "./components/board";
@@ -32,7 +32,12 @@ const author = {
   status: "idle",
 };
 let threads: (typeof author & { parentThreadId?: string; hasPendingInteraction?: boolean })[] = [author];
+let chat: string | null = "thr_active";
+let workKeys: string[] = [];
+const send = vi.fn();
+const rereadWork = vi.fn();
 const sdk = {
+  threads: { send },
   providers: {
     models: async () => ({
       models: [{ id: "g", displayName: "Gemini", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
@@ -40,6 +45,7 @@ const sdk = {
   },
 };
 vi.mock("@get-bb/plugin-sdk/app", () => ({
+  useBbContext: () => ({ threadId: chat }),
   useBbNavigate: () => ({ toPluginPanel, toThread }),
   useSidebarSplitLayout: () => null,
   experimental_useRpcMutation: () => ({}),
@@ -53,7 +59,16 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
     data:
-      method === "work_criteria"
+      method === "tasks_get" && workKeys.length
+        ? {
+            project: "proj", scope: "scope", root: "/companion", bindings: {}, threads: [],
+            results: [], closing: [], projects: ["api"],
+            tasks: workKeys.map(key => ({
+              key, title: key, id: "api/" + key, project: "api", docs: [], links: [], suggestions: [],
+              stage: "", summary: "", updated: "", next: "", parent: "", problem: "",
+            })),
+          }
+        : method === "work_criteria"
         ? criteriaData
         : method === "route" && rows[0]
           ? { recipe: rows[0].recipe, updated: rows[0].updated }
@@ -68,7 +83,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
                   : method === "history"
                     ? []
                     : undefined,
-    refetch: async () => {},
+    refetch: method === "tasks_get" ? rereadWork : async () => {},
   }),
   experimental_useProviders: () => ({ providers: [{ id: "acp", displayName: "Antigravity" }] }),
   experimental_useSidebarThreads: () => ({ threads, projects: [] }),
@@ -80,6 +95,10 @@ afterEach(() => {
   cleanup();
   settings = { ...profile, version: undefined };
   call.mockClear();
+  send.mockReset();
+  rereadWork.mockClear();
+  chat = "thr_active";
+  workKeys = [];
   toPluginPanel.mockClear();
   toThread.mockClear();
   rows = [];
@@ -198,7 +217,7 @@ it("tracks only changed tabs and clears the marker on reversal", () => {
   fireEvent.click(screen.getByLabelText("Перед планом"));
   openTab("Проверки");
   const change = (value: string) =>
-    fireEvent.change(screen.getByLabelText("Повторное ревью кода"), { target: { value } });
+    fireEvent.change(screen.getByLabelText("Доказательства проверок"), { target: { value } });
   change("off");
   expect(screen.getAllByTitle("Есть изменения")).toHaveLength(2);
   change("block");
@@ -251,7 +270,7 @@ it("previews all defaults, restores unsaved edits on undo and only persists on s
   openTab("Companion");
   change("Корень Companion на машине автора", "/work/companion");
   openTab("Проверки");
-  change("Повторное ревью кода", "off");
+  change("Доказательства проверок", "off");
   openTab("Companion");
   fireEvent.click(screen.getByLabelText("Перед планом"));
 
@@ -262,7 +281,7 @@ it("previews all defaults, restores unsaved edits on undo and only persists on s
   openTab("Companion");
   expect((screen.getByLabelText("Перед планом") as HTMLInputElement).checked).toBe(true);
   openTab("Проверки");
-  expect((screen.getByLabelText("Повторное ревью кода") as HTMLSelectElement).value).toBe("block");
+  expect((screen.getByLabelText("Доказательства проверок") as HTMLSelectElement).value).toBe("block");
   fireEvent.click(screen.getByText("Отменить сброс"));
   openTab("Companion");
   screen.getByDisplayValue("/work/companion");
@@ -309,14 +328,13 @@ it("labels the defaults and preserves the task milestone while editing the code-
   expect(call).not.toHaveBeenCalled();
 });
 
-it("explains all four checks on hover, focus and tap without saving or changing their values", async () => {
+it("explains the checks on hover, focus and tap without saving or changing their values", async () => {
   render(<Settings />);
   openTab("Проверки");
   const checks = [
     ["Перечитывание правил", "warn", /файлы правил/],
     ["Доказательства проверок", "block", /каждого критерия/],
     ["Дополнительные раунды документов", "block", /спецификации или плана/],
-    ["Повторное ревью кода", "block", /третий раунд/],
   ] as const;
   for (const [label, value, hint] of checks) {
     const help = screen.getByRole("button", { name: "Подробнее · " + label });
@@ -334,6 +352,7 @@ it("explains all four checks on hover, focus and tap without saving or changing 
 
 it("opens the launcher for the selected thread and sends a JSON-safe request", async () => {
   render(<Board subPath="new/thr_a" />);
+  expect(screen.queryByLabelText("Общий ревьюер")).toBeNull();
   fireEvent.change(screen.getByPlaceholderText("Ключ задачи или ветка"), { target: { value: "key" } });
   fireEvent.change(screen.getByPlaceholderText("Цель и ожидаемый результат"), {
     target: { value: "target" },
@@ -512,6 +531,7 @@ it("launches a task with explicit author creation and optional fields collapsed"
   const defaults = profileSchema.parse({ mode: "task", stop: "plan", companion: "/canonical" });
   render(<Launch profile={defaults} threadId="thr_a" done={close} cancel={vi.fn()} />);
   expect(screen.getByText("Дополнительные параметры").closest("details")?.open).toBe(false);
+  screen.getByLabelText("Общий ревьюер");
   screen.getByText(/локальным коммитом в main Companion/);
   fireEvent.change(screen.getByLabelText("Корень Companion"), { target: { value: "" } });
   expect(screen.queryByText(/локальным коммитом в main Companion/)).toBeNull();
@@ -789,7 +809,18 @@ it("retains draft modes on reset and allows reloading a conflicting profile", ()
   expect(screen.queryByLabelText("Редактировать Проверка")).toBeNull();
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
-it("creates a mode from four fields and keeps round controls specific to the reviewer", async () => {
+it("shows the review loop in the author prompt for both built-in modes", () => {
+  render(<Settings />);
+  for (const mode of ["MR Cycle", "Task Pipeline"]) {
+    fireEvent.click(screen.getByLabelText("Редактировать " + mode));
+    fireEvent.click(screen.getByText("Внешний ревьюер"));
+    expect((screen.getByLabelText("Исполнитель") as HTMLSelectElement).value).toBe("author");
+    expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).value).toContain("до трёх раундов");
+    expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
+    backToModes();
+  }
+});
+it("keeps exactly four stage fields even for reviewers", async () => {
   render(<Settings />);
   fireEvent.click(screen.getByText("＋ Создать режим"));
   const input = (key: string, value: string) =>
@@ -801,7 +832,7 @@ it("creates a mode from four fields and keeps round controls specific to the rev
   fireEvent.click(screen.getByTitle("Дублировать как поручение"));
   input("Название", "Ревью дат");
   input("Исполнитель", "reviewer");
-  input("Раунды ревью", "3");
+  expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
   fireEvent.click(screen.getByTitle("Поднять"));
   backToModes();
   const selector = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
@@ -818,7 +849,7 @@ it("creates a mode from four fields and keeps round controls specific to the rev
           expect.objectContaining({
             name: "Контроль",
             stages: [
-              expect.objectContaining({ role: "reviewer", rounds: 3, title: "Ревью дат" }),
+              expect.objectContaining({ role: "reviewer", title: "Ревью дат" }),
               expect.objectContaining({ role: "author", title: "Проверка дат" }),
             ],
           }),
@@ -1084,4 +1115,60 @@ it("detects concurrent changes during reset even without prior edits", () => {
   view.rerender(<Settings />);
   screen.getByText(/Отменить свои правки/);
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("sends a visible close request for only the clicked row to the active chat", async () => {
+  workKeys = ["DEV-1", "DEV-2"];
+  send.mockResolvedValue({ delivery: "sent" });
+  render(<Board subPath="" />);
+  fireEvent.click(screen.getByLabelText("Выбрать DEV-2"));
+  const row = screen.getByLabelText("Выбрать DEV-1").closest("article")!;
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { value: vi.fn(), configurable: true });
+  try {
+    fireEvent.contextMenu(row);
+    fireEvent.click(within(row).getByText("Закрыть в Companion"));
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+  await screen.findByText("Отправлено в чат · api/DEV-1");
+  expect(send).toHaveBeenCalledOnce();
+  const [{ threadId, mode, input }] = send.mock.calls[0];
+  expect(threadId).toBe("thr_active");
+  expect(mode).toBe("queue-if-active");
+  expect(input[0].visibility).toBeUndefined();
+  expect(input[0].text).toContain("/companion");
+  expect(input[0].text).toContain("api/DEV-1");
+  expect(input[0].text).toContain("локальный main");
+  expect(input[0].text).not.toMatch(/DEV-2|begin_close|jobId/);
+  expect((screen.getByLabelText("Выбрать DEV-2") as HTMLInputElement).checked).toBe(true);
+});
+
+it("keeps the selection until the active chat accepts one batch", async () => {
+  workKeys = ["DEV-1", "DEV-2"];
+  chat = null;
+  const view = render(<Board subPath="" />);
+  for (const key of workKeys) fireEvent.click(screen.getByLabelText("Выбрать " + key));
+  const close = () => fireEvent.click(screen.getByText("Закрыть в Companion"));
+  close();
+  screen.getByText(/Открой чат/);
+  expect(send).not.toHaveBeenCalled();
+  chat = "thr_busy";
+  view.rerender(<Board subPath="" />);
+  send.mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce({ delivery: "queued" });
+  close();
+  await screen.findByText("offline");
+  close();
+  await screen.findByText("В очереди чата · api/DEV-1, api/DEV-2");
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[1][0]).toMatchObject({ threadId: "thr_busy", mode: "queue-if-active" });
+  expect(send.mock.calls[1][0].input[0].text).toContain("api/DEV-1, api/DEV-2");
+  expect(screen.queryByText("Закрыть в Companion")).toBeNull();
+  const active = { ...author, id: chat, status: "active", queuedWork: "waiting" };
+  threads = [active];
+  view.rerender(<Board subPath="" />);
+  rereadWork.mockClear();
+  const idle = { ...active, status: "idle", queuedWork: "none" };
+  threads = [idle];
+  view.rerender(<Board subPath="" />);
+  expect(rereadWork).toHaveBeenCalledOnce();
 });

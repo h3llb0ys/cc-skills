@@ -1,11 +1,20 @@
 import { useState, useRef, useEffect } from "react";
 import { ArrowUp, ArrowDown, Copy, Trash2, GripVertical, Pause, Plus, LockKeyhole } from "lucide-react";
-import { builtIn, performers, isCustom, isFixed, type Stage, type Recipe } from "../routes";
+import {
+  builtIn,
+  performers,
+  promptStage,
+  promptLimit,
+  isCustom,
+  isFixed,
+  type Stage,
+  type Recipe,
+} from "../routes";
 import { catalog, type SettingsData } from "../pipeline";
 
 const newId = () => "x-" + crypto.randomUUID();
 export function copyRecipe(m: Recipe): Recipe {
-  return { ...m, id: newId(), name: m.name.slice(0, 72) + " · копия" };
+  return { ...m, stages: m.stages.map(promptStage), id: newId(), name: m.name.slice(0, 72) + " · копия" };
 }
 function blank(): Stage {
   return { id: newId(), title: "Новый этап", role: "author", prompt: "", refresh: true };
@@ -136,10 +145,7 @@ export function RouteEditor({
                 <span>{i + 1}</span>
                 <span>
                   {s.title || "Без названия"}
-                  <small>
-                    {performers[s.role]}
-                    {s.rounds ? " · ×" + s.rounds : ""}
-                  </small>
+                  <small>{performers[s.role]}</small>
                 </span>
                 {stops.includes(s.id) && <Pause aria-label="Запланирована пауза" />}
               </button>
@@ -172,9 +178,11 @@ export function RouteEditor({
               disabled={!addable || stage.id === "approval"}
               onClick={() =>
                 add({
-                  ...stage,
                   id: newId(),
-                  ...(stage.role === "reviewer" ? { rounds: stage.rounds ?? 2 } : {}),
+                  title: stage.title,
+                  role: stage.role,
+                  prompt: stage.prompt,
+                  refresh: stage.refresh,
                 })
               }
             >
@@ -209,7 +217,7 @@ export function RouteEditor({
               value={stage.role}
               onChange={(e) => {
                 const role = e.target.value as Stage["role"];
-                patch({ role, rounds: role === "reviewer" ? 2 : undefined });
+                patch({ role, rounds: undefined });
               }}
             >
               {Object.entries(performers).map(([v, name]) => (
@@ -219,26 +227,16 @@ export function RouteEditor({
               ))}
             </select>
           </label>
-          {stage.role === "reviewer" && (
-            <label>
-              Раунды ревью
-              <select
-                disabled={frozen}
-                value={stage.rounds ?? ""}
-                onChange={(e) => patch({ rounds: Number(e.target.value) || undefined })}
-              >
-                {stage.id === "6" && <option value="">2 и ещё один после правок</option>}
-                {[1, 2, 3].map((n) => (
-                  <option key={n}>{n}</option>
-                ))}
-              </select>
-            </label>
+          {isCustom(stage.id) && stage.role === "reviewer" && !stage.rounds && (
+            <small>
+              Одна проверка через очередь. Для нескольких проходов выберите автора и опишите их в промпте.
+            </small>
           )}
           <label>
             Промпт
             <textarea
               rows={5}
-              maxLength={8000}
+              maxLength={promptLimit}
               disabled={frozen || stage.id === "approval"}
               value={stage.prompt}
               onChange={(e) => patch({ prompt: e.target.value })}

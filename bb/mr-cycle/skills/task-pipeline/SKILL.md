@@ -5,7 +5,10 @@ description: Use for explicit Task Pipeline requests in BB, launching a named mo
 
 # Task Pipeline
 
-Для поручения с token сразу используй протокол managed.md из mr-cycle. Не открывай новый запуск.
+Для сообщения с инструкцией «Один шаг» выполни только его промпт. Верни через mr_cycle_result
+token, outcome (done, blocked или failed) и короткий summary. При наличии дополнительных
+требований в поручении выполни их. Не загружай managed.md и mr-cycle автоматически.
+Для полного протокола с token и подробным отчётом следуй managed.md. Не открывай новый запуск.
 Для обсуждения, примера или запроса статуса только прочитай `bb mr-cycle status` и при необходимости
 `bb mr-cycle status <id>`. Состояние исполнения хранится в BB, фактическое состояние — в Git,
 документах, разрешённых источниках и каноническом Work.
@@ -22,7 +25,9 @@ description: Use for explicit Task Pipeline requests in BB, launching a named mo
 - Для текущего запуска получи status с id. Командой control передай `action:"edit"`, `id`,
   `expected` из updated и только изменяемые поля notes, breakpoints или весь route из recipe.
   Для добавления вставь объект с новым уникальным id вида x-name, title, role (author, coordinator
-  либо reviewer), prompt и refresh (boolean). Для reviewer добавь rounds от 1 до 3. Не подменяй
+  либо reviewer), prompt и refresh (boolean). Для нескольких итераций укажи author и опиши
+  в prompt порядок ревью, модель, исправления и условие остановки. Роль reviewer означает
+  одну независимую проверку с последующим разбором автором. Не подменяй
   уже отправленные этапы. При конфликте обнови status и сверь изменения. Пауза не снимается при правке.
 - В custom следуй текущему поручению и протоколу отчёта. Неприменимый этап разрешено пропустить
   только по указанному в поручении условию. Верни skipped и причину в summary. Блокер — blocked.

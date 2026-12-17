@@ -18,7 +18,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   experimental_useRpcMutation as useMutation,
   experimental_copyToClipboard,
+  useBbContext,
   useBbNavigate,
+  useSdk,
   useSidebarSplitLayout,
 } from "@get-bb/plugin-sdk/app";
 import { work } from "./contract";
@@ -28,11 +30,10 @@ import { rowAt } from "./board-feed";
 import { useTaskSolo } from "./use-solo";
 import { useFavorites } from "./preferences";
 import { pinnedKey, taskSections } from "./task-board-model";
-import type { BoardData, CloseRequest } from "./task-contract";
+import type { BoardData } from "./task-contract";
 import { ToolButton } from "./tool-button";
 import { boardPanel, type BoardTools } from "./board-tools";
 import { TaskRow, type Detail } from "./task-row";
-import { CloseBar } from "./task-close-bar";
 import { TaskAddForm, type AddSeed } from "./task-add-form";
 import "./task-board.css";
 const tabs = ["Все", "Ждут тебя", "К закрытию", "Запуски", "Очередь ревью", "История"];
@@ -125,9 +126,20 @@ function Board({
   const { favorite, toggleFavorite } = useFavorites(scope);
   const nav = useBbNavigate();
   const getPreview = useMutation({ ...work, method: "tasks_preview" });
-  const close = useMutation({ ...work, method: "tasks_close" });
+  const { threadId: activeThread } = useBbContext();
+  const sdk = useSdk();
   const change = useMutation({ ...work, method: "tasks_action" });
   const layout = useSidebarSplitLayout();
+  const chat = layout?.panes.find(p => p.isFocused)?.threadId ?? activeThread;
+  const refreshOnIdle = useRef(new Set<string>());
+  useEffect(() => {
+    const finished = model.sidebar.threads.filter(t =>
+      refreshOnIdle.current.has(t.id) && t.status === "idle" && t.queuedWork === "none"
+    );
+    if (!finished.length) return;
+    for (const t of finished) refreshOnIdle.current.delete(t.id);
+    void model.query.refetch();
+  }, [model.sidebar.threads]);
   const list = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<View>(() => views.get(viewKey) ?? { filter: 0, query: "", collapsed: [] });
@@ -300,11 +312,24 @@ function Board({
         setMessage("Открой в Companion · " + path);
     });
   }
-  function closeSelected(request: CloseRequest) {
+  function closeTasks(tasks: Row[]) {
+    setMenu(undefined);
+    if (!chat) return setMessage("Открой чат, в который отправить поручение о закрытии.");
+    const ids = tasks.map(row => row.task.id);
+    const text = [
+      `Закрой в Companion (${data.root}) ${ids.length === 1 ? "задачу" : "задачи"} ${ids.join(", ")}.`,
+      "Обнови документы Work и реестр. Закоммить только эти изменения в локальный main Companion по его правилам.",
+      "Без push, изменений сервисов, Jira и GitLab. Сообщи результат и SHA коммита.",
+    ].join(" ");
     void act(async () => {
-      await close.mutate(request);
-      select([]);
-      hideResults([]);
+      const { delivery } = await sdk.threads.send({
+        threadId: chat,
+        mode: "queue-if-active",
+        input: [{ type: "text", mentions: [], text }],
+      });
+      refreshOnIdle.current.add(chat);
+      select(prev => prev.filter(id => !ids.includes(id)));
+      setMessage((delivery === "queued" ? "В очереди чата" : "Отправлено в чат") + " · " + ids.join(", "));
     });
   }
   const folder = (threadId: string) => void act(() => openFolder.mutate({ threadId, application: "finder" }));
@@ -396,7 +421,6 @@ function Board({
     showParent: (id: string) => nav.toPluginPanel(panel, { subPath: scope + "/" + id }),
   };
   const status = data.results.join("\n");
-  const retry = data.retry;
   return (
     <div
       ref={list}
@@ -609,18 +633,6 @@ function Board({
           {status && !hiddenResults.includes(status) && (
             <div className="cb-notice" role="status">
               {status}
-              {!!retry?.length && !chosen.length && (
-                <button
-                  disabled={busy}
-                  title="Восстановить выбор и проверить адресата перед отправкой"
-                  onClick={() => {
-                    update({ filter: 0, query: "", collapsed: [] });
-                    select(retry.map(item => item.id));
-                  }}
-                >
-                  Выбрать повторно
-                </button>
-              )}
               <ToolButton
                 icon={MessageSquareText}
                 label="Открыть тред с результатом"
@@ -670,6 +682,7 @@ function Board({
                       focused={focused === row}
                       solo={canFocus(row) ? () => soloTask(row) : undefined}
                       toggleSelected={() => select(toggle(selected, id))}
+                      close={() => closeTasks([row])}
                       queueLabel={view.filter === 4 && row.run ? tools?.queue.get(row.run.id) : undefined}
                       expand={(mode = "task") => show(row, mode)}
                     />
@@ -681,15 +694,18 @@ function Board({
             <div className="cb-empty">{rows.length ? "Нет задач по фильтру" : "Нет открытых задач"}</div>
           )}
           {chosen.length > 0 && (
-            <CloseBar
-              key={JSON.stringify(chosen.map(r => r.task.id).sort())}
-              data={data}
-              model={model}
-              chosen={chosen}
-              busy={busy || !!data.adding}
-              clear={() => select([])}
-              close={closeSelected}
-            />
+            <footer>
+              <span>Выбрано · {chosen.length}</span>
+              <button disabled={busy} onClick={() => select([])}>Снять</button>
+              <button
+                className="cb-primary"
+                disabled={busy}
+                title="Отправить в текущий чат поручение о закрытии и локальном коммите в main Companion"
+                onClick={() => closeTasks(chosen)}
+              >
+                Закрыть в Companion
+              </button>
+            </footer>
           )}
         </div>
       </div>

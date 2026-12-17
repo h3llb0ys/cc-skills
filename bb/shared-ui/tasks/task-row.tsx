@@ -171,6 +171,7 @@ type RowProps = {
   setMenu(id?: string): void;
   solo?: () => void;
   toggleSelected(): void;
+  close(): void;
   tools?: BoardTools;
   detail: Detail;
   queueLabel?: string;
@@ -505,8 +506,12 @@ export function TaskRow(props: RowProps) {
             )}
             {t.key && <button onClick={() => copy(t.key)}>Скопировать ключ</button>}
             {!row.temporary && (
-              <button disabled={disabled} onClick={toggleSelected}>
-                {selectionLabel}
+              <button
+                disabled={disabled}
+                title={row.blocked || "Отправить в текущий чат поручение о закрытии и локальном коммите в main Companion"}
+                onClick={props.close}
+              >
+                Закрыть в Companion
               </button>
             )}
           </div>

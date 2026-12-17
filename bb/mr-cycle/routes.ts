@@ -52,21 +52,20 @@ export const tasks: Partial<Record<Step, string>> = {
     "Проверь постановку и зависимости. Найди работающие аналоги, проследи реализацию до хранилища. Раздели остаток работы, риски, блокеры разработки и условия приёмки. Не меняй код.",
   spec: "Подготовь или актуализируй русскую спецификацию в docs/plans сервиса. Сверь контракты, принятые решения, критерии и открытые вопросы. Не переспрашивай согласованное. План будет отдельным поручением.",
   plan: "По указанной спецификации и фактическому коду подготовь простой русский план в docs/plans сервиса. Дай ссылку на спецификацию и свяжи критерии с шагами и проверками. Реализацию не начинай.",
-  "0": "Реализуй согласованный объём по документам. Сверь реальные аналоги, добавь unit-тесты и генерацию. Верни абсолютный workspace и baseline с SHA.",
+  "0": "Реализуй согласованный объём по документам. Сверь аналоги и добавь необходимые тесты.",
   "1": "Проведи ревью всего текущего diff, воспроизведи и исправь подтверждённые ошибки, проверь границы и контракты.",
-  "2": "Упрости и сократи код. Разбери весь inventory.sh. Проверь дубли моделей, проекций и методов, необходимость каждой проверки и возможность переиспользования. Не сокращай ради числа строк.",
+  "2": "Упрости и сократи код. Убери дублирование и лишние проверки, переиспользуй подходящие компоненты. Сохрани поведение.",
   "3": "Сопоставь типы результата, владение логикой, стиль кода и тестов с ближайшими реализациями того же слоя. Исправь расхождения.",
   "4": "Проверь интеграционные сценарии. Для нового теста укажи пропускаемую нижним уровнем регрессию. Проверь реальный запуск и выборку CI.",
-  "5": "Заново прочти весь diff, независимо проверь его и исправь замечания. Сравнение двух inventory не заменяет ревью.",
-  "6": "Подготовь актуальную редакцию для независимого ревью. Верни workspace, baseline, список новых файлов и существенную семантику в artifact. Не меняй код. Ревьюера вызывает плагин.",
-  "7.1":
-    "Пирамида снизу. Пройди pyramid.sh по строкам. Проверь прямые тесты, ошибки, граничные условия, пропущенные ветки. Исправь пробелы.",
+  "5": "Заново проверь весь diff и исправь подтверждённые замечания.",
+  "6": "Проведи до трёх раундов независимого ревью всего diff в отдельном сабтреде. Для каждого раунда передай актуальную редакцию и критерии без подсказки вывода. Проверь замечания, исправь подтверждённые и повтори затронутые проверки. Если существенных замечаний нет, закончи раньше. В отчёте укажи число проходов, исправления и что осталось непроверенным.",
+  "7.1": "Проверь пирамиду тестирования снизу. Добавь недостающие проверки ошибок, граничных условий и веток на самом дешёвом подходящем уровне.",
   "7.2":
     "Пирамида сверху. Проверь каждый дорогой сценарий, убери дубли и сохрани отдельные риски на правильном уровне.",
   "7.3":
     "Мутации и assertions. Проверь независимость ожиданий от ответа мока, ненулевые значения и потерю полей. Подтверди падение каждой мутации, безопасно восстанови файлы и повтори проверки.",
-  "8": "Проверь комментарии по inventory и актуальному поведению. Убери повторы и исправь ложные пояснения.",
-  "9": "По skill сохрани снимок и подготовь итог по этапам, принятым и отклонённым замечаниям и непроверенным условиям. Код не меняй.",
+  "8": "Сверь комментарии с кодом. Удали повторы и исправь ложные пояснения.",
+  "9": "Дай краткий итог по задаче, изменениям, проверкам и оставшимся рискам. Файлы не меняй.",
   verify:
     "Проверь актуальный diff и генерацию по рискам и критериям, включая совместимость. Приведи команды, результат и границы каждой проверки. Сверь Work и REVIEW. При пропуске обязательного условия верни blocked.",
   accept:
@@ -78,13 +77,16 @@ export const tasks: Partial<Record<Step, string>> = {
 export const customId = z.string().regex(/^x-[a-zA-Z0-9_-]{1,64}$/);
 export const stageId = z.union([z.enum(steps), customId]);
 export const performers = { author: "Автор", reviewer: "Ревьюер", coordinator: "Координатор" };
+// Leave room for the review instruction added to existing 8,000-character prompts.
+export const promptLimit = 8400;
 export const stageSchema = z
   .object({
     id: stageId,
     title: z.string().trim().min(1).max(100),
     role: z.enum(["author", "reviewer", "coordinator"]),
-    prompt: z.string().trim().min(1).max(8000),
+    prompt: z.string().trim().min(1).max(promptLimit),
     refresh: z.boolean(),
+    // Only persisted pre-1.14 routes carry a counter.
     rounds: z.number().int().min(1).max(3).optional(),
   })
   .strict();
@@ -102,8 +104,7 @@ type Routed = {
   recipe?: { base: Recipe["base"]; stages: Pick<Stage, "id" | "title">[] };
   profile: { mode: "task" | "cycle" };
 };
-const builtinRole = (id: string) =>
-  id === "accept" || id === "approval" ? "coordinator" : id === "6" ? "reviewer" : "author";
+const builtinRole = (id: string) => (id === "accept" || id === "approval" ? "coordinator" : "author");
 export const isCustom = (id: string) => id.startsWith("x-");
 export const isFixed = (id: string) => !isCustom(id) && !/^([1-6]|7\.[123]|8)$/.test(id);
 export function routeIds(r: Routed) {
@@ -121,7 +122,7 @@ export function getStage(r: { step: string; recipe?: Recipe }) {
   return r.recipe?.stages.find((s) => s.id === r.step);
 }
 export function isReviewStage(r: { step: string; recipe?: Recipe }) {
-  return r.step === "6" || getStage(r)?.role === "reviewer";
+  return r.recipe ? getStage(r)?.role === "reviewer" : r.step === "6";
 }
 export function canSkip(r: { step: string; kind: string; recipe?: Recipe }) {
   const stage = getStage(r);
@@ -129,11 +130,22 @@ export function canSkip(r: { step: string; kind: string; recipe?: Recipe }) {
     r.kind === "work" &&
     !!stage &&
     !isFixed(stage.id) &&
-    (isCustom(stage.id) || stage.prompt !== (stage.id === "6" ? reviewTask : tasks[stage.id]))
+    (isCustom(stage.id) || stage.prompt !== (stage.role === "reviewer" ? oldReviewTask : tasks[stage.id]))
   );
 }
-export const reviewTask =
+const oldReviewTask =
   "Независимо проверь актуальные изменения по критериям задачи. Обоснуй каждое замечание конкретным сценарием.";
+// Upgrade saved templates only. Never rewrite a running task's snapshot.
+export function promptStage(stage: Stage): Stage {
+  if (stage.role !== "reviewer" || (stage.id !== "6" && !stage.rounds)) return stage;
+  const { rounds, ...rest } = stage;
+  if (rounds === 1 && isCustom(stage.id)) return rest;
+  const prompt =
+    stage.id === "6" && stage.prompt === oldReviewTask && !rounds
+      ? tasks["6"]!
+      : `Поручи независимому ревьюеру в сабтреде проверку. Количество раундов — ${rounds ?? "2, после правок во втором ещё 1"}. После каждого раунда разбери замечания, исправь подтверждённые и перепроверь изменения. Задание ревьюеру:\n${stage.prompt}`;
+  return { ...rest, role: "author", prompt };
+}
 export function builtIn(mode: "task" | "cycle", refresh: Refresh[]): Recipe {
   return {
     id: mode,
@@ -143,13 +155,7 @@ export function builtIn(mode: "task" | "cycle", refresh: Refresh[]): Recipe {
       id,
       title: names[id],
       role: builtinRole(id),
-
-      prompt:
-        id === "approval"
-          ? "Дождаться согласования проверенной редакции плана."
-          : id === "6"
-            ? reviewTask
-            : tasks[id]!,
+      prompt: id === "approval" ? "Дождаться согласования проверенной редакции плана." : tasks[id]!,
       refresh: refresh.includes(refreshByStep[id]),
     })),
   };
@@ -160,9 +166,11 @@ export function validateRoute(recipe: Recipe) {
   const ids = stages.map((s) => s.id);
   if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
   for (const s of stages) {
-    if (isCustom(s.id)) {
-      if (s.role === "reviewer" && !s.rounds) throw Error("Укажите 1–3 раунда ревью.");
-    } else if (base === "custom" || s.id === "done" || s.role !== builtinRole(s.id))
+    const legacy = s.id === "6" && s.role === "reviewer";
+    if (
+      !isCustom(s.id) &&
+      (base === "custom" || s.id === "done" || (!legacy && s.role !== builtinRole(s.id)))
+    )
       throw Error("Для встроенного этапа сохраните исходную роль.");
     if (s.role !== "reviewer" && s.rounds) throw Error("Раунды задаются только для ревьюера.");
   }
