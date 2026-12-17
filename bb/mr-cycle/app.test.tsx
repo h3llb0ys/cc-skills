@@ -8,6 +8,7 @@ it("registers the plugin app and mounts the empty task board using BB's app runt
   const app = await loadPluginApp(() => import("./app"));
   expect(app.settingsSections).toHaveLength(1);
   expect(app.navPanels).toHaveLength(1);
+  expect(app.fileOpeners).toMatchObject([{id:"pipeline-plan",extensions:[]}]);
   const slot = renderSlot(
     app.navPanels[0],
     { subPath: "" },

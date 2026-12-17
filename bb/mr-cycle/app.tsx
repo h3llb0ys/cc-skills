@@ -18,6 +18,7 @@ import { TaskContext } from "../shared-ui/tasks/task-board";
 import { Board, useBoardBadge, useFeed } from "./components/board";
 import { Settings } from "./components/settings";
 import { TaskGroup } from "./components/task-group";
+import { planOpener, PlanPreview } from "./components/documents";
 import { TaskCard } from "./components/task-card";
 import "./app.css";
 import { rpcContract, type RowStatus } from "./contract";
@@ -128,6 +129,7 @@ function RowBadge({ thread, data }: ExperimentalThreadRowMetadataProps<RowData>)
 }
 
 export default definePluginApp((app) => {
+  app.slots.fileOpener({ id: planOpener, title: "План задачи", extensions: [], component: PlanPreview });
   app.slots.navPanel({
     ...boardPanel,
     path: boardPanel.id,

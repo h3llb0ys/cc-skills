@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { createHash, webcrypto } from "node:crypto";
+import { PlanPreview } from "./components/documents";
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RunRoute } from "./components/run-route";
@@ -9,6 +11,8 @@ import { TaskGroup } from "./components/task-group";
 import { rerunDraft, card, begin, launchSchema, profileSchema, type Run } from "./pipeline";
 
 const toThread = vi.fn();
+const openFile = vi.fn(()=>true);
+let documentText = "# Plan";
 const toPluginPanel = vi.fn();
 const call = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ id: "new" }));
 const profile = profileSchema.parse({ reviewer: {} });
@@ -32,7 +36,7 @@ const author = {
   projectId: "proj",
   status: "idle",
 };
-let threads: (typeof author & { parentThreadId?: string; hasPendingInteraction?: boolean })[] = [author];
+let threads: (typeof author & { host?: {id:string}; environment: {id:string; path?:string}; parentThreadId?: string; hasPendingInteraction?: boolean })[] = [author];
 let chat: string | null = "thr_active";
 let workKeys: string[] = [];
 const send = vi.fn();
@@ -42,7 +46,7 @@ const sdk = {
 };
 vi.mock("@get-bb/plugin-sdk/app", () => ({
   useBbContext: () => ({ threadId: chat }),
-  useBbNavigate: () => ({ toPluginPanel, toThread }),
+  useBbNavigate: () => ({ toPluginPanel, toThread, experimental_openFilePreview:openFile }),
   useSidebarSplitLayout: () => null,
   experimental_useRpcMutation: () => ({}),
   experimental_useRpcKeyedQuery: ({ method }: { method: string }) =>
@@ -52,6 +56,8 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   useRpc: () => ({ call }),
   useSdk: () => sdk,
   experimental_FileLink: () => null,
+  experimental_FilePreview: ({renderPreview}: {renderPreview: (file: {content:string})=>React.ReactNode}) => renderPreview({content:documentText}),
+  Markdown: ({content}:{content:string}) => <article>{content}</article>,
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
     data:
@@ -90,6 +96,8 @@ afterEach(() => {
   cleanup();
   settings = { ...profile, version: undefined };
   call.mockClear();
+  openFile.mockClear();
+  vi.unstubAllGlobals();
   send.mockReset();
   rereadWork.mockClear();
   chat = "thr_active";
@@ -114,19 +122,33 @@ it("shows the nested path and global progress in the compact and expanded card",
   render(<TaskCard run={card(data)} expanded />);
   expect(screen.getByText(path)).toBeTruthy();
 });
-it("expands the compact task row and approves exactly the displayed plan", async () => {
+it("approves the displayed revision directly from the compact row", async () => {
   const data = run();
   data.step = "approval";
   data.revision = "a".repeat(64);
   render(<TaskCard run={card(data)} />);
-  expect(screen.queryByText("Согласовать план")).toBeNull();
-  fireEvent.click(screen.getByText("План"));
-  fireEvent.click(screen.getByText("Согласовать план"));
-  await waitFor(() => expect(screen.queryByText("Согласовать план")).toBeNull());
+  fireEvent.click(screen.getByText("Согласовать"));
+  await waitFor(() => expect(call).toHaveBeenCalledOnce());
   expect(call).toHaveBeenCalledWith(
     "change",
     expect.objectContaining({ id: "one", action: "approve", revision: data.revision }),
   );
+});
+
+it.each([false, true])("keeps pause controls inside the approval menu (paused %s)", async (paused) => {
+  const data = run();
+  data.step = "t1:approval";
+  data.revision = "a".repeat(64);
+  data.paused = paused;
+  render(<TaskCard run={card(data)} />);
+  const label = paused ? "Снять паузу" : "Поставить на паузу";
+  expect(screen.queryByText(label)).toBeNull();
+  expect(screen.queryByTitle(paused ? "Продолжить" : "Пауза после текущего хода")).toBeNull();
+  screen.getByText("Согласовать");
+  fireEvent.click(screen.getByTitle("Управление"));
+  fireEvent.click(screen.getByText(label));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("change", { id: data.id, action: paused ? "resume" : "pause" }));
+  expect(call).toHaveBeenCalledOnce();
 });
 
 it.each(["author", "coordinator"])("shows full task progress for the %s", (role) => {
@@ -365,11 +387,9 @@ it("requires a deliberate click to approve the exact finished plan and start loc
   r.profile.stop = "plan";
   r.revision = "b".repeat(64);
   render(<TaskCard run={card(r)} />);
-  fireEvent.click(screen.getByText("Продолжить"));
-  screen.getByText(/Редакция плана · bbbbbbbbbb/);
   expect(call).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Согласовать и реализовать"));
-  await waitFor(() => expect(screen.queryByText("Согласовать и реализовать")).toBeNull());
+  await waitFor(() => expect(call).toHaveBeenCalledOnce());
   expect(call).toHaveBeenCalledWith(
     "change",
     expect.objectContaining({ id: r.id, action: "continue", stop: "local", revision: r.revision }),
@@ -1242,4 +1262,45 @@ it.each(["research", "4"])("protects the selected stop %s in a running route", a
   const step = r.recipe!.stages.find(s => s.id === end)!;
   fireEvent.click(await screen.findByText(step.title));
   expect((screen.getByTitle("Удалить этап") as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("opens Work outside the checkout, then the exact plan from the author environment", () => {
+  threads = [{...author, environment:{id:"env_a",path:"/repo"}, host:{id:"host_a"}}];
+  const r = run();
+  r.request.sources = ["/companion/Work/demo/TASK.md"];
+  r.step = "research";
+  const view = render(<TaskCard run={card(r)}/>);
+  fireEvent.click(screen.getByLabelText("Открыть · Задача"));
+  expect(openFile).toHaveBeenCalledWith({target:{kind:"host",hostId:"host_a",path:r.request.sources[0]},location:null});
+  expect(screen.queryByText("Согласовать")).toBeNull();
+  r.step = "approval";
+  r.revision = "a".repeat(64);
+  r.plan = {path:"/repo/docs/plan.md",revision:r.revision};
+  view.rerender(<TaskCard run={card(r)}/>);
+  fireEvent.click(screen.getByLabelText("Открыть · План"));
+  expect(openFile).toHaveBeenCalledWith({target:{kind:"workspace",environmentId:"env_a",path:"docs/plan.md"},location:null,opener:"pipeline-plan"});
+  expect(call).not.toHaveBeenCalled();
+});
+it("only approves the version visible in the matching preview", async () => {
+  vi.stubGlobal("crypto",webcrypto);
+  const r = run();
+  r.step="approval";
+  r.revision = createHash("sha256").update("# Plan").digest("hex");
+  r.plan = {path:"/repo/plan.md",revision:r.revision};
+  rows = [r];
+  threads = [{...author, environment:{id:"env_a",path:"/repo"}}];
+  const preview = () => <PlanPreview path="plan.md" source={{kind:"workspace",environmentId:"env_a",threadId:null,projectId:"proj"}} Original={()=> <span>Обычный просмотр</span>}/>;
+  documentText = "# Changed";
+  const view = render(preview());
+  await screen.findByText(/Файл изменился/);
+  const button = () => screen.getByText("Согласовать") as HTMLButtonElement;
+  expect(button().disabled).toBe(true);
+  documentText = "# Plan";
+  view.rerender(preview());
+  await waitFor(()=>expect(button().disabled).toBe(false));
+  fireEvent.click(button());
+  expect(call).toHaveBeenCalledWith("change",expect.objectContaining({id:r.id,action:"approve",revision:r.revision}));
+  r.step="0";
+  view.rerender(preview());
+  screen.getByText("Обычный просмотр");
 });

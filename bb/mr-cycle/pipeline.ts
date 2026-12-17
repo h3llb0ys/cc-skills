@@ -372,7 +372,6 @@ export const cardSchema = runSchema
     profile: true,
     pending: true,
     nextRole: true,
-    plan: true,
     plans: true,
   })
   .extend({
@@ -397,6 +396,7 @@ export const cardSchema = runSchema
       .optional(),
     repeatable: z.array(stepSchema),
     lastSummary: z.string().optional(),
+    specPath: z.string().optional(),
   });
 export type Card = z.infer<typeof cardSchema>;
 
@@ -423,6 +423,15 @@ export function card(r: Run): Card {
     cardSchema.parse({
       ...r,
       position: stageProgress(r)?.position,
+      links: [
+        ...new Set([
+          ...r.links,
+          ...r.request.sources.filter((p) => p.startsWith("/") && p.endsWith("/TASK.md")),
+        ]),
+      ],
+      specPath: r.history
+        .filter((h) => op(h.step) === "spec" && h.kind === "work" && h.report.outcome === "done")
+        .at(-1)?.report.artifact,
       label: stepLabel(r, r.step),
       pending: r.pending && {
         actor: r.pending.actor,

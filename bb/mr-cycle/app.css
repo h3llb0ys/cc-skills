@@ -507,3 +507,17 @@
 .tp-prompt > div {white-space:pre-wrap; overflow-wrap:anywhere; max-height:18rem; overflow:auto; padding:10px; background:var(--muted); line-height:1.5}
 
 .pc .tp-route button[aria-invalid=true] { box-shadow:inset 3px 0 var(--destructive, #d65c50); }
+
+.pc-row .pc-doc button, .pc-links button { color: var(--brand); }
+.pc-doc:empty { display: none; }
+.pc-doc, .pc-row > button { flex-shrink: 0; }
+.pc-row button.pc-main { flex-shrink: 1; }
+.pc-label { flex-shrink: 0; max-width: 55%; }
+.pc-plan-preview { display:flex; flex-direction:column; height:100%; min-height:0; }
+.pc-plan-preview > .pc { padding:10px 14px; border-bottom:1px solid var(--border); }
+.pc-plan-preview .pc-primary { margin-left:auto; }
+.pc-plan-preview .pc-page { min-height:0; padding:16px; }
+@container (max-width: 540px) {
+  .pc-doc button span { display:none; }
+  .pc-progress span { display:none; }
+}

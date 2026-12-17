@@ -472,14 +472,25 @@ export function runner(bb: BbPluginApi) {
       throw Error("У задачи или участника уже есть активный запуск.");
   }
 
-  function extend(r: Run, { stop, value, revision }: Command) {
+  async function verifyPlan(r: Run, revision?: string) {
+    if (!r.plan || r.plan.revision !== revision || r.revision !== revision)
+      throw Error("Нужна согласованная редакция плана.");
+    const author = r.author && (await participant(r.author, r.project));
+    if (!author || !author.environmentId) throw Error("Недоступно окружение автора плана.");
+    const { hostId } = await bb.sdk.environments.get({ environmentId: author.environmentId });
+    if (!hostId || (r.request.worktree && hostId !== r.request.worktree.hostId))
+      throw Error("Проверьте машину автора плана.");
+    const file = await bb.sdk.files.read({ hostId, path: r.plan.path });
+    if (file.sha256 !== revision) throw Error("Файл плана изменился. Повторите проверку плана.");
+  }
+
+  async function extend(r: Run, { stop, value, revision }: Command) {
     if (!stop || !nextStops(r).includes(stop) || !value || r.issue || r.pending)
       throw Error("Выберите следующую точку остановки и укажите поручение пользователя.");
     checkAvailable(r);
     const from = r.profile.stop;
     if (from === "plan") {
-      if (!r.plan || r.plan.revision !== revision || r.revision !== revision)
-        throw Error("Нужна согласованная редакция плана.");
+      await verifyPlan(r, revision);
       r.approval ??= value;
     }
     r.answers.push("Продолжение · " + stopLabels[stop] + " — " + value);
@@ -596,7 +607,7 @@ export function runner(bb: BbPluginApi) {
     const reopening = r.step === "done";
     if (action !== "override") r.assistance = undefined;
     if (action === "edit") editRun(r, input);
-    if (action === "continue") extend(r, input);
+    if (action === "continue") await extend(r, input);
     if (action === "pause") {
       r.paused = true;
       r.heldBy = authorOnly ? "author" : "coordinator";
@@ -609,8 +620,9 @@ export function runner(bb: BbPluginApi) {
     }
     if (action === "resume" || action === "retry") await resume(r, input);
     if (action === "approve") {
-      if (r.issue || op(r.step) !== "approval" || !value || !r.revision || input.revision !== r.revision)
+      if (r.issue || op(r.step) !== "approval" || !value)
         throw Error("Нужны текущая редакция плана и явное решение пользователя.");
+      await verifyPlan(r, input.revision);
       r.approval = value;
       afterStage(r, r.step);
     }

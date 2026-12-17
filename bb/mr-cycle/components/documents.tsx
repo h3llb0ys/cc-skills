@@ -1,0 +1,176 @@
+import { useEffect, useState } from "react";
+import {
+  experimental_FilePreview as FilePreview,
+  experimental_Icon as Icon,
+  experimental_useRpcQuery,
+  experimental_useSidebarThreads,
+  Markdown,
+  useBbNavigate,
+  useRpc,
+  type ExperimentalLiveFileTarget,
+  type PluginFileOpenerProps,
+  type PluginSidebarThread,
+} from "@get-bb/plugin-sdk/app";
+import { rpcContract } from "../contract";
+import { nextStops, type Card, type Command } from "../pipeline";
+import { op } from "../routes";
+
+export const planOpener = "pipeline-plan";
+
+function targetFor(
+  author: PluginSidebarThread | undefined,
+  path: string,
+): ExperimentalLiveFileTarget | undefined {
+  if (!path.startsWith("/")) return;
+  const env = author?.environment;
+  if (env?.id && env.path && path.startsWith(env.path + "/"))
+    return { kind: "workspace", environmentId: env.id, path: path.slice(env.path.length + 1) };
+  if (author?.host) return { kind: "host", hostId: author.host.id, path };
+}
+
+export function approvalAction(run: Card): Omit<Command, "id"> | undefined {
+  if (run.stopped || !run.revision || run.approval) return;
+  const revision = run.revision;
+  if (op(run.step) === "approval")
+    return { action: "approve", revision, value: "Пользователь подтвердил план в BB" };
+  if (run.profile.stop === "plan" && nextStops(run).includes("local"))
+    return {
+      action: "continue",
+      stop: "local",
+      revision,
+      value: "Пользователь выбрал в BB «Согласовать и реализовать»",
+    };
+}
+
+export function Documents({ run, compact = false }: { run: Card; compact?: boolean }) {
+  const { threads } = experimental_useSidebarThreads();
+  const author = threads.find((t) => t.id === run.author);
+  const nav = useBbNavigate();
+  const [failed, setFailed] = useState("");
+  const task = run.links.find((p) => p.endsWith("/TASK.md"));
+  const files = [run.plan?.path, run.specPath, task, ...run.links].filter((p): p is string => !!p);
+  const paths = [...new Set(files)];
+  if (!paths.length) return null;
+  return (
+    <div className={compact ? "pc-doc" : "pc-links"}>
+      {(compact ? paths.filter((p) => p.startsWith("/")).slice(0, 1) : paths).map((path) => {
+        const target = targetFor(author, path);
+        const plan = path === run.plan?.path;
+        const name = plan
+          ? "План"
+          : path === run.specPath
+            ? "Спецификация"
+            : path === task
+              ? "Задача"
+              : path.split("/").pop();
+        if (!target) return compact ? null : <span key={path}>{path}</span>;
+        return (
+          <button
+            key={path}
+            type="button"
+            title={path}
+            aria-label={"Открыть · " + name}
+            onClick={() => {
+              const opened = nav.experimental_openFilePreview({
+                target,
+                location: null,
+                ...(plan && approvalAction(run) && { opener: planOpener }),
+              });
+              setFailed(opened ? "" : path);
+            }}
+          >
+            <Icon name="FileText" />
+            <span>{compact ? name : path.split("/").pop()}</span>
+          </button>
+        );
+      })}
+      {failed && (
+        <span role="alert" title={failed}>
+          Не удалось открыть файл
+        </span>
+      )}
+    </div>
+  );
+}
+
+// BB calls this opener only for plans opened from Task Pipeline.
+export function PlanPreview({ path, source, Original }: PluginFileOpenerProps) {
+  const { data } = experimental_useRpcQuery({ contract: rpcContract, method: "runs", input: null });
+  const { threads } = experimental_useSidebarThreads();
+  const matches = (data ?? []).flatMap((run) => {
+    if (!run.plan || !approvalAction(run)) return [];
+    const target = targetFor(
+      threads.find((t) => t.id === run.author),
+      run.plan.path,
+    );
+    if (!target || target.path !== path || target.kind !== source.kind) return [];
+    const sameSource =
+      target.kind === "workspace"
+        ? target.environmentId === source.environmentId
+        : target.kind === "host" && target.hostId === source.experimental_hostId;
+    return sameSource ? [{ run, target }] : [];
+  });
+  if (matches.length !== 1) return <Original />;
+  const [{ run, target }] = matches;
+  return (
+    <FilePreview
+      target={target}
+      renderPreview={({ content }) => <PlanBody key={run.id + run.revision} run={run} content={content} />}
+    />
+  );
+}
+
+function PlanBody({ run, content }: { run: Card; content: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [verified, setVerified] = useState<{ text: string; hash: string }>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const action = approvalAction(run)!;
+  useEffect(() => {
+    let current = true;
+    setError("");
+    async function check() {
+      const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
+      const hash = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+      if (current) setVerified({ text: content, hash });
+    }
+    void check().catch(() => {
+      if (current) setError("Не удалось проверить редакцию плана.");
+    });
+    return () => {
+      current = false;
+    };
+  }, [content]);
+  const hash = verified?.text === content ? verified.hash : undefined;
+  const valid = hash === run.revision && hash === run.plan?.revision;
+  return (
+    <div className="pc-plan-preview">
+      <div className="pc pc-flex">
+        <strong>{run.request.key}</strong>
+        <span className="pc-sub">План · {run.revision?.slice(0, 10)}</span>
+        <button
+          type="button"
+          className="pc-primary"
+          disabled={!valid || busy || !!run.issue}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await rpc.call("change", { ...action, id: run.id });
+            } catch (e) {
+              setError(String(e));
+              setBusy(false);
+            }
+          }}
+        >
+          {action.action === "continue" ? "Согласовать и реализовать" : "Согласовать"}
+        </button>
+        {run.issue && <span>Сначала ответьте на вопрос в задаче.</span>}
+        {hash && !valid && <span role="alert">Файл изменился. Повторите проверку плана.</span>}
+        {error && <span role="alert">{error}</span>}
+      </div>
+      <div className="pc-page">
+        <Markdown content={content} />
+      </div>
+    </div>
+  );
+}

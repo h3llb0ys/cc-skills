@@ -67,6 +67,8 @@ function harness() {
     ok: true,
     progress: "complete",
   }));
+  const files = new Map<string, string>();
+  const readFile = vi.fn(async ({path}: {path: string}) => ({ sha256: files.get(path) }));
   const callRpc = vi.fn().mockResolvedValue(undefined);
   const bb = {
     storage: {
@@ -78,6 +80,7 @@ function harness() {
       },
     },
     sdk: {
+      files: {read:readFile},
       plugins: { callRpc },
       environments: { get: async () => ({ hostId: "host_a" }) },
       threads: { send, spawn, clearContext, get, getPluginMetadata },
@@ -91,6 +94,9 @@ function harness() {
     engine.launch(launchSchema.parse({ key, goal: "API", reviewerThread: reviewer }), who);
   async function submit(r: Run, data: Partial<Report> = {}) {
     const role = r.pending!;
+    const path = data.artifact ?? r.artifact;
+    if (path && op(r.step) === "plan" && r.kind !== "review")
+      files.set(path, data.revision ?? r.revision ?? a);
     return engine.report(role.actor!, {
       token: role.token,
       summary: "Checked",
@@ -144,6 +150,7 @@ function harness() {
   }
   return {
     nextStep,
+    readFile,
     get engine() {
       return engine;
     },
@@ -272,7 +279,7 @@ describe("separate turns", () => {
     await h.next({workspace: "/work", baseline: "main"});
     await h.next();
     expect(h.prompt()).not.toContain("два последовательных раунда");
-    expect((await h.next({artifact: "/work/spec"})).pending?.actor).toBe(reviewer);
+    expect((await h.next({ artifact: "/work/spec" })).pending?.actor).toBe(reviewer);
   });
 
   it("hands the complete review to the author once and runs three distinct test passes", async () => {
@@ -1292,6 +1299,28 @@ describe("coordinator controls", () => {
     }
     return { h, id };
   }
+
+  it.each(["approve", "continue"] as const)("checks the live plan before %s and leaves stale plans pending", async action => {
+    const h = harness();
+    const { id } = await h.engine.launch(launchSchema.parse({
+      mode: "task", startAt: "spec", stop: action === "approve" ? "local" : "plan",
+      key: "T", goal: "fix", criteria: ["API"], authorThread: author,
+    }), parent);
+    await h.next({ artifact: "/work/spec" });
+    await h.next({ artifact: "/work/plan" });
+    const saved = structuredClone(h.values.get("run:" + id));
+    const command = { id, action, revision: a, stop: "local" as const, value: "OK" };
+    const sends = h.send.mock.calls.length;
+    h.readFile.mockResolvedValueOnce({ sha256: b });
+    await expect(h.engine.command(command, parent)).rejects.toThrow(/изменился/);
+    expect(h.readFile).toHaveBeenCalledWith({ path: "/work/plan", hostId: "host_a" });
+    h.readFile.mockRejectedValueOnce(new Error("offline"));
+    await expect(h.engine.command(command, parent)).rejects.toThrow();
+    expect(h.values.get("run:" + id)).toEqual(saved);
+    expect((await h.state()).approval).toBeUndefined();
+    expect(h.send).toHaveBeenCalledTimes(sends);
+    expect((await h.engine.command(command, parent)).step).toBe("0");
+  });
 
   it("extends a milestone once, keeping the original author, reviewer, approvals and receipts across reloads", async () => {
     const { h, id } = await milestone();

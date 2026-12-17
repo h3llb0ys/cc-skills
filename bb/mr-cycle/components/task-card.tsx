@@ -1,14 +1,13 @@
 import { useEffect, useState, type ComponentProps } from "react";
 import {
-  experimental_FileLink as FileLink,
   experimental_Icon as Icon,
-  experimental_useSidebarThreads,
   useBbNavigate,
   useRpc,
   experimental_useRpcQuery,
 } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import { op, stepLabel } from "../routes";
+import { approvalAction, Documents } from "./documents";
 import { RunRoute } from "./run-route";
 import { nextStops, canAssist, isActive, stageProgress, type Command, type Card } from "../pipeline";
 import { ContinueTask, Question, TaskMenu } from "./task-actions";
@@ -35,26 +34,6 @@ function status(r: Card) {
   if (r.kind === "review") return r.pending ? "На ревью" : "В очереди";
   if (r.kind === "resolve") return "Разбор ревью";
   return stepLabel(r, r.step);
-}
-
-function Documents({ run }: { run: Card }) {
-  const { threads } = experimental_useSidebarThreads();
-  const environmentId = threads.find((t) => t.id === run.author)?.environment?.id;
-  return (
-    <div className="pc-links">
-      {run.links.map((path) => {
-        const prefix = run.workspace && run.workspace + "/";
-        const local = prefix && path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
-        return local && environmentId ? (
-          <FileLink key={path} target={{ kind: "workspace", environmentId, path: local }}>
-            {local}
-          </FileLink>
-        ) : (
-          <span key={path}>{path}</span>
-        );
-      })}
-    </div>
-  );
 }
 
 function duration(ms: number) {
@@ -132,6 +111,7 @@ export function TaskCard({
   const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
   const hint = !done && (r.paused || r.error) ? stepLabel(r, r.step) : r.request.goal;
   const plan = op(r.step) === "approval";
+  const approval = approvalAction(r);
   const trail = r.recipe?.stages.find((s) => s.id === r.step)?.trail;
   const path = trail && trail + " › " + stepLabel(r, r.step) + (r.round ? " · раунд " + r.round : "");
   const extend = nextStops(r).length > 0;
@@ -153,6 +133,18 @@ export function TaskCard({
       setBusy(false);
     }
   }
+
+  const pauseButton = !done && !r.afterAnswer && (!assist || !r.paused) && (
+    <Button
+      className={plan ? "pc-outline" : undefined}
+      disabled={busy}
+      title={plan ? undefined : r.paused ? "Продолжить" : "Пауза после текущего хода"}
+      onClick={() => void act({ action: r.paused ? "resume" : "pause" })}
+    >
+      <Icon name={r.paused ? "Play" : "Pause"} />
+      {plan && (r.paused ? "Снять паузу" : "Поставить на паузу")}
+    </Button>
+  );
 
   return (
     <article className="pc pc-card" aria-busy={busy}>
@@ -184,7 +176,7 @@ export function TaskCard({
                 </span>
               )}
             </Button>
-            {extend && (
+            {extend && !approval && (
               <Button className="pc-next" onClick={() => toggle("continue")}>
                 Продолжить
                 <Icon name="ArrowRight" />
@@ -200,22 +192,20 @@ export function TaskCard({
                 <Icon name="CircleHelp" />1<span> вопрос</span>
               </Button>
             )}
-            {plan && !done && (
-              <Button className="pc-warn" onClick={() => toggle("plan")}>
-                План
-              </Button>
-            )}
           </>
         )}
-        {!done && !r.afterAnswer && (!assist || !r.paused) && (
+        <Documents run={r} compact />
+        {approval && (
           <Button
-            disabled={busy}
-            title={r.paused ? "Продолжить" : "Пауза после текущего хода"}
-            onClick={() => void act({ action: r.paused ? "resume" : "pause" })}
+            className="pc-primary"
+            disabled={busy || !!r.issue}
+            title={r.issue ? "Сначала ответьте на вопрос" : "Согласовать план · " + r.revision?.slice(0, 10)}
+            onClick={() => void act(approval)}
           >
-            <Icon name={r.paused ? "Play" : "Pause"} />
+            {approval.action === "continue" ? "Согласовать и реализовать" : "Согласовать"}
           </Button>
         )}
+        {!plan && pauseButton}
         {!r.stopped && (
           <Button title="Управление" onClick={() => toggle("menu")}>
             <Icon name="Ellipsis" />
@@ -271,8 +261,8 @@ export function TaskCard({
               disabled={busy || done}
             />
           )}
-          {r.author && r.links.length > 0 && <Documents run={r} />}
-          {extend && view !== "menu" && (
+          <Documents run={r} />
+          {extend && !approval && view !== "menu" && (
             <ContinueTask key={r.profile.stop} run={r} act={act} disabled={busy} />
           )}
           {assist && view !== "menu" && (
@@ -313,19 +303,6 @@ export function TaskCard({
               <b>Проверенный план · {r.revision?.slice(0, 10)}</b>
               <p>{r.lastSummary}</p>
               <div className="pc-flex">
-                <Button
-                  className="pc-primary"
-                  disabled={busy || !!r.issue}
-                  onClick={() =>
-                    void act({
-                      action: "approve",
-                      value: "Пользователь подтвердил план в BB",
-                      revision: r.revision,
-                    })
-                  }
-                >
-                  Согласовать план
-                </Button>
                 <Button onClick={() => setView("menu")}>Вернуть на доработку</Button>
               </div>
             </section>
@@ -355,6 +332,7 @@ export function TaskCard({
             </div>
           )}
           {view === "route" && <RunRoute key={r.id} run={r} act={act} disabled={busy} />}
+          {view === "menu" && plan && pauseButton}
           {view === "menu" && !r.stopped && (
             <TaskMenu
               key={[r.step, r.kind, r.round, !!r.pending, !!r.pending?.submitted].join("-")}
