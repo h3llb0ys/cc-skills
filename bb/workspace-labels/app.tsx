@@ -7,7 +7,7 @@ import './app.css';
 import { adaptiveRows } from './sidebar/adaptive';
 import { LayoutPreview } from './components/preview';
 import { CleanupOverlay, cleanupAction } from './cleanup/overlay';
-import { cleanupRpc, type LinkedWorktree } from './cleanup/contract';
+import { worktreeContextRpc, type WorktreeContext } from './worktree-context-contract';
 import { WorkspaceColorSettings, useWorkspaceColors } from './components/color-settings';
 import type { WorkspaceColors } from './sidebar/colors';
 import { WorktreeCardSection, WorktreeInfoSection } from './worktree-widget';
@@ -18,7 +18,7 @@ type Data = {
   autoInline: boolean;
   hideMain: boolean;
   statuses: Record<string, GitStatus> | undefined;
-  linkedWorktrees: Record<string, LinkedWorktree | null> | undefined;
+  worktreeContexts: Record<string, WorktreeContext | null> | undefined;
 };
 function useData({ threads }: ExperimentalThreadRowMetadataDataInput): Data {
   const { values } = useSettings();
@@ -26,14 +26,14 @@ function useData({ threads }: ExperimentalThreadRowMetadataDataInput): Data {
   const { data } = experimental_useRpcKeyedQuery({
     pluginId: 'bb--git', contract: git, method: 'status', keys, enabled: keys.length > 0,
   });
-  const threadIds = threads.filter(thread => !thread.environment?.isWorktree).map(thread => thread.id);
-  const { data: linkedWorktrees } = experimental_useRpcKeyedQuery({
-    pluginId: 'workspace-labels', contract: cleanupRpc, method: 'linkedWorktrees', keys: threadIds, enabled: threadIds.length > 0,
+  const threadIds = threads.map(thread => thread.id);
+  const { data: worktreeContexts } = experimental_useRpcKeyedQuery({
+    pluginId: 'workspace-labels', contract: worktreeContextRpc, method: 'worktreeContexts', keys: threadIds, enabled: threadIds.length > 0,
   });
   const { data: colors } = useWorkspaceColors();
   return {
     colors,
-    linkedWorktrees,
+    worktreeContexts,
     layout: parseLayout(values?.layout),
     autoInline: values?.autoInline !== false,
     hideMain: values?.hideMain === true,
@@ -41,13 +41,14 @@ function useData({ threads }: ExperimentalThreadRowMetadataDataInput): Data {
   };
 }
 function Metadata({ thread, data }: ExperimentalThreadRowMetadataProps<Data>) {
-  const linked = !thread.environment?.isWorktree ? data.linkedWorktrees?.[thread.id] : undefined;
-  if (linked) {
-    const environment = { path: linked.path, name: null, branchName: linked.branch, isWorktree: true, linked: true };
-    return <WorkspaceMetadata environment={environment} layout={data.layout} colors={data.colors} autoInline={data.autoInline} hideMain={data.hideMain}/>;
-  }
-  return <WorkspaceMetadata environment={thread.environment} layout={data.layout} colors={data.colors} autoInline={data.autoInline} hideMain={data.hideMain}
-    status={thread.environment?.id ? data.statuses?.[thread.environment.id] : undefined}/>;
+  const context = thread.environment?.isWorktree ? null : data.worktreeContexts?.[thread.id];
+  const environment = context
+    ? { path: context.path, name: null, branchName: context.branch, isWorktree: true, linked: true }
+    : thread.environment;
+  const status = !context && thread.environment?.id ? data.statuses?.[thread.environment.id] : undefined;
+
+  return <WorkspaceMetadata environment={environment} layout={data.layout} colors={data.colors}
+    autoInline={data.autoInline} hideMain={data.hideMain} status={status}/>;
 }
 function SettingsPreview() {
   const { values } = useSettings();

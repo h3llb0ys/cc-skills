@@ -3,8 +3,10 @@ import { test } from 'node:test';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server';
 
-test('saves colors independently even when two windows save at the same time', async () => {
+test('saves colors independently even when two windows save at the same time', async t => {
   const { bb, harness } = createFakePluginHost();
+  harness.sdk.stub('subscribe', () => () => {});
+  t.after(() => harness.lifecycle.dispose());
   plugin(bb);
   await Promise.all([
     harness.callRpc('saveLabelColors', { worktree: '#8b5cf6' }),

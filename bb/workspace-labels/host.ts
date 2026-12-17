@@ -2,11 +2,12 @@ import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk/host';
 import { hostCleanup } from './cleanup/contract';
-import { identifyWorktree, inspectPendingBranch, inspectWorktree, removeCheckout, removeLocalBranch, worktreeState } from './cleanup/git';
+import { identifyWorktree, inspectPendingBranch, inspectWorktree, removeCheckout, removeLocalBranch, resolveCheckout, worktreeState } from './cleanup/git';
 
 export default experimental_defineHostEntry({
   contract: hostCleanup,
   handlers: {
+    resolveCheckout: (input, { signal }) => resolveCheckout(input, signal),
     identify: (input, { signal }) => identifyWorktree(input, signal),
     async worktreePathMissing({ path }) {
       if (!isAbsolute(path)) throw new Error('Для проверки нужен абсолютный путь worktree.');

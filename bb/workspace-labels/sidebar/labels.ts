@@ -33,7 +33,7 @@ export function workspaceLabels(environment: Environment | null, status: GitStat
   if (visibleBranch && (!labels.length || layout === 'details')) labels.push({ kind: 'branch', text: visibleBranch });
   if (!labels.length) return null;
   const branchNote = !knownCheckout && branch
-    ? environment.linked ? 'Ветка при привязке worktree' : 'Ветка из данных BB; Git сейчас не подтверждён'
+    ? environment.linked ? 'Ветка связанного worktree' : 'Ветка из данных BB; Git сейчас не подтверждён'
     : null;
   const tooltip = [
     worktree ? `Worktree: ${environment.path ?? name ?? ''}` : environment.path,

@@ -2,11 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { experimental_killProcessesWithCwdUnder } from '@get-bb/plugin-sdk/host';
 import type { Inspection, PendingBranch, Target } from './contract';
+import type { CheckoutProbe, VerifiedCheckout } from '../worktree-context-contract';
 
 const run = promisify(execFile);
 const limit = 50;
@@ -65,6 +66,56 @@ async function worktreeLocation(target: string, signal?: AbortSignal) {
 async function worktreeId(gitDir: string) {
   const directory = await lstat(gitDir, { bigint: true });
   return `${directory.dev}:${directory.ino}:${directory.birthtimeNs}`;
+}
+
+async function adminCheckoutPath(adminDir: string) {
+  const gitfile = (await readFile(join(adminDir, 'gitdir'), 'utf8')).replace(/\r?\n$/, '');
+
+  return dirname(resolve(adminDir, gitfile));
+}
+
+// Git preserves the admin directory through moves, even when the path
+// and branch both change. The directory's name alone can be reused.
+async function locateCheckout(probe: CheckoutProbe, signal?: AbortSignal) {
+  if ('path' in probe) return isAbsolute(probe.path) ? probe.path : null;
+  if (!isAbsolute(probe.gitDir) || await realpath(probe.gitDir) !== probe.gitDir) return null;
+  const adminRoot = join(probe.gitDir, 'worktrees');
+  const matches: string[] = [];
+  for (const entry of await readdir(adminRoot, { withFileTypes: true })) {
+    signal?.throwIfAborted();
+    if (!entry.isDirectory()) continue;
+    const adminDir = join(adminRoot, entry.name);
+    if (await worktreeId(adminDir).catch(() => null) === probe.worktreeId) matches.push(adminDir);
+  }
+
+  return matches.length === 1 ? adminCheckoutPath(matches[0]) : null;
+}
+
+export async function resolveCheckout(probe: CheckoutProbe, signal?: AbortSignal): Promise<VerifiedCheckout | null> {
+  try {
+    const path = await locateCheckout(probe, signal);
+    if (!path) return null;
+    const location = await worktreeLocation(path, signal);
+    const [gitDir, adminDir] = await Promise.all([realpath(location.commonDir), realpath(location.gitDir)]);
+    if (dirname(adminDir) !== join(gitDir, 'worktrees') ||
+        await realpath(await adminCheckoutPath(adminDir)) !== location.path) return null;
+    const id = await worktreeId(adminDir);
+    if (!('path' in probe) && (probe.gitDir !== gitDir || probe.worktreeId !== id)) return null;
+    const listing = await git(['--git-dir', gitDir], ['worktree', 'list', '--porcelain', '-z'], signal);
+    const entries = listing.split('\0\0').map(entry => entry.split('\0'));
+    const matches = entries.filter(([header]) => header.startsWith('worktree ') &&
+      normalize(header.slice('worktree '.length)) === location.path);
+    if (matches.length !== 1 || await worktreeId(adminDir) !== id) return null;
+    const [primary] = entries;
+    const repository = primary[0].startsWith('worktree ') && !primary.includes('bare')
+      ? await realpath(primary[0].slice('worktree '.length)).catch(() => null)
+      : null;
+    const branch = matches[0].find(field => field.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) ?? null;
+    return { path: location.path, gitDir, worktreeId: id, branch, repository };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
 }
 
 async function verifyRefStorageFiles(context: string[], signal?: AbortSignal) {

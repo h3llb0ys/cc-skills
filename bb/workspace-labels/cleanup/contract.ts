@@ -1,10 +1,9 @@
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
+import { checkoutIdentitySchema, checkoutProbeSchema, verifiedCheckoutSchema } from '../worktree-context-contract';
 
 export const actionSchema = z.enum(['archive', 'delete']);
-const worktreeIdentitySchema = z.object({
-  gitDir: z.string().min(1),
-  worktreeId: z.string().min(1),
+const worktreeIdentitySchema = checkoutIdentitySchema.extend({
   branch: z.string().min(1),
 });
 export const linkedWorktreeSchema = worktreeIdentitySchema.extend({
@@ -66,6 +65,11 @@ export const pendingBranchSchema = z.object({
 export type PendingBranch = z.infer<typeof pendingBranchSchema>;
 
 export const hostCleanup = defineRpcContract({
+  resolveCheckout: {
+    input: checkoutProbeSchema,
+    output: verifiedCheckoutSchema.nullable(),
+    experimental_retryable: true,
+  },
   identify: {
     input: z.object({
       repo: z.string().min(1), path: z.string().min(1), baseBranch: z.string().min(1),

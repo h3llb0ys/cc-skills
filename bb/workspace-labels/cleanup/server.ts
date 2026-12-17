@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { posix, win32 } from 'node:path';
 import { cleanupRpc, hostCleanup, linkedWorktreeSchema, worktreeHistoryTag, worktreeTag, type CleanupAction, type CleanupRequestInput, type LinkedWorktree, type WorktreeRow } from './contract';
 import { createWorktreeHistory, worktreeKey as bindingKey, type HistoryEntry } from '../worktree-history';
+import { createWorktreeContexts } from '../worktree-context';
+import { worktreeContextTag } from '../worktree-context-contract';
 
 type ListedThread = Awaited<ReturnType<BbPluginApi['sdk']['threads']['list']>>[number];
 type HistoryThread = Pick<ListedThread, 'id' | 'title' | 'environmentId'>;
@@ -30,6 +32,7 @@ export function registerCleanup(bb: BbPluginApi) {
   const busyWorktrees = new Set<string>();
   const readBinding = (value: unknown) => linkedWorktreeSchema.safeParse(value).data;
   const history = createWorktreeHistory(bb);
+  const contexts = createWorktreeContexts(bb);
 
   async function resolvePendingBranch(pending: ReturnType<typeof history.getPendingBranchByKey>) {
     if (!pending) return null;
@@ -70,7 +73,7 @@ export function registerCleanup(bb: BbPluginApi) {
     try {
       if (JSON.stringify(await readThreadBinding(threadId)) === JSON.stringify(binding)) {
         await bb.sdk.threads.updatePluginMetadata({ threadId, remove: ['worktree'] });
-        bb.rpc.experimental_invalidate([worktreeTag(threadId)]);
+        bb.rpc.experimental_invalidate([worktreeTag(threadId), worktreeContextTag(threadId)]);
       }
     } catch (error) {
       bb.log.warn(`Не удалось убрать привязку удалённого worktree у треда ${threadId}: ${errorText(error)}`);
@@ -156,10 +159,6 @@ export function registerCleanup(bb: BbPluginApi) {
           const { hostId } = environment;
           if (!hostId) throw new Error('Не удалось определить машину треда.');
           const worktree = await host.call('identify', { repo, path, baseBranch: base, expectedBranch: branch }, { hostId, signal });
-          if (environment.isWorktree) {
-            if (environment.path === worktree.path) return { exitCode: 0, stdout: worktree.path };
-            throw new Error('У треда уже есть собственный Git worktree.');
-          }
           const key = JSON.stringify([hostId, worktree.path]);
           if (busyThreads.has(threadId) || busyWorktrees.has(key)) {
             throw new Error('Выполняется привязка или очистка worktree.');
@@ -168,12 +167,22 @@ export function registerCleanup(bb: BbPluginApi) {
           busyWorktrees.add(key);
           try {
             const binding = { ...worktree, hostId };
+            if (environment.isWorktree) {
+              const checkout = environment.path === worktree.path ? worktree
+                : environment.path && await host.call('resolveCheckout', { path: environment.path }, { hostId, signal });
+              if (!checkout || checkout.gitDir !== worktree.gitDir || checkout.worktreeId !== worktree.worktreeId) {
+                throw new Error('У треда уже есть собственный Git worktree.');
+              }
+              await contexts.link(threadId, environment, binding);
+              return { exitCode: 0, stdout: worktree.path };
+            }
             if (history.isRemoved(binding)) throw new Error('Worktree уже удалён.');
             const scopes = await ancestors(threadId);
             const previous = readBinding((await bb.sdk.threads.getPluginMetadata({ threadId })).worktree);
             if (previous) history.linked(threadId, thread.title, scopes, previous);
-            await bb.sdk.threads.updatePluginMetadata({ threadId, set: { worktree: binding } });
-            history.linked(threadId, thread.title, scopes, binding, Date.now());
+            const { ownsCleanup, changed } = await contexts.link(threadId, environment, binding);
+            if (!ownsCleanup) return { exitCode: 0, stdout: worktree.path };
+            history.linked(threadId, thread.title, scopes, binding, changed ? Date.now() : undefined);
             bb.rpc.experimental_invalidate([worktreeTag(threadId), worktreeHistoryTag]);
             return { exitCode: 0, stdout: worktree.path };
           } finally {
@@ -768,6 +777,7 @@ export function registerCleanup(bb: BbPluginApi) {
               }
               throw error;
             }
+            if (owners.length) bb.rpc.experimental_invalidate(owners.map(worktreeContextTag));
             try {
               history.markRemoved(entry.key);
             } catch (error) {
@@ -915,4 +925,5 @@ export function registerCleanup(bb: BbPluginApi) {
       }
     },
   });
+  return contexts;
 }

@@ -18,7 +18,8 @@ test('plugin and its shared UI depend only on public SDK and declared public pac
   assert.deepEqual(result.privateDependencies, []);
 
   const shared = experimental_scanPublicSdkOnly(fileURLToPath(new URL('../../shared-ui', import.meta.url)), {
-    allow: [/^react$/],
+    // Both consumers of shared-ui/tasks declare these public dependencies.
+    allow: [/^react$/, /^lucide-react$/, /^@radix-ui\/react-tooltip$/],
   });
   assert.deepEqual(shared.violations, []);
   assert.deepEqual(shared.privateDependencies, []);

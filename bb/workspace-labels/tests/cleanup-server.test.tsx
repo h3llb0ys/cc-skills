@@ -649,7 +649,7 @@ test('discloses managed workspace cleanup before archiving a thread with a linke
   const bindings = await rpc.linkedWorktrees({ keys: [thread.id] });
   assert.equal(bindings[thread.id]?.path, '/fraudcore/task');
   assert.equal(preview.path, '/fraudcore/task');
-  assert.deepEqual(tags, ['linked-worktree:thread', 'worktree-history']);
+  assert.deepEqual(tags, ['worktree-context:thread', 'linked-worktree:thread', 'worktree-history']);
   const input = await approval('archive');
   await assert.rejects(async () => rpc.execute(input), /подтверждение архивации/i);
   assert.deepEqual(steps, []);
@@ -665,7 +665,7 @@ test('does not link another checkout over a native BB worktree', async () => {
 });
 
 test('rejects cleanup while the current thread binding is being persisted', async () => {
-  const { environment, link, approval, rpc, steps, beforeNextLinkSave } = fixture();
+  const { environment, link, approval, rpc, steps, beforeNextLinkSave, diskBinding } = fixture();
   environment.isWorktree = false;
   await link();
   const input = await approval('archive');
@@ -677,6 +677,7 @@ test('rejects cleanup while the current thread binding is being persisted', asyn
     signalStarted();
     return paused;
   });
+  diskBinding.baseBranch = 'refs/heads/main';
   const linking = link();
   await started;
   try {
@@ -686,7 +687,16 @@ test('rejects cleanup while the current thread binding is being persisted', asyn
     resume();
     await linking;
   }
-  assert.equal((await rpc.execute(input)).state, 'done');
+  assert.equal((await rpc.execute(await approval('archive'))).state, 'done');
+});
+
+test('explicit registration of the native checkout never writes a cleanup binding', async () => {
+  const { environment, link, rpc, thread, bindings, diskBinding } = fixture();
+  environment.path = diskBinding.path;
+  assert.equal((await link()).exitCode, 0);
+  assert.equal((await link()).exitCode, 0);
+  assert.deepEqual(await rpc.linkedWorktrees({ keys: [thread.id] }), { [thread.id]: null });
+  assert.equal(bindings.get(thread.id), undefined);
 });
 
 test('clears the binding after checkout removal even when closing the thread fails', async () => {
