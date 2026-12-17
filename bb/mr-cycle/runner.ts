@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
@@ -30,7 +31,7 @@ import {
 import { getStage, isReviewStage, isCustom, validateRoute, routeIds, builtIn } from "./routes";
 import { prompt } from "./prompts";
 
-import { boardTag } from "./contract";
+import { boardTag, workspaceRpc } from "./contract";
 import { runStore } from "./run-store";
 const PROFILE = "profile";
 const FAILED_TURN = "Ошибка выполнения хода.";
@@ -80,6 +81,23 @@ export function runner(bb: BbPluginApi) {
     if (t.projectId !== project || t.archivedAt || t.deletedAt)
       throw Error("Тред недоступен или относится к другому проекту.");
     return t;
+  }
+
+  async function verifyCheckout(r: Run, environmentId: string | null) {
+    const expected = r.request.worktree;
+    if (!expected || !r.author) return;
+    const host = environmentId && (await bb.sdk.environments.get({ environmentId })).hostId;
+    if (!expected.branch) throw Error("Для повторного использования ворктри выберите ветку.");
+    if (host !== expected.hostId)
+      throw Error("Ворктри находится на другой машине. Проверьте окружение автора.");
+    const contexts = await bb.sdk.plugins.callRpc({
+      pluginId: "workspace-labels",
+      method: "worktreeContexts",
+      input: { keys: [r.author] },
+      outputSchema: workspaceRpc.worktreeContexts.output,
+    });
+    if (!isDeepStrictEqual(contexts[r.author], expected))
+      throw Error("Ворктри или ветка изменились. Проверьте ворктри автора перед продолжением.");
   }
 
   async function assignmentFiles(r: Run, environmentId?: string | null): Promise<AssignmentFiles> {
@@ -139,6 +157,8 @@ export function runner(bb: BbPluginApi) {
         r.reviewer = target.id;
       }
     }
+    if (target && role === "author" && r.request.worktree)
+      await verifyCheckout(r, target.environmentId);
     const files = await assignmentFiles(r, target?.environmentId);
     if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor });
@@ -323,6 +343,7 @@ export function runner(bb: BbPluginApi) {
     if (r.author) {
       const t = r.author === coordinator ? ctx : await participant(r.author, r.project);
       bindProvider(r, "author", t.providerId);
+      await verifyCheckout(r, t.environmentId);
       if (forAuthor(t.id) || active().some((x) => x.reviewer === t.id)) throw Error("Тред уже занят.");
     }
     if (r.reviewer) {

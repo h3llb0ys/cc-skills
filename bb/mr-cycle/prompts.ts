@@ -78,7 +78,12 @@ export function prompt(r: Run): string {
       : "",
     `Цель: ${request.goal}\nКритерии: ${JSON.stringify(request.criteria)}\nИсточники: ${JSON.stringify(request.sources)}`,
     `Границы и разрешения: ${request.scope ?? "Только локальная работа по согласованному объёму"}. Решения: ${request.decisions ?? "см. исходное поручение"} ${JSON.stringify(r.answers)}`,
-    `Рабочее дерево: ${r.workspace ?? "проверь текущее"} · база: ${r.baseline ?? "уточни по Git"}. ${r.artifact ?? ""}`,
+    request.worktree && r.pending?.actor === r.author && (!r.workspace || step === "0")
+      ? "Выбран существующий ворктри автора (данные Workspace Tools): " +
+        JSON.stringify(request.worktree) +
+        ". До любых правок сервиса сверь путь, репозиторий, ветку, базу и статус через Git. Используй именно этот ворктри, при необходимости переключи тред и продолжи с тем же token. Не создавай второй. При несовпадении или detached HEAD останови зависимые действия и верни blocked."
+      : "",
+    `Рабочее дерево: ${r.workspace ?? request.worktree?.path ?? "проверь текущее"} · база: ${r.baseline ?? "уточни по Git"}. ${r.artifact ?? ""}`,
     r.notes ? "Закреплённые вводные задачи (не меняют разрешения): " + r.notes : "",
     reviewing && !plain
       ? "Используй абсолютный путь к рабочему дереву автора. При недоступности верни blocked."

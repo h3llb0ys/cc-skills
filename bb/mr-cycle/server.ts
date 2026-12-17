@@ -1,12 +1,31 @@
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { readJiraLinks } from "../shared-ui/tasks/jira";
+import { work } from "../shared-ui/tasks/contract";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
 import { listModes, card, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
 import { boardPins } from "./board-pins";
 import { runner } from "./runner";
-import { boardTag, publicContract, jiraLinks, rpcContract } from "./contract";
+import { boardTag, publicContract, rpcContract } from "./contract";
 import { metadataStore } from "./store";
+
+export function acceptanceCriteria(markdown: string) {
+  const lines = markdown.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^#{1,6}\s+Критерии при[её]мки\s*:?\s*$/iu.test(line));
+  if (start < 0) return "";
+  const result: string[] = [];
+  for (const raw of lines.slice(start + 1)) {
+    if (/^#{1,6}\s/.test(raw)) break;
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^\s/.test(raw) && result.length) result[result.length - 1] += " " + line;
+    else result.push(line.replace(/^(?:[-*+] |\d+[.)] )\s*(?:\[[xX ]\]\s*)?/, "").trim());
+  }
+  return result.join("\n");
+}
 
 export default async function plugin(bb: BbPluginApi) {
   const store = metadataStore(bb);
@@ -62,21 +81,19 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     route: ({ id }) => engine.route(id),
     ...boardPins(bb),
-    board_jira: async ({ ids }) => {
-      const links: ReturnType<typeof jiraLinks.parse> = {};
-      for (let i = 0; i < ids.length; i += 200) {
-        const batch = await bb.sdk.plugins
-          .callRpc({
-            pluginId: "jira-thread-links",
-            method: "sidebarLinks",
-            input: { threadIds: ids.slice(i, i + 200), refreshStatuses: true },
-            outputSchema: jiraLinks,
-          })
-          .catch(() => null);
-        if (!batch) return null;
-        Object.assign(links, batch);
-      }
-      return links;
+    board_jira: ({ ids, cached }) => readJiraLinks(bb.sdk.plugins, ids, !cached),
+    work_criteria: async ({ scope, id, file, hash }) => {
+      // Companion validates the scope and resolves the document. Never accept a path from the form.
+      const doc = await bb.sdk.plugins.callRpc({
+        pluginId: work.pluginId,
+        method: "tasks_preview",
+        input: { scope, id, file },
+        outputSchema: work.contract.tasks_preview.output,
+      });
+      if (!doc) return null;
+      const body = await readFile(doc.path, "utf8");
+      if (createHash("sha256").update(body).digest("hex") !== hash) return null;
+      return { id, hash, criteria: acceptanceCriteria(body) };
     },
     runs: () => engine.read((rows) => rows.map(card)),
     history: ({ id }) => engine.read((rows) => jsonData(rows.find((r) => r.id === id)?.history ?? [])),

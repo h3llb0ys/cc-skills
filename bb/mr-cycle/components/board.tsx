@@ -18,6 +18,7 @@ import { ThreadForm } from "./thread-form";
 import { TaskCard } from "./task-card";
 import { RouteEditor } from "./route-editor";
 import { type Recipe, validateRoute } from "../routes";
+import { useLaunchContext } from "./launch-context";
 import { Stop, Model } from "./settings";
 
 export function Launch({
@@ -32,7 +33,7 @@ export function Launch({
   const { threads } = experimental_useSidebarThreads();
   const rpc = useRpc<typeof rpcContract>();
   const [thread, setThread] = useState(threadId ?? "");
-  const [asAuthor, setAsAuthor] = useState(false);
+  const [role, setRole] = useState<boolean>();
   const [author, setAuthor] = useState("new");
   const { mode } = profile;
   const [route, edit] = useState<Recipe>();
@@ -40,7 +41,7 @@ export function Launch({
   const [points, stops] = useState<string[]>([]);
   const [models, setModels] = useState<Partial<Record<"author" | "reviewer" | "coordinator", Role>>>({});
   const base = preset ?? configuredMode(profile, mode);
-  const [companion, setCompanion] = useState(profile.companion);
+
   const [stop, setStop] = useState(profile.stop);
   const stages = (route ?? base).stages;
   const stopIndex = mode === "task" ? stages.findIndex((s) => s.id === stop) : -1;
@@ -48,6 +49,28 @@ export function Launch({
   const [error, setError] = useState("");
   const selected = threads.find((t) => t.id === thread);
   const available = threads.filter((t) => !t.isArchived && !t.isHidden);
+  const parent = available.find(
+    (t) => t.id === selected?.parentThreadId && t.projectId === selected.projectId,
+  );
+  const authorId = mode === "cycle" || role !== false ? thread : author;
+  const context = useLaunchContext(
+    { row, work, threadId: thread },
+    selected?.projectId,
+    authorId,
+    selected?.displayTitle ?? "",
+    resetOverrides,
+  );
+  const asAuthor = mode === "task" && (role ?? !!(parent || context.tree));
+  const companion = context.field(
+    "companion",
+    context.task && work ? work.root : row ? "" : profile.companion,
+  );
+  function resetOverrides() {
+    stops([]);
+    edit(undefined);
+    note("");
+    setModels({});
+  }
   const option = (t: (typeof threads)[number]) => (
     <option key={t.id} value={t.id}>
       {t.displayTitle}
@@ -64,6 +87,7 @@ export function Launch({
       className="pc-card pc-stack pc-launch"
       onSubmit={async (e) => {
         e.preventDefault();
+        if (busy || context.loading) return;
         const form = new FormData(e.currentTarget);
         const field = (k: string) => String(form.get(k) ?? "").trim();
         const lines = (k: string) =>
@@ -88,14 +112,15 @@ export function Launch({
             scope: field("scope") || undefined,
             decisions: field("decisions") || undefined,
             baseline: field("baseline") || undefined,
-            companion: mode === "task" ? companion.trim() : undefined,
+            companion: mode === "task" ? companion.value.trim() : undefined,
+            worktree: context.checked ? context.tree : undefined,
             stop,
             authorThread: mode === "task" && asAuthor ? thread : field("author") || undefined,
             reviewerThread: field("reviewer") || undefined,
           });
           const origin =
-            row && !row.temporary && work
-              ? { scope: work.scope, taskId: row.task.id }
+            context.task && work
+              ? { scope: work.scope, taskId: context.task.id }
               : row?.pin?.threadId === thread
                 ? { threadId: thread }
                 : undefined;
@@ -135,6 +160,8 @@ export function Launch({
             onChange={(e) => {
               setThread(e.target.value);
               setAuthor("new");
+              setRole(undefined);
+              context.reset();
             }}
           >
             <option value="">Выберите тред</option>
@@ -147,28 +174,61 @@ export function Launch({
           <input
             required
             name="key"
-            readOnly={!!row?.task.key}
-            defaultValue={row?.task.key || row?.ticket?.text || row?.workspaces[0]?.branch}
+            value={context.key}
+            onChange={(e) => context.selectKey(e.target.value)}
             placeholder="Ключ задачи или ветка"
           />
         </label>
       </div>
+      {context.keys.length > 1 && (
+        <div className="pc-flex">
+          <span className="pc-sub">Задачи треда</span>
+          {context.keys.map((k) => (
+            <button
+              type="button"
+              className="pc-outline"
+              aria-pressed={context.key === k}
+              key={k}
+              onClick={() => context.selectKey(k)}
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+      )}
+      {context.loading && <span className="pc-sub">Проверяю ворктри автора…</span>}
+      {context.tree && (
+        <div className="tp-checkout">
+          <label className="tp-check">
+            <input
+              type="checkbox"
+              disabled={!context.tree.branch}
+              checked={context.checked}
+              onChange={(e) => context.setReuse(e.target.checked)}
+            />
+            Использовать ворктри автора
+          </label>
+          <strong>{context.tree.branch ?? "Detached HEAD"}</strong>
+          <div className="pc-sub">{context.tree.path}</div>
+          {!context.tree.branch && (
+            <span className="pc-sub">Ветка не выбрана. Проверьте окружение автора.</span>
+          )}
+          {context.mismatch && <span role="alert">Ключ в ветке отличается от задачи. Проверьте выбор.</span>}
+        </div>
+      )}
+      {context.unavailable && (
+        <span className="pc-sub">Workspace Tools недоступен. Автор проверит окружение при запуске.</span>
+      )}
       <label>
         Цель
-        <input
-          required
-          name="goal"
-          defaultValue={row?.task.title || selected?.displayTitle}
-          placeholder="Цель и ожидаемый результат"
-        />
+        <input required {...context.field("goal", context.goal)} placeholder="Цель и ожидаемый результат" />
       </label>
       {mode === "task" && (
         <label>
           Критерии приёмки
           <textarea
             required
-            name="criteria"
-            defaultValue={row?.temporary ? "" : row?.task.next || ""}
+            {...context.field("criteria", context.criteria)}
             placeholder="Критерии приёмки, по одному на строку"
           />
         </label>
@@ -179,7 +239,10 @@ export function Launch({
             Роль текущего треда
             <select
               value={asAuthor ? "author" : "coordinator"}
-              onChange={(e) => setAsAuthor(e.target.value === "author")}
+              onChange={(e) => {
+                setRole(e.target.value === "author");
+                context.changeAuthor();
+              }}
             >
               <option value="coordinator">Координатор</option>
               <option value="author">Автор</option>
@@ -188,7 +251,7 @@ export function Launch({
           {asAuthor && (
             <label>
               Отдельный координатор
-              <select required name="coordinator" defaultValue="">
+              <select required {...context.field("coordinator", parent?.id)}>
                 <option value="">Выбрать тред…</option>
                 {participants}
               </select>
@@ -229,15 +292,7 @@ export function Launch({
               />
             ))}
           </details>
-          <button
-            type="button"
-            onClick={() => {
-              stops([]);
-              edit(undefined);
-              note("");
-              setModels({});
-            }}
-          >
+          <button type="button" onClick={resetOverrides}>
             Сбросить разовые изменения
           </button>
         </div>
@@ -249,7 +304,15 @@ export function Launch({
             {mode === "task" && !asAuthor && (
               <label>
                 Автор
-                <select name="author" value={author} onChange={(e) => setAuthor(e.target.value)}>
+                <select
+                  name="author"
+                  value={author}
+                  onChange={(e) => {
+                    setAuthor(e.target.value);
+                    setRole(false);
+                    context.changeAuthor();
+                  }}
+                >
                   <option value="new">Создать отдельный тред автора</option>
                   {participants}
                 </select>
@@ -257,7 +320,7 @@ export function Launch({
             )}
             <label>
               Общий ревьюер
-              <select name="reviewer">
+              <select key={thread} name="reviewer">
                 <option value="">Переиспользовать выделенный или создать</option>
                 {participants}
               </select>
@@ -265,31 +328,28 @@ export function Launch({
           </div>
           <p className="pc-sub">При смене задачи и каждом ревью кода контекст ревьюера очищается.</p>
           {mode === "cycle" && (
-            <textarea name="criteria" placeholder="Критерии приёмки, по одному на строку" />
+            <textarea
+              {...context.field("criteria", context.criteria)}
+              placeholder="Критерии приёмки, по одному на строку"
+            />
           )}
           <textarea
-            name="sources"
-            defaultValue={
-              row && !row.temporary && work
-                ? row.task.docs.map((doc) => work.root + "/Work/" + row.task.id + "/" + doc).join("\n")
-                : ""
-            }
+            {...context.field("sources", context.sources)}
             placeholder="План, спецификация и другие источники, по одному на строку"
           />
-          <input name="baseline" placeholder="Базовая ветка / SHA" />
+          <input {...context.field("baseline", context.baseline)} placeholder="Базовая ветка / SHA" />
           {mode === "task" && (
             <input
               aria-label="Корень Companion"
-              value={companion}
-              onChange={(e) => setCompanion(e.target.value)}
+              {...companion}
               placeholder="Путь к каноническому Companion, если используется"
             />
           )}
-          <textarea name="decisions" placeholder="Согласованные решения и открытые вопросы" />
-          <textarea name="scope" placeholder="Область работ, разрешения и запреты" />
+          <textarea {...context.field("decisions")} placeholder="Согласованные решения и открытые вопросы" />
+          <textarea {...context.field("scope")} placeholder="Область работ, разрешения и запреты" />
         </div>
       </details>
-      {mode === "task" && companion.trim() && (
+      {mode === "task" && companion.value.trim() && (
         <p className="pc-sub">
           При старте автор сохранит реестр и документы задачи локальным коммитом в main Companion. Чтобы
           отключить Companion для этого запуска, очистите путь в дополнительных параметрах.
@@ -305,7 +365,7 @@ export function Launch({
       </p>
       {error && <div role="alert">{error}</div>}
       <div className="pc-flex">
-        <button disabled={busy} className="pc-primary">
+        <button disabled={busy || context.loading} className="pc-primary">
           {mode === "task" && !asAuthor && author === "new"
             ? "Создать автора и запустить"
             : "Запустить или открыть"}
@@ -363,7 +423,6 @@ function Editor(props: EditorProps & { profile?: SettingsData }) {
           profile={{
             ...profile,
             mode: mode === "task" || preset?.base === "task" ? "task" : "cycle",
-            companion: row ? (!row.temporary && work ? work.root : "") : profile.companion,
           }}
         />
       ) : (
@@ -425,11 +484,7 @@ export function Board({ subPath }: { subPath: string }) {
     change: (id, action) => rpc.call("change", { id, action }),
     remove: (threadId) => rpc.call("pin", { action: "remove", threadId }),
     editor: (props) => (
-      <Editor
-        key={JSON.stringify([props.row?.task.id, props.threadId, props.mode])}
-        {...props}
-        profile={profile.data}
-      />
+      <Editor key={JSON.stringify([props.threadId, props.mode])} {...props} profile={profile.data} />
     ),
     card: (id) => {
       const run = runs.find((r) => r.id === id);

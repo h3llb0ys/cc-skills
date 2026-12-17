@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import plugin from "./server";
+import plugin, { acceptanceCriteria } from "./server";
 import { rpcContract } from "./contract";
 import { sources } from "../shared-ui/tasks/task-integrations";
 import { begin, profileSchema, launchSchema, cardSchema, runSchema } from "./pipeline";
@@ -289,4 +289,13 @@ it("shares modes via RPC and deduplicates retries after completion without leaki
   } finally {
     await harness.lifecycle.dispose();
   }
+});
+
+it("reads acceptance criteria without carrying over the next step or decisions", () => {
+  expect(
+    acceptanceCriteria(
+      "# Task\n## Критерии приёмки\n- [ ] First\n  continuation\n2. Second\n## Решения\n- Private",
+    ),
+  ).toBe("First continuation\nSecond");
+  expect(acceptanceCriteria("## Следующий шаг\n- Запросить согласование")).toBe("");
 });

@@ -11,6 +11,14 @@ const author = "thr_author",
   reviewer = "thr_reviewer",
   parent = "thr_parent";
 
+const checkout = {
+  path: "/work",
+  branch: "feature/DEV-1",
+  baseBranch: null,
+  repository: "/repo",
+  hostId: "host_a",
+};
+
 function harness() {
   const skills = [
     { name: "superpowers:brainstorming", filePath: "/other/brainstorming/SKILL.md" },
@@ -52,6 +60,7 @@ function harness() {
     ok: true,
     progress: "complete",
   }));
+  const callRpc = vi.fn();
   const bb = {
     storage: {
       kv: {
@@ -60,7 +69,12 @@ function harness() {
         list: async (prefix: string) => [...values.keys()].filter((k) => k.startsWith(prefix)),
       },
     },
-    sdk: { threads: { send, spawn, clearContext, get, getPluginMetadata }, skills: { list: listSkills } },
+    sdk: {
+      plugins: { callRpc },
+      environments: { get: async () => ({ hostId: "host_a" }) },
+      threads: { send, spawn, clearContext, get, getPluginMetadata },
+      skills: { list: listSkills },
+    },
     rpc: { experimental_invalidate: () => {} },
   } as unknown as BbPluginApi;
   let engine = runner(bb);
@@ -126,6 +140,7 @@ function harness() {
     prompt: () => send.mock.calls.at(-1)![0].input[0].text,
     values,
     skills,
+    callRpc,
     listSkills,
     spawn,
     clearContext,
@@ -321,8 +336,10 @@ describe("task profile", () => {
 
   it("requires a real approval after independent reviews and stops on the last chosen artifact", async () => {
     const h = harness();
+    h.callRpc.mockResolvedValue({ [author]: checkout });
     const begin = await h.engine.launch(
       launchSchema.parse({
+        worktree: checkout,
         key: "T",
         mode: "task",
         criteria: ["one"],
@@ -348,7 +365,12 @@ describe("task profile", () => {
     const approve = { id: begin.id, action: "approve", value: "User #42", revision: b } as const;
     await expect(h.engine.command({ ...approve, revision: a })).rejects.toThrow();
     await expect(h.engine.command(approve, author)).rejects.toThrow();
+    h.callRpc.mockResolvedValue({ [author]: { ...checkout, branch: "other" } });
     await h.engine.command(approve, parent);
+    expect(await h.state()).toMatchObject({ paused: true, error: expect.stringContaining("изменились") });
+    expect((await h.state()).pending).toBeUndefined();
+    h.callRpc.mockResolvedValue({ [author]: checkout });
+    await h.engine.command({ id: begin.id, action: "resume" }, parent);
     expect(await h.state()).toMatchObject({ step: "0", approval: "User #42" });
     for (let i = 0; i < 17; i++) await h.next();
     expect((await h.state()).pending?.actor).toBe(parent);
@@ -1450,4 +1472,27 @@ it("uses the saved built-in by id and keeps its running snapshot across restore"
   h.reload();
   expect((await h.engine.route(r.id)).recipe.stages).toEqual(cycle);
   expect(configuredMode(await h.engine.profile(), "cycle")).toEqual(configuredMode(cfg, "cycle"));
+});
+
+it("rechecks the selected checkout on the author host and rejects changed paths", async () => {
+  const h = harness();
+  const request = launchSchema.parse({ key: "DEV-1", goal: "Check", worktree: checkout, authorThread: author });
+  h.callRpc.mockResolvedValue({ [author]: { ...checkout, branch: "other" } });
+  await expect(h.engine.launch(request, parent)).rejects.toThrow("изменились");
+  await expect(
+    h.engine.launch({ ...request, worktree: { ...checkout, hostId: "other" } }, parent),
+  ).rejects.toThrow("машине");
+  expect(h.send).not.toHaveBeenCalled();
+  h.callRpc.mockResolvedValue({ [author]: checkout });
+  const run = await h.engine.launch(request, parent);
+  expect(h.callRpc).toHaveBeenCalledWith(
+    expect.objectContaining({
+      pluginId: "workspace-labels",
+      method: "worktreeContexts",
+      input: { keys: [author] },
+    }),
+  );
+  expect(h.prompt()).toContain("feature/DEV-1");
+  await expect(h.submit(run, { workspace: "/wrong" })).rejects.toThrow("другой ворктри");
+  expect((await h.next()).workspace).toBe("/work");
 });

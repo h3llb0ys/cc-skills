@@ -109,6 +109,13 @@ export function listModes(cfg: SettingsData) {
 }
 const breakpoints = z.array(stageId).max(60);
 const notes = z.string().trim().max(4000);
+export const worktreeSchema = z.object({
+  path: line(800).startsWith("/"),
+  branch: line(500).nullable(),
+  baseBranch: line(500).nullable(),
+  repository: line(800).nullable(),
+  hostId: line(200),
+});
 export const launchSchema = z
   .object({
     mode: mode.optional(),
@@ -126,6 +133,7 @@ export const launchSchema = z
     scope: line(2000).optional(),
     decisions: line(2000).optional(),
     baseline: line(500).optional(),
+    worktree: worktreeSchema.optional(),
     authorThread: z.union([thread, z.literal("new")]).optional(),
     reviewerThread: z.union([thread, z.literal("new")]).optional(),
     author: role.optional(),
@@ -402,6 +410,7 @@ export function begin(
   if (pinned && !sources[0]?.startsWith("/"))
     throw Error("Укажите абсолютный путь к согласованному плану первым в sources.");
   const author = request.authorThread === "new" ? undefined : (request.authorThread ?? coordinator);
+  if (request.worktree && !author) throw Error("Для выбранного ворктри нужен существующий автор.");
   const reviewer = request.reviewerThread === "new" ? undefined : request.reviewerThread;
   if (reviewer && (reviewer === author || reviewer === coordinator))
     throw Error("Нужен независимый тред ревьюера.");
@@ -556,8 +565,12 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Укажите источник для ревью в artifact.");
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
-  if ((r.step === "setup" || r.step === "0") && !(result.workspace?.startsWith("/") && result.baseline))
-    throw Error("Укажите абсолютный workspace и baseline.");
+  if (r.step === "setup" || r.step === "0") {
+    if (!result.workspace?.startsWith("/") || !result.baseline)
+      throw Error("Укажите абсолютный workspace и baseline.");
+    if (r.request.worktree && result.workspace !== r.request.worktree.path)
+      throw Error("Автор вернул другой ворктри. Сверьте окружение и выбранный путь.");
+  }
   if (r.step === "0" && r.plan && (!r.approval || result.planRevision !== r.plan.revision))
     throw Error("Сверьте согласованную редакцию плана. При расхождении верните stale.");
   if (r.step !== "setup" && r.workspace && result.workspace && r.workspace !== result.workspace)

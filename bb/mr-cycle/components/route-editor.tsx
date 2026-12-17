@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { ArrowUp, ArrowDown, Copy, Trash2, GripVertical, Pause, Plus, LockKeyhole } from "lucide-react";
-import { performers, isCustom, isFixed, type Stage, type Recipe } from "../routes";
+import { builtIn, performers, isCustom, isFixed, type Stage, type Recipe } from "../routes";
 import { catalog, type SettingsData } from "../pipeline";
 
 const newId = () => "x-" + crypto.randomUUID();
@@ -278,28 +278,30 @@ export function RouteEditor({
 export function ModeLibrary({
   cfg,
   edit,
+  id,
+  select,
 }: {
   cfg: SettingsData;
+  id: string;
+  select: (id: string) => void;
   edit: (patch: Partial<SettingsData>) => void;
 }) {
-  const [id, select] = useState("");
   const [confirm, ask] = useState(false);
   const all = catalog(cfg);
   const presets = cfg.presets ?? [];
   const current = all.find((m) => m.id === id);
   const builtin = id === "task" || id === "cycle";
-  function pick(id: string) {
-    select(id);
-    ask(false);
-  }
   function add(m: Recipe) {
     edit({ presets: [...presets, m] });
-    pick(m.id);
+    select(m.id);
   }
   function change(next: Recipe) {
     ask(false);
-    if (builtin) edit({ overrides: { ...cfg.overrides, [id]: next.stages } });
-    else edit({ presets: presets.map((m) => (m.id === id ? next : m)) });
+    if (builtin) {
+      const original = builtIn(id, cfg.refresh);
+      if (JSON.stringify(next.stages) === JSON.stringify(original.stages)) remove();
+      else edit({ overrides: { ...cfg.overrides, [id]: next.stages } });
+    } else edit({ presets: presets.map((m) => (m.id === id ? next : m)) });
   }
   function remove() {
     if (builtin) {
@@ -313,71 +315,69 @@ export function ModeLibrary({
       presets: presets.filter((m) => m.id !== id),
       defaultId: cfg.defaultId === id ? undefined : cfg.defaultId,
     });
-    pick("");
+    select("");
   }
-  return (
-    <details className="pc-advanced" open>
-      <summary>Режимы работы · {all.length}</summary>
+  if (current)
+    return (
       <div className="pc-stack">
-        {all.map((m) => {
-          const modified = (m.id === "cycle" || m.id === "task") && cfg.overrides?.[m.id];
-          return (
-            <div key={m.id} className="pc-flex">
-              <strong style={{ flex: 1 }}>{m.name || "Без названия"}</strong>
-              <span className="pc-sub">
-                {modified && "Изменён · "}Этапов {m.stages.length}
-              </span>
-              <button
-                type="button"
-                className="pc-outline"
-                aria-label={(m.id === id ? "Свернуть " : "Редактировать ") + m.name}
-                onClick={() => pick(m.id === id ? "" : m.id)}
-              >
-                {m.id === id ? "Свернуть" : "Редактировать"}
-              </button>
-              <button type="button" aria-label={"Копировать " + m.name} onClick={() => add(copyRecipe(m))}>
-                Копировать
-              </button>
-            </div>
-          );
-        })}
         <div className="pc-flex">
-          <button
-            type="button"
-            className="pc-outline"
-            onClick={() => add({ id: newId(), name: "Новый режим", base: "custom", stages: [blank()] })}
-          >
-            ＋ Создать режим
+          <button type="button" className="pc-outline" onClick={() => select("")}>
+            ‹ К режимам
           </button>
+          <strong style={{ flex: 1 }}>{current.name || "Новый режим"}</strong>
+          {(!builtin || cfg.overrides?.[id]) && (
+            <button type="button" onClick={() => (confirm ? remove() : ask(true))}>
+              {builtin
+                ? confirm
+                  ? "Подтвердить восстановление"
+                  : "Восстановить оригинал"
+                : confirm
+                  ? "Подтвердить удаление"
+                  : "Удалить режим"}
+            </button>
+          )}
+          {confirm && (
+            <button type="button" onClick={() => ask(false)}>
+              Отмена
+            </button>
+          )}
         </div>
-        {current && (
-          <>
-            <div className="pc-flex">
-              <strong>{current.name}</strong>
-              {(!builtin || cfg.overrides?.[id]) && (
-                <button type="button" onClick={() => (confirm ? remove() : ask(true))}>
-                  {builtin
-                    ? confirm
-                      ? "Подтвердить восстановление"
-                      : "Восстановить оригинал"
-                    : confirm
-                      ? "Подтвердить удаление"
-                      : "Удалить режим"}
-                </button>
-              )}
-              {confirm && (
-                <button type="button" onClick={() => ask(false)}>
-                  Отмена
-                </button>
-              )}
-            </div>
-            <RouteEditor key={id} value={current} rename={!builtin} change={change} />
-          </>
-        )}
-        <p className="pc-sub">
-          Изменения вступят в силу после сохранения настроек. У запущенных задач останется своя версия.
-        </p>
+        <RouteEditor key={id} value={current} rename={!builtin} change={change} />
       </div>
-    </details>
+    );
+  return (
+    <div className="pc-stack tp-library">
+      {all.map((m) => {
+        const modified = (m.id === "cycle" || m.id === "task") && cfg.overrides?.[m.id];
+        return (
+          <div key={m.id} className="pc-flex">
+            <strong style={{ flex: 1 }}>{m.name || "Без названия"}</strong>
+            <span className="pc-sub">
+              {modified && "Изменён · "}Этапов {m.stages.length}
+            </span>
+            <button
+              type="button"
+              className="pc-outline"
+              aria-label={"Редактировать " + m.name}
+              onClick={() => select(m.id)}
+            >
+              Редактировать
+            </button>
+            <button type="button" aria-label={"Копировать " + m.name} onClick={() => add(copyRecipe(m))}>
+              Копировать
+            </button>
+          </div>
+        );
+      })}
+      <div className="pc-flex">
+        <button
+          type="button"
+          className="pc-outline"
+          onClick={() => add({ id: newId(), name: "Новый режим", base: "custom", stages: [blank()] })}
+        >
+          ＋ Создать режим
+        </button>
+      </div>
+    </div>
   );
 }

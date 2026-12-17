@@ -190,7 +190,7 @@ export default definePluginApp((app) => {
     ),
   };
   app.slots.experimental_threadContextCardSection(tasks);
-  app.slots.settingsSection({ id: "profile", title: "Task Pipeline · режимы и настройки", component: Settings });
+  app.slots.settingsSection({ id: "profile", title: "Параметры новых запусков", component: Settings });
   app.experimental_icons.register({ name: CYCLE_ICON, component: ChecklistIcon });
   // SDK 0.6.132 requires a title. Newer hosts retain it as legacyTitle.
   const section = {

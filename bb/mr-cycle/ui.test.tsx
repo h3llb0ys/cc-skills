@@ -12,6 +12,15 @@ const toPluginPanel = vi.fn();
 const call = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ id: "new" }));
 const profile = profileSchema.parse({ reviewer: {} });
 let settings = { ...profile, version: undefined as number | undefined };
+const checkout = {
+  path: "/repo/DEV-1",
+  branch: "feature/DEV-1",
+  hostId: "host_a",
+  repository: "/repo",
+  baseBranch: "origin/main",
+};
+let contexts: Record<string, typeof checkout> = {};
+let criteriaData: { id: string; hash: string; criteria: string } | undefined;
 let jira: Record<string, unknown[]> = {};
 let rows: Run[] = [];
 let pins: { threadId: string; project: string; title: string }[] = [];
@@ -34,7 +43,8 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   useBbNavigate: () => ({ toPluginPanel, toThread }),
   useSidebarSplitLayout: () => null,
   experimental_useRpcMutation: () => ({}),
-  experimental_useRpcKeyedQuery: () => ({}),
+  experimental_useRpcKeyedQuery: ({ method }: { method: string }) =>
+    method === "worktreeContexts" ? { data: contexts } : {},
   experimental_ThreadActionsMenu: () => null,
   UrlLink: () => null,
   useRpc: () => ({ call }),
@@ -43,19 +53,21 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
     data:
-      method === "route" && rows[0]
-        ? { recipe: rows[0].recipe, updated: rows[0].updated }
-        : method === "board_jira"
-          ? jira
-          : method === "profile"
-            ? settings
-            : method === "runs"
-              ? rows.map(card)
-              : method === "pins"
-                ? pins
-                : method === "history"
-                  ? []
-                  : undefined,
+      method === "work_criteria"
+        ? criteriaData
+        : method === "route" && rows[0]
+          ? { recipe: rows[0].recipe, updated: rows[0].updated }
+          : method === "board_jira"
+            ? jira
+            : method === "profile"
+              ? settings
+              : method === "runs"
+                ? rows.map(card)
+                : method === "pins"
+                  ? pins
+                  : method === "history"
+                    ? []
+                    : undefined,
     refetch: async () => {},
   }),
   experimental_useProviders: () => ({ providers: [{ id: "acp", displayName: "Antigravity" }] }),
@@ -72,6 +84,8 @@ afterEach(() => {
   toThread.mockClear();
   rows = [];
   jira = {};
+  contexts = {};
+  criteriaData = undefined;
   pins = [];
   threads = [author];
 });
@@ -166,8 +180,48 @@ it("allows a question alongside progress, a direct answer, then pause", async ()
   fireEvent.click(screen.getByTitle("Пауза после текущего хода"));
   await waitFor(() => expect(call).toHaveBeenLastCalledWith("change", { id: "one", action: "pause" }));
 });
+function openTab(name: string) {
+  fireEvent.click(screen.getByRole("tab", { name: new RegExp("^" + name) }));
+}
+function backToModes() {
+  fireEvent.click(screen.getByText("‹ К режимам"));
+}
+
+it("tracks only changed tabs and clears the marker on reversal", () => {
+  render(<Settings />);
+  const save = () => screen.getByText("Сохранить") as HTMLButtonElement;
+  expect(save().disabled).toBe(true);
+  const modes = screen.getByRole("tab", { name: "Режимы" });
+  fireEvent.keyDown(modes, { key: "ArrowRight" });
+  expect(document.activeElement?.textContent).toBe("Роли и модели");
+  openTab("Companion");
+  fireEvent.click(screen.getByLabelText("Перед планом"));
+  openTab("Проверки");
+  const change = (value: string) =>
+    fireEvent.change(screen.getByLabelText("Повторное ревью кода"), { target: { value } });
+  change("off");
+  expect(screen.getAllByTitle("Есть изменения")).toHaveLength(2);
+  change("block");
+  expect(screen.getAllByTitle("Есть изменения")).toHaveLength(1);
+  openTab("Companion");
+  fireEvent.click(screen.getByLabelText("Перед планом"));
+  expect(save().disabled).toBe(true);
+  expect(screen.queryByTitle("Есть изменения")).toBeNull();
+  openTab("Режимы");
+  fireEvent.click(screen.getByText("Редактировать", { selector: '[aria-label="Редактировать MR Cycle"]' }));
+  expect(screen.queryByRole("tablist")).toBeNull();
+  const field = screen.getByLabelText("Промпт") as HTMLTextAreaElement;
+  const initial = field.value;
+  fireEvent.change(field, { target: { value: "Проверка" } });
+  expect(save().disabled).toBe(false);
+  fireEvent.change(field, { target: { value: initial } });
+  expect(save().disabled).toBe(true);
+  backToModes();
+  expect(screen.queryByTitle("Есть изменения")).toBeNull();
+});
 it("uses the chosen provider's models and efforts and saves refresh choices", async () => {
   render(<Settings />);
+  openTab("Роли и модели");
   const select = (name: string, value: string) =>
     fireEvent.change(screen.getByLabelText("Ревьюер · " + name), { target: { value } });
   select("провайдер", "acp");
@@ -175,6 +229,7 @@ it("uses the chosen provider's models and efforts and saves refresh choices", as
   select("модель", "g");
   await screen.findByText("high");
   select("усилие", "high");
+  openTab("Companion");
   fireEvent.click(screen.getByLabelText("Перед планом"));
   call.mockResolvedValueOnce(profile);
   fireEvent.click(screen.getByText("Сохранить"));
@@ -193,18 +248,27 @@ it("previews all defaults, restores unsaved edits on undo and only persists on s
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   change("Режим по умолчанию", "task");
   change("Точка остановки", "plan");
+  openTab("Companion");
   change("Корень Companion на машине автора", "/work/companion");
+  openTab("Проверки");
   change("Повторное ревью кода", "off");
+  openTab("Companion");
   fireEvent.click(screen.getByLabelText("Перед планом"));
 
   fireEvent.click(screen.getByText("Сбросить настройки"));
   screen.getByText(/Выбраны значения по умолчанию/);
+  openTab("Режимы");
   expect(screen.queryByLabelText("Точка остановки")).toBeNull();
+  openTab("Companion");
   expect((screen.getByLabelText("Перед планом") as HTMLInputElement).checked).toBe(true);
+  openTab("Проверки");
   expect((screen.getByLabelText("Повторное ревью кода") as HTMLSelectElement).value).toBe("block");
   fireEvent.click(screen.getByText("Отменить сброс"));
+  openTab("Companion");
   screen.getByDisplayValue("/work/companion");
+  openTab("Режимы");
   expect((screen.getByLabelText("Точка остановки") as HTMLSelectElement).value).toBe("plan");
+  openTab("Companion");
   expect((screen.getByLabelText("Перед планом") as HTMLInputElement).checked).toBe(false);
 
   fireEvent.click(screen.getByText("Сбросить настройки"));
@@ -219,6 +283,7 @@ it("previews all defaults, restores unsaved edits on undo and only persists on s
 
 it("keeps the previous draft available if saving the defaults fails", async () => {
   render(<Settings />);
+  openTab("Companion");
   fireEvent.change(screen.getByLabelText("Корень Companion на машине автора"), {
     target: { value: "/work/draft" },
   });
@@ -246,6 +311,7 @@ it("labels the defaults and preserves the task milestone while editing the code-
 
 it("explains all four checks on hover, focus and tap without saving or changing their values", async () => {
   render(<Settings />);
+  openTab("Проверки");
   const checks = [
     ["Перечитывание правил", "warn", /файлы правил/],
     ["Доказательства проверок", "block", /каждого критерия/],
@@ -449,7 +515,8 @@ it("launches a task with explicit author creation and optional fields collapsed"
   screen.getByText(/локальным коммитом в main Companion/);
   fireEvent.change(screen.getByLabelText("Корень Companion"), { target: { value: "" } });
   expect(screen.queryByText(/локальным коммитом в main Companion/)).toBeNull();
-  fireEvent.change(screen.getByPlaceholderText("Ключ задачи или ветка"), { target: { value: "DEMO" } });
+  const input = screen.getByPlaceholderText("Ключ задачи или ветка");
+  for (const value of ["D", "DE", "DEM", "DEMO"]) fireEvent.change(input, { target: { value } });
   fireEvent.change(screen.getByPlaceholderText("Цель и ожидаемый результат"), { target: { value: "goal" } });
   const button = screen.getByText("Создать автора и запустить");
   fireEvent.click(button);
@@ -602,13 +669,13 @@ it("opens only the requested editor and keeps board controls when leaving the ro
   screen.getByLabelText("Поиск по задачам");
 });
 
-it("resets the launch form if the same thread gains a board binding while editing", () => {
+it("preserves manual input when the same thread gains a late board binding", () => {
   const page = render(<Board subPath="new/thr_a" />);
   const goal = () => screen.getByPlaceholderText("Цель и ожидаемый результат") as HTMLInputElement;
   fireEvent.change(goal(), { target: { value: "Previous draft" } });
   pins = [{ threadId: author.id, project: author.projectId, title: "Bound task" }];
   page.rerender(<Board subPath="new/thr_a" />);
-  expect(goal().value).toBe("Bound task");
+  expect(goal().value).toBe("Previous draft");
 });
 
 it("changes the spawn request for a new destination but reuses it on uncertain retries", async ({
@@ -711,14 +778,16 @@ it("retains draft modes on reset and allows reloading a conflicting profile", ()
   const view = render(<Settings />);
   fireEvent.click(screen.getByText("＋ Создать режим"));
   fireEvent.change(screen.getByLabelText("Название режима"), { target: { value: "Проверка" } });
+  backToModes();
   fireEvent.click(screen.getByText("Сбросить настройки"));
+  fireEvent.click(screen.getByLabelText("Редактировать Проверка"));
   expect((screen.getByLabelText("Название режима") as HTMLInputElement).value).toBe("Проверка");
   settings = { ...profile, version: 2 };
   view.rerender(<Settings />);
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByText(/Отменить свои правки/));
-  expect(screen.queryByDisplayValue("Проверка")).toBeNull();
-  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByLabelText("Редактировать Проверка")).toBeNull();
+  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
 it("creates a mode from four fields and keeps round controls specific to the reviewer", async () => {
   render(<Settings />);
@@ -734,6 +803,7 @@ it("creates a mode from four fields and keeps round controls specific to the rev
   input("Исполнитель", "reviewer");
   input("Раунды ревью", "3");
   fireEvent.click(screen.getByTitle("Поднять"));
+  backToModes();
   const selector = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
   const modeId = selector.options[2].value;
   input("Режим по умолчанию", modeId);
@@ -861,14 +931,17 @@ it("edits both built-ins directly and restores only the selected mode", async ()
   click("Редактировать MR Cycle");
   const original = prompt().value;
   fireEvent.change(prompt(), { target: { value: "Проверить даты" } });
+  backToModes();
   click("Редактировать Task Pipeline");
   fireEvent.change(prompt(), { target: { value: "Проверить контекст" } });
+  backToModes();
   expect(screen.getAllByText(/Изменён ·/)).toHaveLength(2);
   click("Редактировать MR Cycle");
   expect(prompt().value).toBe("Проверить даты");
   click("Восстановить оригинал");
   click("Подтвердить восстановление");
   expect(prompt().value).toBe(original);
+  backToModes();
   click("Сбросить настройки");
   click("Сохранить");
   await screen.findByText(/Настройки сохранены/);
@@ -899,4 +972,116 @@ it("collapses completed tasks, reopens on new work and sends the displayed ids o
   view.rerender(<TaskGroup runs={[{ ...first, id: "three" }, ...finished]} />);
   expect(screen.getAllByRole("article")).toHaveLength(3);
   screen.getByText("2 из 3");
+});
+
+it("prefills a child task, uses its parent as coordinator and keeps edits across late responses", async () => {
+  threads = [
+    { ...author, parentThreadId: "thr_parent" },
+    { ...author, id: "thr_parent", displayTitle: "Parent" },
+  ];
+  jira = { thr_a: [{ key: "DEV-1", summary: "Fix dates", url: "https://example.test/DEV-1" }] };
+  contexts = { thr_a: checkout };
+  const view = render(<Board subPath="task/thr_a" />);
+  expect((screen.getByLabelText("Отдельный координатор") as HTMLSelectElement).value).toBe("thr_parent");
+  screen.getByDisplayValue("DEV-1");
+  screen.getByDisplayValue("Fix dates");
+  screen.getByText(checkout.branch);
+  screen.getByText(checkout.path);
+  screen.getByDisplayValue("origin/main");
+  fireEvent.change(screen.getByLabelText("Цель"), { target: { value: "Manual" } });
+  jira = { thr_a: [{ key: "DEV-1", summary: "Late", url: "https://example.test/DEV-1" }] };
+  view.rerender(<Board subPath="task/thr_a" />);
+  fireEvent.change(screen.getByLabelText("Критерии приёмки"), { target: { value: "UTC" } });
+  fireEvent.click(screen.getByText("Запустить или открыть"));
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "launch",
+      expect.objectContaining({
+        coordinator: "thr_parent",
+        request: expect.objectContaining({
+          authorThread: "thr_a",
+          key: "DEV-1",
+          goal: "Manual",
+          worktree: checkout,
+          baseline: "origin/main",
+          sources: ["https://example.test/DEV-1"],
+        }),
+      }),
+    ),
+  );
+});
+it("requires a choice for multiple issues and drops the previous checkout on thread switch", () => {
+  threads = [author, { ...author, id: "thr_b", displayTitle: "Second" }];
+  jira = {
+    thr_a: [
+      { key: "DEV-1", summary: "First" },
+      { key: "DEV-2", summary: "Second" },
+    ],
+  };
+  contexts = { thr_a: checkout };
+  render(<Launch profile={profile} threadId="thr_a" done={vi.fn()} cancel={vi.fn()} />);
+  const key = screen.getByPlaceholderText("Ключ задачи или ветка") as HTMLInputElement;
+  expect(key.value).toBe("");
+  fireEvent.click(screen.getByText("DEV-2"));
+  const fields = [
+    screen.getByPlaceholderText("Область работ, разрешения и запреты"),
+    screen.getByPlaceholderText("Согласованные решения и открытые вопросы"),
+    screen.getByPlaceholderText("Критерии приёмки, по одному на строку"),
+    screen.getByLabelText("Закреплённые вводные"),
+  ];
+  for (const field of fields) fireEvent.change(field, { target: { value: "Only DEV-2" } });
+  expect((screen.getByLabelText("Использовать ворктри автора") as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByText("DEV-1"));
+  expect(screen.queryAllByDisplayValue("Only DEV-2")).toHaveLength(0);
+  screen.getByDisplayValue("origin/main");
+  fireEvent.change(screen.getByLabelText("Тред автора"), { target: { value: "thr_b" } });
+  expect(key.value).toBe("");
+  expect(screen.queryByText(checkout.path)).toBeNull();
+  expect(screen.queryByDisplayValue("origin/main")).toBeNull();
+});
+
+it("loads only matching Companion criteria and keeps manual edits when Work refreshes", () => {
+  const task = {
+    id: "svc/DEV-1",
+    key: "DEV-1",
+    docs: ["TASK.md"],
+    file: "TASK.md",
+    title: "Work goal",
+    documentHash: "rev",
+    next: "Ask for approval",
+  };
+  const work = {
+    project: "proj",
+    scope: "scope",
+    root: "/companion",
+    tasks: [task],
+    bindings: { [task.id]: [author.id] },
+  } as unknown as import("../shared-ui/tasks/task-contract").BoardData;
+  const form = () => (
+    <Launch profile={profile} threadId="thr_a" work={work} done={vi.fn()} cancel={vi.fn()} />
+  );
+  const view = render(form());
+  const criteria = () =>
+    screen.getByPlaceholderText("Критерии приёмки, по одному на строку") as HTMLTextAreaElement;
+  expect(criteria().value).toBe("");
+  screen.getByDisplayValue("/companion/Work/svc/DEV-1/TASK.md");
+  criteriaData = { id: task.id, hash: "old", criteria: "stale" };
+  view.rerender(form());
+  expect(criteria().value).toBe("");
+  criteriaData = { id: task.id, hash: "rev", criteria: "Check dates" };
+  view.rerender(form());
+  expect(criteria().value).toBe("Check dates");
+  fireEvent.change(criteria(), { target: { value: "Manual" } });
+  criteriaData = { ...criteriaData, criteria: "Updated" };
+  view.rerender(form());
+  expect(criteria().value).toBe("Manual");
+});
+
+it("detects concurrent changes during reset even without prior edits", () => {
+  const view = render(<Settings />);
+  fireEvent.click(screen.getByText("Сбросить настройки"));
+  settings = { ...profile, version: 2 };
+  view.rerender(<Settings />);
+  screen.getByText(/Отменить свои правки/);
+  expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
