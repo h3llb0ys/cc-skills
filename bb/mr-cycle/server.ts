@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { readJiraLinks } from "../shared-ui/tasks/jira";
-import { work } from "../shared-ui/tasks/contract";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
 import { listModes, card, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
 import { boardPins } from "./board-pins";
 import { runner } from "./runner";
-import { boardTag, publicContract, rpcContract } from "./contract";
+import { boardTag, jiraLinks, previewFile, publicContract, rpcContract } from "./contract";
 import { metadataStore } from "./store";
 
 export function acceptanceCriteria(markdown: string) {
@@ -81,14 +79,29 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     route: ({ id }) => engine.route(id),
     ...boardPins(bb),
-    board_jira: ({ ids, cached }) => readJiraLinks(bb.sdk.plugins, ids, !cached),
+    board_jira: async ({ ids, cached }) => {
+      const links: ReturnType<typeof jiraLinks.parse> = {};
+      for (let i = 0; i < ids.length; i += 200) {
+        const batch = await bb.sdk.plugins
+          .callRpc({
+            pluginId: "jira-thread-links",
+            method: "sidebarLinks",
+            input: { threadIds: ids.slice(i, i + 200), refreshStatuses: !cached },
+            outputSchema: jiraLinks,
+          })
+          .catch(() => null);
+        if (!batch) return null;
+        Object.assign(links, batch);
+      }
+      return links;
+    },
     work_criteria: async ({ scope, id, file, hash }) => {
       // Companion validates the scope and resolves the document. Never accept a path from the form.
       const doc = await bb.sdk.plugins.callRpc({
-        pluginId: work.pluginId,
+        pluginId: "companion",
         method: "tasks_preview",
         input: { scope, id, file },
-        outputSchema: work.contract.tasks_preview.output,
+        outputSchema: previewFile,
       });
       if (!doc) return null;
       const body = await readFile(doc.path, "utf8");

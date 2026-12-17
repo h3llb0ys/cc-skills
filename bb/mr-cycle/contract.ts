@@ -14,7 +14,15 @@ import {
 import { recipeSchema } from "./routes";
 import { cycleSchema } from "./model";
 
-import { jiraLinks } from "../shared-ui/tasks/task-integrations";
+// BB reloads local server entries inside the plugin directory. Keep the wire schema local.
+const issue = z.object({
+  key: z.string(),
+  url: z.string(),
+  summary: z.string().optional(),
+  workflowStatus: z.object({ id: z.string(), name: z.string(), category: z.string().optional() }).optional(),
+});
+export const jiraLinks = z.record(z.string(), z.array(issue));
+export const previewFile = z.object({ hostId: z.string(), path: z.string() }).nullable();
 
 // Only the read-only Workspace Tools contract. Cleanup bindings are separate.
 export const workspaceRpc = defineRpcContract({
