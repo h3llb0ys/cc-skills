@@ -40,6 +40,11 @@ export const board = z.object({
 });
 export const contract = defineRpcContract({
   ...tasks,
+  tasks_context: {
+    input: z.null(),
+    output: z.object({ project: z.string(), root: z.string() }),
+    tags: () => [scopeTag],
+  },
   rules_get: {
     input: z.object({ keys: z.array(threadId).max(20) }),
     output: z.record(z.string(), ruleStatus.nullable()),

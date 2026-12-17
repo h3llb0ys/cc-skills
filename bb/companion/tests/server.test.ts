@@ -40,6 +40,7 @@ async function harness(providerId = "claude") {
     tasks_jira(input: {scope: string; ids: string[]}): Promise<unknown>;
     tasks_worktrees(input: {scope: string; ids: string[]}): Promise<Record<string, string>>;
     tasks_preview(input: {scope: string; id: string; file: string}): Promise<unknown>;
+    tasks_context(input: null): Promise<{ project: string; root: string }>;
     tasks_get(input: null): Promise<BoardData>;
     tasks_action(args: BoardAction): Promise<void>;
     tasks_close(args: CloseRequest): Promise<void>;
@@ -171,6 +172,14 @@ async function harness(providerId = "claude") {
       { threadId: thread.id, projectId: thread.projectId }),
   };
 }
+
+test("project context needs no Work checkout and follows project changes", async t => {
+  const h = await harness();
+  t.after(h.close);
+  assert.deepEqual(await h.operations.tasks_context(null), { project: "project", root: "/example/companion" });
+  h.selectProject(undefined);
+  await assert.rejects(h.operations.tasks_context(null), /Настрой проект/);
+});
 
 test("only scoped Codex sessions receive the chosen mode, with no change to hook activation", async t => {
   const h = await harness("codex");

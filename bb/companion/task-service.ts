@@ -518,6 +518,10 @@ export function taskService(
     tasks_add: (input: AddRequest) => input.mode === "existing" && input.threadId
       ? serialize(input.threadId, () => locked(() => add(input)))
       : locked(() => add(input)),
+    tasks_context: async () => {
+      const { project, root } = await context();
+      return { project, root };
+    },
     tasks_get: () => locked(get),
     tasks_action: (input: BoardAction) => locked(() => edit(input)),
     tasks_close: (input: CloseRequest) => serialize(input.threadId, () => locked(() => close(input))),
