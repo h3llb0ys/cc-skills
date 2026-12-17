@@ -4,9 +4,18 @@ import { readFile } from "node:fs/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { commands, execute } from "./commands";
-import { listModes, card, jsonData, reportSchema, stageProgress, type Card, type Run } from "./pipeline";
+import {
+  rerunDraft,
+  listModes,
+  card,
+  jsonData,
+  reportSchema,
+  stageProgress,
+  type Card,
+  type Run,
+} from "./pipeline";
 import { boardPins } from "./board-pins";
-import { runner } from "./runner";
+import { hiddenKey, runner } from "./runner";
 import { boardTag, jiraLinks, previewFile, publicContract, rpcContract } from "./contract";
 import { metadataStore } from "./store";
 
@@ -27,7 +36,6 @@ export function acceptanceCriteria(markdown: string) {
 
 export default async function plugin(bb: BbPluginApi) {
   const store = metadataStore(bb);
-  const hiddenKey = (thread: string) => "hidden-group:" + thread;
   const membership = (ids: string[]) => JSON.stringify([...ids].sort());
   const engine = runner(bb);
   const now = () => new Date().toISOString();
@@ -109,6 +117,12 @@ export default async function plugin(bb: BbPluginApi) {
       return { id, hash, criteria: acceptanceCriteria(body) };
     },
     runs: () => engine.read((rows) => rows.map(card)),
+    rerunDraft: ({ id }) =>
+      engine.read((rows) => {
+        const run = rows.find((r) => r.id === id);
+        if (!run) throw Error("Запуск не найден.");
+        return rerunDraft(run);
+      }),
     history: ({ id }) => engine.read((rows) => jsonData(rows.find((r) => r.id === id)?.history ?? [])),
     dismiss_group: async ({ coordinator, ids }) => {
       await bb.storage.kv.set(hiddenKey(coordinator), membership(ids));

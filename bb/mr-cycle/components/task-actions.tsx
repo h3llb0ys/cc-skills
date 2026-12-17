@@ -108,7 +108,7 @@ export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
   const [value, setValue] = useState("");
   const actions = (Object.keys(labels) as Action[]).filter((action) => {
     if (action === "repeat") return !run.pending && options.length > 0;
-    if (run.step === "done") return false;
+    if (run.step === "done" || (run.direct && action === "reviewer")) return false;
     if (action === "retry") return !!run.pending && !run.pending.submitted;
     return action === "finish" || !run.pending || action === missing;
   });

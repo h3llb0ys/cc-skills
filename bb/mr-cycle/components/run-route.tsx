@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRpc, experimental_useRpcQuery } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { type Card, type Command, isActive, jsonData, lockedCount } from "../pipeline";
+import { type Card, type Command, isActive, jsonData, lockedCount, runEnd } from "../pipeline";
 import { type Recipe, recipeSchema, validateRoute } from "../routes";
 import { copyRecipe, RouteEditor } from "./route-editor";
 
@@ -83,6 +83,7 @@ function RunDraft({ run, act, disabled, initial, recipe }: Props & { initial: Ca
             change={change}
             locked={lockedCount(initial, route)}
             current={initial.step}
+            endAt={runEnd(initial)}
             readonly={!isActive(initial)}
             stops={points}
             setStops={isActive(initial) ? setPoints : undefined}

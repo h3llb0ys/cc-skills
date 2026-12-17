@@ -45,13 +45,19 @@ export const refreshLabels = {
   resume: "При возобновлении",
 };
 export type Refresh = keyof typeof refreshLabels;
+export const documentReview =
+  "\nПроведи два последовательных раунда независимого ревью документа в сабтреде Gemini. Каждый раз передай актуальную редакцию, критерии и источники без подсказки вывода. После каждого раунда проверь замечания и исправь подтверждённые. Верни итоговую редакцию и краткий результат обоих раундов.";
 export const tasks: Partial<Record<Step, string>> = {
   setup:
     "Проверь привязку задачи и каноническую рабочую память. Найди рабочее дерево автора либо создай штатным helper от согласованной базы (для Companion по умолчанию свежий origin/main) при наличии разрешения. Проверь ветку, базу, статус, переключи тред. Продолжи это поручение с тем же token после переключения и только тогда верни абсолютный workspace и baseline с SHA. Не удаляй существующие правки.",
   research:
     "Проверь постановку и зависимости. Найди работающие аналоги, проследи реализацию до хранилища. Раздели остаток работы, риски, блокеры разработки и условия приёмки. Не меняй код.",
-  spec: "Подготовь или актуализируй русскую спецификацию в docs/plans сервиса. Сверь контракты, принятые решения, критерии и открытые вопросы. Не переспрашивай согласованное. План будет отдельным поручением.",
-  plan: "По указанной спецификации и фактическому коду подготовь простой русский план в docs/plans сервиса. Дай ссылку на спецификацию и свяжи критерии с шагами и проверками. Реализацию не начинай.",
+  spec:
+    "Подготовь или актуализируй русскую спецификацию в docs/plans сервиса. Сверь контракты, принятые решения, критерии и открытые вопросы. Не переспрашивай согласованное. План будет отдельным поручением." +
+    documentReview,
+  plan:
+    "По указанной спецификации и фактическому коду подготовь простой русский план в docs/plans сервиса. Дай ссылку на спецификацию и свяжи критерии с шагами и проверками. Реализацию не начинай." +
+    documentReview,
   "0": "Реализуй согласованный объём по документам. Сверь аналоги и добавь необходимые тесты.",
   "1": "Проведи ревью всего текущего diff, воспроизведи и исправь подтверждённые ошибки, проверь границы и контракты.",
   "2": "Упрости и сократи код. Убери дублирование и лишние проверки, переиспользуй подходящие компоненты. Сохрани поведение.",
@@ -78,10 +84,17 @@ export const tasks: Partial<Record<Step, string>> = {
 export const customId = z.string().regex(/^x-[a-zA-Z0-9_-]{1,64}$/);
 // Each occurrence has its own IDs, even when the same built-in is linked twice.
 export const op = (id: string) => id.slice(id.indexOf(":") + 1);
+export const implementation = "0";
+export const isImplementation = (step: Step) => op(step) === implementation;
+export const isFinalCheck = (step: Step) => op(step) === "verify" || op(step) === "accept";
+export const isReport = (step: Step) => isFinalCheck(step) || op(step) === "9";
+export const needsFullContext = (step: Step) =>
+  isImplementation(step) || op(step) === "6" || isFinalCheck(step);
 export const peer = (id: string, step: string) => id.slice(0, id.indexOf(":") + 1) + step;
 export const taskStep = (id: string, mode: string) =>
   id.includes(":") ? id.startsWith("t") : mode === "task";
-export const hasTask = (recipe: Recipe) => recipe.stages.some((s) => op(s.id) === "setup");
+export const hasTask = (recipe: Recipe) =>
+  recipe.base === "task" || recipe.stages.some((s) => op(s.id) === "plan");
 const nested = z
   .string()
   .regex(/^[tc]\d{1,4}:[a-z0-9.]+$/)
@@ -145,6 +158,7 @@ export function dependents(modes: Template[], id: string) {
 export function expand(mode: Template, modes: Template[]): Recipe {
   const stages: Stage[] = [];
   const used = new Set(mode.stages.map((s) => s.id));
+  const reserved = new Set(mode.stages.map((s) => peer(s.id, "")));
   if (used.size !== mode.stages.length) throw Error("Повторяется идентификатор этапа.");
   const path = new Set([mode.id]);
   let serial = 0;
@@ -187,7 +201,7 @@ export function expand(mode: Template, modes: Template[]): Recipe {
           const prefix = taskStep(s.id, target.base) ? "t" : "c";
           let scope: string;
           do scope = prefix + ++serial + ":";
-          while (used.has(scope + "0"));
+          while (reserved.has(scope));
           scopes.set(key, scope);
         }
         id = scopes.get(key)! + op(s.id);
@@ -239,6 +253,19 @@ export function canSkip(r: { step: string; kind: string; recipe?: Recipe }) {
 }
 const oldReviewTask =
   "Независимо проверь актуальные изменения по критериям задачи. Обоснуй каждое замечание конкретным сценарием.";
+// Only replace factory instructions. Keep custom prompts and inherited context.
+export function queuedStage(stage: Stage): Stage {
+  const id = op(stage.id);
+  if (id === "plan" || id === "spec") return { ...stage, prompt: stage.prompt.replace(documentReview, "") };
+  if (
+    id === "6" &&
+    stage.role === "author" &&
+    (stage.prompt === tasks["6"] || stage.prompt.startsWith(tasks["6"] + "\n\nДополнительные инструкции\n"))
+  )
+    return { ...stage, role: "reviewer", prompt: stage.prompt.replace(tasks["6"]!, oldReviewTask) };
+  return stage;
+}
+
 // Upgrade saved templates only. Never rewrite a running task's snapshot.
 export function promptStage(stage: Stage): Stage {
   if (stage.role !== "reviewer" || (stage.id !== "6" && !stage.rounds)) return stage;
@@ -249,6 +276,17 @@ export function promptStage(stage: Stage): Stage {
       ? tasks["6"]!
       : `Поручи независимому ревьюеру в сабтреде проверку. Количество раундов — ${rounds ?? "2, после правок во втором ещё 1"}. После каждого раунда разбери замечания, исправь подтверждённые и перепроверь изменения. Задание ревьюеру:\n${stage.prompt}`;
   return { ...rest, role: "author", prompt };
+}
+export function authorStage(s: Stage): Stage {
+  if (s.role !== "reviewer") return s;
+  const { rounds, ...stage } = s;
+  return {
+    ...stage,
+    role: "author",
+    prompt:
+      "Поручи независимое ревью в сабтреде. Разбери замечания и исправь подтверждённые. Задание ревьюеру:\n" +
+      s.prompt,
+  };
 }
 function builtinStage(id: string, refresh: Refresh[]): Stage {
   return {
@@ -302,59 +340,46 @@ export function builtinTemplate(id: Builtin, refresh: Refresh[]): Template {
   }
 }
 
-export function validateRoute(recipe: Recipe): void {
-  const { stages, base } = recipe;
+export const requiresAuthor = (id: string) => ["setup", "spec", "plan", "0"].includes(op(id));
+export function validateRoute({ stages, base }: Recipe): void {
   const ids = stages.map((s) => s.id);
-  // Validate each included built-in as a complete route. Never permit interleaved approvals.
-  if (ids.some((id) => id.includes(":"))) {
-    const outer: Stage[] = [];
-    for (let i = 0; i < stages.length; i++) {
-      const s = stages[i];
-      if (!s.id.includes(":")) {
-        outer.push(s);
-        continue;
-      }
-      const type = taskStep(s.id, base) ? "task" : "cycle";
-      const end = ids.indexOf(peer(s.id, type === "task" ? "accept" : "9"), i);
-      if (end < i || op(s.id) !== (type === "task" ? "setup" : "0"))
-        throw Error("Сохраните границы вложенного сценария.");
-      const inner = stages.slice(i, end + 1).map((t) => {
-        if (!isCustom(t.id) && !t.id.includes(":")) throw Error("Нарушены границы вложенного сценария.");
-        return peer(t.id, "") === peer(s.id, "") ? { ...t, id: op(t.id) } : t;
-      });
-      validateRoute({ ...recipe, base: type, stages: inner });
-      let placeholder = "x-block-" + i;
-      while (ids.includes(placeholder)) placeholder += "-";
-      outer.push({ ...s, id: placeholder });
-      i = end;
-    }
-    if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
-    return validateRoute({ ...recipe, stages: outer });
-  }
   if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
+  const scopes = new Set([""]);
   for (const s of stages) {
-    const legacy = s.id === "6" && s.role === "reviewer";
-    if (
-      !isCustom(s.id) &&
-      ((base === "custom" && !s.id.startsWith("7.")) ||
-        s.id === "done" ||
-        (!legacy && s.role !== builtinRole(s.id)))
-    )
-      throw Error("Для встроенного этапа сохраните исходную роль.");
     if (s.role !== "reviewer" && s.rounds) throw Error("Раунды задаются только для ревьюера.");
+    if (isCustom(s.id)) continue;
+    const scope = peer(s.id, "");
+    scopes.add(scope);
+    const kind = scope ? (scope.startsWith("t") ? "task" : "cycle") : base;
+    const step = op(s.id);
+    if (kind === "custom" ? !step.startsWith("7.") : !routeIds({ profile: { mode: kind } }).includes(step))
+      throw Error("Проверьте границы вложенного сценария.");
+    if ((requiresAuthor(step) || step === "approval") && s.role !== builtinRole(step))
+      throw Error("Для этого этапа сохраните исходную роль.");
   }
-  if (base === "custom") return;
-  const original = routeIds({ profile: { mode: base } });
-  const prefix = original.slice(0, original.indexOf("0") + 1);
-  const suffix = original.slice(original.indexOf(base === "task" ? "verify" : "9"));
-  if (
-    !prefix.every((id, i) => ids[i] === id) ||
-    !ids.includes("9") ||
-    !suffix.every((id, i) => ids[ids.length - suffix.length + i] === id) ||
-    ids.slice(ids.indexOf("9") + 1).some((id) => !isCustom(id) && !suffix.includes(id)) ||
-    ids.some((id) => !isCustom(id) && !original.includes(id))
-  )
-    throw Error(
-      "Сохраните начало и завершение встроенного режима. Добавляйте этапы между реализацией и отчётом.",
+  for (const scope of scopes) {
+    if (!(scope ? scope.startsWith("t") : base === "task")) continue;
+    const [setup, research, spec, plan, approval] = ["setup", "research", "spec", "plan", "approval"].map(
+      (k) => ids.indexOf(scope + k),
     );
+    if (spec < 0 || plan <= spec || approval !== plan + 1 || setup > spec || research > spec)
+      throw Error(
+        "Для встроенного Task Pipeline сохраните спецификацию, план и согласование сразу после плана.",
+      );
+    if (["setup", "research", "spec", "plan"].includes(op(ids[approval + 1] ?? "")))
+      throw Error("Начните следующую задачу после завершения согласованного сценария.");
+    const implementation = ids.indexOf(scope + "0");
+    if (implementation > approval && ids.slice(approval + 1, implementation).some((id) => op(id) === "plan"))
+      throw Error("Другой план подменит согласованную редакцию. Перенесите вложенный сценарий.");
+    // A task may contain other tasks only outside its document/approval boundary.
+    const start = Math.min(...[setup, research, spec].filter((i) => i >= 0));
+    if (
+      ids.some((id, i) => {
+        if (i >= approval || isCustom(id)) return false;
+        if (peer(id, "") !== scope) return i >= start;
+        return !["setup", "research", "spec", "plan"].includes(op(id));
+      })
+    )
+      throw Error("Проверьте границы вложенного сценария. Реализация возможна после согласования плана.");
+  }
 }

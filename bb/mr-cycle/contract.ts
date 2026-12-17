@@ -8,6 +8,7 @@ import {
   cardSchema,
   commandSchema,
   launchSchema,
+  rerunSchema,
   settingsSchema,
   runSchema,
 } from "./pipeline";
@@ -94,6 +95,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ id: z.string(), hash: z.string(), criteria: z.string() }).nullable(),
   },
   runs: { input: z.null(), output: z.array(cardSchema), tags: () => [boardTag] },
+  rerunDraft: {
+    input: z.object({ id: z.string() }),
+    output: rerunSchema,
+    tags: ({ id }) => [historyTag(id)],
+  },
   history: {
     input: z.object({ id: z.string() }),
     output: runSchema.shape.history,

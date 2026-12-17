@@ -1,7 +1,7 @@
 import { op, builtIn } from "./routes";
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { catalog, configuredMode, card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
+import { rerunDraft, catalog, configuredMode, card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -67,11 +67,12 @@ function harness() {
     ok: true,
     progress: "complete",
   }));
-  const callRpc = vi.fn();
+  const callRpc = vi.fn().mockResolvedValue(undefined);
   const bb = {
     storage: {
       kv: {
         get: async (key: string) => structuredClone(values.get(key)),
+        delete: async (key: string) => values.delete(key),
         set: async (key: string, value: unknown) => values.set(key, structuredClone(value)),
         list: async (prefix: string) => [...values.keys()].filter((k) => k.startsWith(prefix)),
       },
@@ -131,7 +132,18 @@ function harness() {
     await idle(r.pending!.actor!);
     return state(id);
   }
+  // Complete one logical step, including its explicit reviewer and resolution turns.
+  async function nextStep(id?: string) {
+    let r = await next({}, id);
+    for (let round = 1; r.kind === "review"; round++) {
+      expect(round).toBeLessThanOrEqual(3);
+      await next({}, id);
+      r = await next({}, id);
+    }
+    return r;
+  }
   return {
+    nextStep,
     get engine() {
       return engine;
     },
@@ -231,9 +243,41 @@ describe("separate turns", () => {
     expect(h.send).toHaveBeenCalledTimes(3);
   });
 
+  it("sends the built-in code review to an explicitly selected thread after reload", async () => {
+    const h = harness();
+    await h.engine.launch(launchSchema.parse({ key: "X", goal: "review", reviewerThread: reviewer, startAt: "6", endAt: "6" }), author);
+    expect(h.prompt()).not.toContain("до трёх раундов");
+    h.reload();
+    await expect(h.next()).rejects.toThrow(/workspace/);
+    const r = await h.next({ workspace: "/work", baseline: "main" });
+    expect(r.pending?.actor).toBe(reviewer);
+    expect(h.prompt()).toContain("/work");
+    expect(h.prompt()).toContain(a);
+    await h.next();
+    expect((await h.next()).round).toBe(2);
+    await h.next();
+    expect((await h.next()).step).toBe("done");
+  });
+
+  it("keeps the original queue and document prompts when editing a pre-recipe run", async () => {
+    const h = harness();
+    const r = await h.engine.launch(launchSchema.parse({ key: "T", goal: "fix", criteria: ["API"], mode: "task", authorThread: author, reviewerThread: reviewer }), parent);
+    const stored = h.values.get("run:" + r.id) as Run;
+    delete stored.recipe;
+    delete stored.promptOnly;
+    h.reload();
+    const { recipe, updated } = await h.engine.route(r.id);
+    expect(recipe.stages.find(s => s.id === "6")?.role).toBe("reviewer");
+    await h.engine.command({ id: r.id, action: "edit", expected: updated, notes: "UTC", route: recipe }, parent);
+    await h.next({workspace: "/work", baseline: "main"});
+    await h.next();
+    expect(h.prompt()).not.toContain("два последовательных раунда");
+    expect((await h.next({artifact: "/work/spec"})).pending?.actor).toBe(reviewer);
+  });
+
   it("hands the complete review to the author once and runs three distinct test passes", async () => {
     const h = harness();
-    await h.start();
+    await h.engine.launch(launchSchema.parse({ key: "X", goal: "API" }), author);
     const seen: string[] = [];
     for (let i = 0; i < 12; i++) {
       const current = await h.state();
@@ -292,7 +336,7 @@ describe("separate turns", () => {
     const h = harness();
     h.legacy((await h.start()).id);
     await expect(h.submit(await h.state(), { proof: undefined })).rejects.toThrow(/доказательств/);
-    for (let i = 0; i < 10; i++) await h.next();
+    for (let i = 0; i < 10; i++) await h.nextStep();
     expect(h.prompt()).toContain("managed.md");
     expect((await h.next({ productionChanged: true, revision: b })).step).toBe("7.1");
     await expect(h.next({ before: a })).rejects.toThrow(/редакцию/);
@@ -435,6 +479,10 @@ describe("task profile", () => {
     expect(await h.state()).toMatchObject({ step: "0", approval: "User #42" });
     for (let i = 0; i < 14; i++) {
       let { step, pending } = await h.state();
+      if (step === "6") {
+        await h.nextStep();
+        continue;
+      }
       if (step === "accept") {
         expect(pending?.actor).toBe(parent);
         expect(h.prompt()).toContain("Критерии: one");
@@ -634,7 +682,7 @@ describe("durable tasks", () => {
   it("needs one result per criterion, even if the previous checks were green", async () => {
     const h = await reviewedPlan();
     h.legacy((await h.state()).id);
-    for (let i = 0; i < 12; i++) await h.next();
+    for (let i = 0; i < 12; i++) await h.nextStep();
     expect((await h.state()).step).toBe("verify");
     await expect(h.next({ evidence: [] })).rejects.toThrow(/каждого критерия/);
     await h.next();
@@ -892,7 +940,7 @@ describe("handoffs", () => {
       await next({ artifact: "/work/" + step });
       for (let i = 0; i < 4; i++) await next();
     }
-    for (let i = 0; i < 13; i++) await next();
+    for (let i = 0; i < 13; i++) await h.nextStep(other.id);
     expect((await h.state(other.id)).step).toBe("accept");
     expect((await h.state(other.id)).pending).toBeUndefined();
     await h.engine.command({ id: first.id, action: "finish" });
@@ -903,7 +951,7 @@ describe("handoffs", () => {
 it("waits for a fresh final report after a product question and preserves a coordinator pause", async () => {
   const h = harness();
   const { id } = await h.start();
-  for (let i = 0; i < 11; i++) await h.next();
+  for (let i = 0; i < 11; i++) await h.nextStep();
   await h.engine.command({ id, action: "pause" });
   await h.next({ question: "Include fixtures?", blocked: "scope", independent: "verification" });
   await h.engine.command({ id, action: "answer", value: "yes" });
@@ -1054,7 +1102,7 @@ it("checks the agreed file and hash in code-only mode via CLI", async () => {
 it("replaces a deleted cached reviewer but never spawns on a transient lookup failure", async () => {
   const h = harness();
   const queue = async (key: string) => {
-    const r = await h.engine.launch(launchSchema.parse({ key, goal: "code", route: queuedRoute }), author);
+    const r = await h.engine.launch(launchSchema.parse({ key, goal: "code", reviewer: {providerId: "acp-antigravity-cli"}, route: queuedRoute }), author);
     for (let i = 0; i < 6; i++) await h.next({}, r.id);
     return r.id;
   };
@@ -1075,7 +1123,7 @@ it("replaces a deleted cached reviewer but never spawns on a transient lookup fa
 it("cannot reopen a run whose reviewer is now writing code", async () => {
   const h = harness();
   const r = await h.start();
-  for (let i = 0; i < 12; i++) await h.next();
+  for (let i = 0; i < 12; i++) await h.nextStep();
   await h.engine.launch(launchSchema.parse({ key: "Y", goal: "code", reviewerThread: "thr_other" }), reviewer);
   await expect(h.engine.command({ id: r.id, action: "repeat", step: "0", value: "again" })).rejects.toThrow(
     /участника/,
@@ -1110,7 +1158,7 @@ describe("delivery reconciliation", () => {
     await expect(h.engine.command({ id: r.id, action: "reviewer", value: reviewer })).rejects.toThrow();
     await expect(h.engine.command({ id: r.id, action: "author", value: "thr_other" })).rejects.toThrow();
     const attached = await h.engine.command({ id: r.id, action: "author", value: "thr_child" });
-    expect(attached.pending).toEqual({ actor: "thr_child", token: r.pending!.token, missingReport: true });
+    expect(attached.pending).toEqual({ actor: "thr_child", token: r.pending!.token, startedAt:r.pending!.startedAt, missingReport: true });
     expect(h.spawn).toHaveBeenCalledOnce();
     expect(h.send).not.toHaveBeenCalled();
     await h.next();
@@ -1134,7 +1182,7 @@ describe("delivery reconciliation", () => {
 
   it("keeps a failed child paused when its spawn acknowledgement was lost, releasing the review queue", async () => {
     const h = harness();
-    const { id } = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code", route: queuedRoute }), author);
+    const { id } = await h.engine.launch(launchSchema.parse({ key: "X", goal: "code", reviewer: {providerId: "acp-antigravity-cli"}, route: queuedRoute }), author);
     for (let i = 0; i < 6; i++) await h.next();
     h.spawn.mockRejectedValueOnce(new Error("lost"));
     const lost = await h.next();
@@ -1250,7 +1298,9 @@ describe("coordinator controls", () => {
     const extend = { id, action: "continue", stop: "plan", value: "user: до плана" } as const;
     await expect(h.engine.command(extend, author)).rejects.toThrow(/координатор/);
     await expect(h.engine.command({ ...extend, stop: "research" }, parent)).rejects.toThrow();
+    h.values.set("hidden-group:" + parent, JSON.stringify([id]));
     const r = await h.engine.command(extend, parent);
+    expect(h.values.has("hidden-group:" + parent)).toBe(false);
     expect(r).toMatchObject({ id, step: "spec", author, reviewer, workspace: "/work", profile: { stop: "plan" } });
     expect(r.history).toHaveLength(2);
     await expect(h.engine.command(extend, parent)).rejects.toThrow();
@@ -1295,7 +1345,7 @@ describe("coordinator controls", () => {
     await expect(
       h.engine.command({ id, action: "continue", stop: "local", value: "ok", revision: a }, parent),
     ).rejects.toThrow(/активный/);
-    for (let i = 0; i < 12; i++) await h.next({}, other.id);
+    for (let i = 0; i < 12; i++) await h.nextStep(other.id);
     await expect(
       h.engine.command({ id: other.id, action: "continue", stop: "local", value: "ok" }),
     ).rejects.toThrow();
@@ -1392,6 +1442,15 @@ describe("named modes in Task Pipeline", () => {
     expect((await h.engine.route(active.id)).recipe).toEqual(active.recipe);
     expect((await h.start("P","thr_two")).recipe!.stages).toEqual([task,finish]);
   });
+  it("resets the previous checkout on a nested cycle repeat after rebase", async () => {
+    const h = harness();
+    await h.engine.save({ ...cfg, presets: [{ ...outer, stages: [{ ...link, include: "cycle" }] }], defaultId: outer.id });
+    const r = await h.engine.launch({ ...request, reviewerThread: undefined }, parent);
+    await h.next({ workspace: "/old", baseline: a });
+    await h.next({ outcome: "stale" });
+    await h.engine.command({ id: r.id, action: "repeat", step: r.step, value: "rebase" }, parent);
+    expect((await h.next({ workspace: "/new", baseline: b })).baseline).toBe(b);
+  });
   it("resolves nested links for each new run, keeping repeats, roles, pauses and the running snapshot", async () => {
     const h = harness();
     const twice = { ...outer, stages: [link, { ...link, id: "x-again" }] };
@@ -1477,7 +1536,7 @@ describe("named modes in Task Pipeline", () => {
       await h.engine.command({id:run.id,action:"approve",value:"User",revision:offset ? b : a},parent);
       expect(h.prompt()).toContain("/work/spec"+offset);
       expect(h.prompt()).toContain("/work/plan"+offset);
-      for (let i=5; i<19; i++) await h.next();
+      for (let i=5; i<19; i++) await h.nextStep();
     }
     if (!early) {
       expect((await h.state()).step).toBe(finish.id);
@@ -1490,6 +1549,31 @@ describe("named modes in Task Pipeline", () => {
     await expect(h.next({planRevision:b})).rejects.toThrow(/плана/);
     await h.next({planRevision:a});
   });
+  it("restores the right approval when nested tasks start code with a custom step", async () => {
+    const h = harness();
+    const mode = { ...outer, stages: [{ ...link, include: "task" }, { id: "x-next", include: "task" }] };
+    const docs = builtIn("task", cfg.refresh).stages.slice(2, 5);
+    await h.engine.save({ ...cfg, presets: [mode], defaultId: mode.id, overrides: { task: [...docs, task] } });
+    const run = await h.engine.launch({ ...request, reviewerThread: undefined, criteria: ["API"] }, parent);
+    for (const revision of [a, b]) {
+      await h.next({ artifact: "/spec", revision });
+      await h.next({ artifact: "/plan", revision });
+      await h.engine.command({ id: run.id, action: "approve", value: "ok", revision }, parent);
+      await h.next({ planRevision: revision, specRevision: revision });
+    }
+    const stored = h.values.get("run:" + run.id) as Run;
+    const step = run.recipe!.stages[3].id;
+    const repeat = { id: run.id, action: "repeat", step, value: "again" } as const;
+    h.values.set("run:" + run.id, { ...stored, plans: undefined });
+    h.reload();
+    await expect(h.engine.command(repeat, parent)).rejects.toThrow(/не сохранено согласование/);
+    h.values.set("run:" + run.id, stored);
+    h.reload();
+    await h.engine.command(repeat, parent);
+    await expect(h.next({ planRevision: b, specRevision: a })).rejects.toThrow(/плана/);
+    await h.next({ planRevision: a, specRevision: a });
+  });
+
   it("turns old counters into visible author instructions without rewriting the saved template", async () => {
     const h = harness();
     const old = { ...review, rounds: 3, prompt: "Gemini Neon High. " + review.prompt };
@@ -1633,7 +1717,8 @@ describe("named modes in Task Pipeline", () => {
     delete stored.recipe;
     h.reload();
     const status = await execute(h.engine, {} as CycleStore, ["status", r.id], author);
-    expect(JSON.parse(status.stdout!).recipe).toEqual(builtIn("cycle",r.profile.refresh));
+    expect(JSON.parse(status.stdout!).recipe).toEqual((await h.engine.route(r.id)).recipe);
+    expect(JSON.parse(status.stdout!).recipe.stages[6].role).toBe("reviewer");
     expect((await h.next()).step).toBe("1");
     const other = harness();
     await other.engine.save(cfg);
@@ -1678,7 +1763,7 @@ it("uses the saved built-in by id and keeps its running snapshot across restore"
   const cfg = profileSchema.parse({});
   const cycle = configuredMode(cfg, "cycle").stages;
   cycle[0].prompt = "Подтверди границы";
-  await expect(h.engine.save({ ...cfg, overrides: { cycle: cycle.slice(1) } })).rejects.toThrow();
+  await expect(h.engine.save({ ...cfg, overrides: { cycle: [cycle[0], cycle[0]] } })).rejects.toThrow();
   const saved = await h.engine.save({ ...cfg, overrides: { cycle } });
   h.reload();
   const r = await h.engine.launch(launchSchema.parse({ mode: "cycle", key: "X", goal: "API" }), author);
@@ -1711,4 +1796,221 @@ it("rechecks the selected checkout on the author host and rejects changed paths"
   await expect(h.submit(run, { baseline: "other" })).rejects.toThrow("База изменилась");
   await expect(h.submit(run, { workspace: "/wrong" })).rejects.toThrow("другой ворктри");
   expect((await h.next()).workspace).toBe("/work");
+});
+
+describe("direct scenarios", () => {
+  const launch = { key: "T", mode: "task" as const, criteria: ["API"], sources: [], goal: "fix", authorThread: author };
+  it("keeps review inside each document prompt and waits for the current plan after restart", async () => {
+    const h = harness();
+    h.callRpc.mockResolvedValue({ project: "proj_one", root: "/companion" });
+    const r = await h.engine.launch(launch, parent);
+    expect(h.callRpc.mock.calls.map(([arg])=>arg.method)).toEqual(["tasks_context"]);
+    expect(r.pending?.registerWork).toBe(true);
+    expect(h.prompt()).toContain("/companion");
+    await h.next({ workspace: "/work", baseline: "main" });
+    await h.next();
+    expect(h.prompt()).toContain("два последовательных раунда");
+    expect(h.prompt()).not.toContain("не запускай агентов");
+    h.reload();
+    await h.next({artifact: "/work/spec", proof: undefined, rules: undefined});
+    expect(h.prompt()).toContain("/writing-plans");
+    await expect(h.next({artifact: "/work/plan",specRevision:b})).rejects.toThrow();
+    expect(await h.next({artifact: "/work/plan",revision:b})).toMatchObject({step:"approval",kind:"work"});
+    expect(h.clearContext).not.toHaveBeenCalled();
+    expect(h.send.mock.calls.filter(([msg]) => msg.threadId === author)).toHaveLength(4);
+    const approve = {id:r.id,action:"approve" as const,value:"Approved"};
+    await expect(h.engine.command({...approve,revision:a},parent)).rejects.toThrow();
+    expect(await h.engine.command({...approve,revision:b},parent)).toMatchObject({step:"0"});
+    await expect(h.next({planRevision:a})).rejects.toThrow(/плана/);
+  });
+  it.each([undefined,""])("does not opt in to a foreign Companion root or override an opt-out (%s)", async companion => {
+    const h = harness();
+    h.callRpc.mockResolvedValue({ project: companion === "" ? "proj_one" : "other", root:"/foreign" });
+    const r = await h.engine.launch({...launch,companion},parent);
+    expect(r.pending?.registerWork).toBeUndefined();
+    if (companion === "") expect(h.callRpc).not.toHaveBeenCalled();
+  });
+  it("checks both hashes after replacing the first implementation step", async () => {
+    const h = harness();
+    const cfg = profileSchema.parse({});
+    const cycle = configuredMode(cfg,"cycle").stages;
+    await h.engine.save({...cfg,overrides:{cycle:[cycle[1]]}});
+    const r = await h.engine.launch({...launch,companion:""},parent);
+    await h.next({workspace:"/work",baseline:"main"});
+    await h.next();
+    await h.next({artifact:"/work/spec"});
+    await h.next({artifact:"/work/plan",revision:b});
+    const next = await h.engine.command({id:r.id,action:"approve",revision:b,value:"yes"},parent);
+    expect(next.step).toBe("1");
+    expect(h.prompt()).toContain("specRevision");
+    await expect(h.next({planRevision:a,specRevision:a})).rejects.toThrow(/плана/);
+    await expect(h.next({planRevision:b,specRevision:b})).rejects.toThrow(/specRevision/);
+    expect((await h.next({planRevision:b,specRevision:a})).step).toBe("verify");
+  });
+  it("migrates unedited document prompts once and honors subsequent removal", async () => {
+    const h = harness();
+    const cfg = profileSchema.parse({});
+    const task = builtIn("task",cfg.refresh).stages;
+    const old = task[2].prompt.split("\n")[0];
+    task[2].prompt = old;
+    task[3].prompt = "Мой план";
+    h.values.set("profile",{...cfg,overrides:{task}});
+    const updated = await h.engine.profile();
+    const steps = configuredMode(updated,"task").stages;
+    expect(steps[2].prompt).toContain("два последовательных");
+    expect(steps[3].prompt).toBe("Мой план");
+    steps[2].prompt = old;
+    await h.engine.save({...updated,overrides:{task:steps}});
+    expect(configuredMode(await h.engine.profile(),"task").stages[2].prompt).toBe(old);
+  });
+  it("runs a shortened cycle in the selected order with BB defaults", async () => {
+    const h = harness();
+    const cfg = profileSchema.parse({author:{model:"old"},refresh:[]});
+    const steps = configuredMode(cfg,"cycle").stages;
+    await h.engine.save({...cfg,overrides:{cycle:[steps[2],steps[1]]}});
+    const r = await h.engine.launch({key:"X",goal:"review",sources:[],criteria:[]},author);
+    expect(r.profile.author).toEqual({});
+    expect(r.step).toBe("2");
+    expect((await h.next()).step).toBe("1");
+    expect((await h.next()).step).toBe("done");
+  });
+});
+
+it("uses the previous board RPC only when Companion lacks the context RPC", async ()=>{
+  const h = harness();
+  h.callRpc.mockRejectedValueOnce(Error("Unknown method")).mockResolvedValue({project:"proj_one",root:"/repo"});
+  const r = await h.engine.launch({key:"A", mode:"task",goal:"test", authorThread:author,criteria:["test"],sources:[]},parent);
+  expect(h.callRpc.mock.calls.map(([arg])=>arg.method)).toEqual(["tasks_context","tasks_get"]);
+  expect(r.pending?.registerWork).toBe(true);
+});
+
+describe("partial launches and timing", () => {
+  const input = { key:"TMP",goal:"Review",criteria:[],sources:[],startAt:"1" };
+  it("counts only the suffix and preserves dispatch time over a reload", async ()=>{
+    const clock = vi.spyOn(Date,"now").mockReturnValue(1000);
+    try {
+      const h=harness();
+      const r=await h.engine.launch(input,author);
+      expect(r.step).toBe("1");
+      expect(card(r).position).toBe("1/11");
+      expect(r.history).toEqual([]);
+      expect(h.prompt()).toContain("Проведи ревью");
+      expect(h.prompt()).not.toContain("Реализуй согласованный");
+      h.reload();
+      clock.mockReturnValue(62000);
+      const next=await h.next();
+      expect(next.history[0].durationMs).toBe(61000);
+      expect(card(next).repeatable).toEqual(["1"]);
+      expect(card(next).position).toBe("2/11");
+      expect(next.startedAt).toBe(1000);
+      expect(card(next).pending?.startedAt).toBe(62000);
+      clock.mockReturnValue(123000);
+      await h.engine.command({id:r.id,action:"finish"});
+      h.reload();
+      expect((await h.state()).finishedAt).toBe(123000);
+    } finally { clock.mockRestore(); }
+  });
+  it("honors a pause on the selected first step and stops the clock at completion",async()=>{
+    const h=harness();
+    const r=await h.engine.launch({...input,startAt:"9",breakpoints:["9"]},author);
+    expect(r.atBreakpoint).toBe(true);
+    expect(h.send).not.toHaveBeenCalled();
+    await h.engine.command({id:r.id,action:"resume"});
+    const end=await h.next();
+    expect(end.step).toBe("done");
+    expect(end.finishedAt).toBeGreaterThanOrEqual(end.startedAt!);
+    expect(card(end).position).toBe("1/1");
+    const repeat=await h.engine.command({id:r.id,action:"repeat",step:"9",value:"again"});
+    expect(repeat.finishedAt).toBeUndefined();
+  });
+  it("rejects missing steps, earlier breakpoints and attempts to skip document dependencies",async()=>{
+    const h=harness();
+    await expect(h.engine.launch({...input,startAt:"x-absent"},author)).rejects.toThrow(/стартовый/);
+    await expect(h.engine.launch({...input,breakpoints:["0"]},author)).rejects.toThrow(/пауз/);
+    const task={...input,mode:"task" as const,criteria:["test"],authorThread:author};
+    for(const startAt of ["approval","plan","0","1"]) {
+      await expect(h.engine.launch({...task,startAt},parent)).rejects.toThrow(/стартовый/);
+    }
+    await expect(h.engine.launch({...task,stop:"research",startAt:"spec"},parent)).rejects.toThrow(/стартовый/);
+    expect(h.send).not.toHaveBeenCalled();
+    expect((await h.engine.launch({...task,startAt:"spec", approved:"ok",approvedRevision:a},parent)).step).toBe("spec");
+    expect((await h.next({artifact:"/work/spec"})).step).toBe("plan");
+    expect(h.callRpc).not.toHaveBeenCalled();
+  });
+  it("checks the pinned plan even when the first step is optional and implementation was removed", async () => {
+    const h = harness();
+    const recipe = configuredMode(await h.engine.profile(), "cycle");
+    const route = { ...recipe, stages: [{ ...recipe.stages[1], prompt: "Review if applicable" }] };
+    await h.engine.launch({ ...input, startAt: undefined, route, approved: "ok", approvedRevision: a, sources: ["/plan"] }, author);
+    expect(h.prompt()).toContain("planRevision");
+    await expect(h.next({ outcome: "skipped", planRevision: b })).rejects.toThrow(/плана/);
+    expect((await h.next({ outcome: "skipped", planRevision: a })).step).toBe("done");
+  });
+  it("retains the pinned plan check on a late start",async()=>{
+    const h=harness();
+    await h.engine.launch({...input,approved:"ok",approvedRevision:a,sources:["/plan"]},author);
+    expect(h.prompt()).toContain("planRevision");
+    await expect(h.next({planRevision:b})).rejects.toThrow(/плана/);
+    expect((await h.next({planRevision:a})).step).toBe("2");
+  });
+});
+
+describe("bounded runs",()=>{
+  const input={key:"TEST",goal:"Review",criteria:["dates"],sources:[],startAt:"1",endAt:"2"};
+  it("stops after the selected step and stays there across reload",async()=>{
+    const h=harness();
+    const run=await h.engine.launch(input,author);
+    expect(card(run).position).toBe("1/2");
+    expect(card(await h.next()).position).toBe("2/2");
+    h.reload();
+    const done=await h.next();
+    expect(done.step).toBe("done");
+    expect(card(done).repeatable).toEqual(["1","2"]);
+    expect(h.send).toHaveBeenCalledTimes(2);
+    const status=await execute(h.engine,{} as CycleStore,["status",run.id],author);
+    expect(JSON.parse(status.stdout!)).toMatchObject({endAt:"2",position:"2/2"});
+  });
+  it("allows exactly one step and does not reuse approvals, models or workspace on rerun",async()=>{
+    const h=harness();
+    const r=await h.engine.launch({...input,endAt:"1",scope:"No push",notes:"UTC",approved:"ok",approvedRevision:a,sources:["/plan"],author:{model:"foo"}},author);
+    expect(()=>rerunDraft(r)).toThrow();
+    const done=await h.next({planRevision:a});
+    expect(done.step).toBe("done");
+    expect(h.send).toHaveBeenCalledOnce();
+    const draft=rerunDraft(done);
+    expect(draft).toEqual({modeId:"cycle",author,coordinator:author,goal:"Review",criteria:["dates"],sources:["/plan"],notes:"UTC",previousScope:"No push",key:"TEST",startAt:"1",endAt:"1",stop:"local"});
+  });
+  it("looks up the specification skill in the environment inherited by a new author", async () => {
+    const h = harness();
+    await h.engine.launch({ ...input, mode: "task", authorThread: "new", startAt: "spec", endAt: "spec" }, parent);
+    expect(h.listSkills).toHaveBeenCalledWith({ projectId: "proj_one", environmentId: "env_one" });
+    expect(h.spawn).toHaveBeenCalledOnce();
+  });
+  it("keeps approval inside a range ending in the nested code cycle", async()=>{
+    const h=harness();
+    const run=await h.engine.launch({...input,mode:"task",authorThread:author,startAt:"spec",endAt:"1"},parent);
+    await h.next({artifact:"/work/spec"});
+    expect((await h.next({artifact:"/work/plan",revision:a})).step).toBe("approval");
+    await h.engine.command({id:run.id,action:"approve",revision:a,value:"yes"},parent);
+    expect((await h.next()).step).toBe("1");
+    const done=await h.next();
+    expect(done.step).toBe("done");
+    expect(card(done).position).toBe("5/5");
+  });
+  it("rejects reuse of a request id with a different stop after reload", async () => {
+    const h = harness();
+    const request = { ...input, mode: "task" as const, authorThread: author, startAt: "spec", endAt: undefined, requestId: "demo" };
+    await h.engine.launch({ ...request, stop: "spec" }, parent);
+    h.reload();
+    await expect(h.engine.launch({ ...request, stop: "plan" }, parent)).rejects.toThrow(/Идентификатор/);
+    expect(h.send).toHaveBeenCalledOnce();
+  });
+  it("blocks unreachable ends and pauses beyond the selected range",async()=>{
+    const h=harness();
+    for(const endAt of ["0","x-missing","approval"]) await expect(h.engine.launch({...input,endAt},author)).rejects.toThrow();
+    await expect(h.engine.launch({...input,breakpoints:["3"]},author)).rejects.toThrow();
+    const run=await h.engine.launch(input,author);
+    const route={...run.recipe!,stages:run.recipe!.stages.filter(s=>s.id!=="2")};
+    await expect(h.engine.command({id:run.id,action:"edit",route,expected:run.updated})).rejects.toThrow();
+  });
 });

@@ -13,7 +13,6 @@ import {
 import {
   isBuiltin,
   builtinTemplate,
-  cycleSlot,
   expand,
   dependents,
   op,
@@ -23,11 +22,13 @@ import {
   promptStage,
   promptLimit,
   isCustom,
-  isFixed,
+  requiresAuthor,
+  validateRoute,
   type Stage,
   type Recipe,
 } from "../routes";
-import { catalog, type SettingsData } from "../pipeline";
+import { previewPrompt } from "../prompts";
+import { catalog, type Launch, type SettingsData } from "../pipeline";
 
 const newId = () => "x-" + crypto.randomUUID();
 export function copyRecipe(m: Recipe): Recipe;
@@ -40,6 +41,11 @@ export function copyRecipe(m: Template): Template {
     name: m.name.slice(0, 72) + " · копия",
   };
 }
+export function missingField(item: Item) {
+  if ("include" in item) return;
+  if (!item.title.trim()) return "название";
+  if (!item.prompt.trim()) return "промпт";
+}
 function blank(): Stage {
   return { id: newId(), title: "Новый этап", role: "author", prompt: "", refresh: true };
 }
@@ -49,8 +55,12 @@ type Props = (
   | { modes?: undefined; value: Recipe; change: (next: Recipe) => void }
 ) & {
   openMode?: (id: string, stage: string) => void;
+  inherited?: string[];
+  launch?: Launch;
+  extract?: (next: Template, child: Template) => void;
   initialStage?: string;
   locked?: number;
+  endAt?: string;
   current?: string;
   stops?: string[];
   setStops?: (value: string[]) => void;
@@ -63,7 +73,11 @@ export function RouteEditor({
   change,
   openMode,
   initialStage,
+  inherited = [],
+  launch,
+  extract,
   locked = 0,
+  endAt,
   current,
   stops = [],
   setStops,
@@ -71,7 +85,7 @@ export function RouteEditor({
   readonly,
 }: Props) {
   const { stages } = value;
-  const [selection, choose] = useState(initialStage);
+  const [selection, choose] = useState(initialStage ?? value.stages.find((s) => missingField(s))?.id);
   const drag = useRef<string | undefined>(undefined);
   const index = Math.max(
     0,
@@ -81,27 +95,37 @@ export function RouteEditor({
   const target = (s: Item) => ("include" in s ? modes?.find((m) => m.id === s.include) : undefined);
   const linked = target(stage);
   const blocked = dependents(modes ?? [], value.id);
-  const choices = (primary = false) =>
-    modes
-      ?.filter((m) => !blocked.has(m.id) && (!primary || m.base === "cycle"))
-      .map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.name}
-        </option>
-      ));
-  const options = choices();
+  const options = modes
+    ?.filter((m) => !blocked.has(m.id))
+    .map((m) => (
+      <option key={m.id} value={m.id}>
+        {m.name}
+      </option>
+    ));
+
   const title = (s: Item) => ("include" in s ? (target(s)?.name ?? "Режим удалён") : s.title);
   let total: number | undefined;
   let preview: Stage[] = [];
   let problem = "";
   if (modes) {
     try {
-      total = expand(value, modes).stages.length;
+      const resolved = expand(value, modes);
+      total = resolved.stages.length;
+      validateRoute(resolved);
       if (linked) preview = expand({ ...value, stages: [stage] }, modes).stages;
     } catch (error) {
       problem = String(error);
     }
   }
+  const limit = endAt ? stages.findIndex((s) => s.id === endAt) : -1;
+  const last = limit >= 0 ? limit + 1 : stages.length;
+  const end = stages.findIndex(
+    (s, i) =>
+      i >= index &&
+      !("include" in s) &&
+      (requiresAuthor(s.id) || ["approval", "research"].includes(op(s.id))),
+  );
+  const range = stages.slice(index, end < 0 ? last : Math.min(last, end));
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const list = listRef.current;
@@ -112,21 +136,11 @@ export function RouteEditor({
       list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
   }, [index]);
   const pin = stage.id === current;
-  const frozen = readonly || index < locked;
-  const slot = value.base === "task" ? stages.findIndex((s) => s.id === cycleSlot && "include" in s) : -1;
-  const first = Math.max(
-    current ? stages.findIndex((s) => s.id === current) + 1 : 0,
-    locked,
-    slot >= 0 ? slot + 1 : value.base === "custom" ? 0 : stages.findIndex((s) => s.id === "0") + 1,
-  );
-  const last =
-    slot >= 0
-      ? stages.findIndex((s) => s.id === "verify")
-      : value.base === "custom"
-        ? stages.length
-        : stages.findIndex((s) => s.id === "9");
-  const movable = (i: number) => !readonly && i >= first && i < last && !isFixed(stages[i].id);
-  const addable = !readonly && first <= last && stages.length < 60;
+  const outside = index >= last;
+  const frozen = readonly || index < locked || outside;
+  const first = Math.max(current ? stages.findIndex((s) => s.id === current) + 1 : 0, locked);
+  const movable = (i: number) => !readonly && i >= first && i < last && (!!launch || i !== limit);
+  const addable = !readonly && (limit < 0 || first <= limit) && stages.length < 60;
   function commit(next: Template) {
     if (modes) change(next);
     else change(expand(next, []));
@@ -157,7 +171,7 @@ export function RouteEditor({
     )
       return update([item], item.id);
     const list = stages.slice();
-    list.splice(Math.max(first, Math.min(index + 1, last)), 0, item);
+    list.splice(Math.max(first, Math.min(index + 1, limit < 0 ? last : limit)), 0, item);
     update(list, item.id);
   }
   function remove() {
@@ -190,6 +204,7 @@ export function RouteEditor({
               <button
                 type="button"
                 key={s.id}
+                aria-invalid={!!missingField(s) || undefined}
                 aria-pressed={s === stage}
                 draggable={movable(i)}
                 onDragStart={(e) => {
@@ -224,6 +239,11 @@ export function RouteEditor({
             ))}
           </div>
           {problem && <small role="alert">{problem}</small>}
+          {missingField(stage) && (
+            <small role="alert">
+              Шаг {index + 1} · заполните {missingField(stage)}
+            </small>
+          )}
           <div className="tp-insert">
             {" "}
             <button className="pc-outline" type="button" disabled={!addable} onClick={() => add(blank())}>
@@ -296,16 +316,22 @@ export function RouteEditor({
               <Trash2 />
             </button>
           </div>
-          {frozen && !readonly && <small>Поручение уже выдано. Изменять можно следующие этапы.</small>}
-          {!frozen && isFixed(stage.id) && (
-            <small>Обязательный этап встроенного режима. Его положение и роль закреплены.</small>
+          {frozen && !readonly && (
+            <small>
+              {launch || outside
+                ? "Этот шаг вне запуска."
+                : "Поручение уже выдано. Изменять можно следующие этапы."}
+            </small>
+          )}
+          {!frozen && op(stage.id) === "approval" && (
+            <small>Здесь запуск ждёт согласования конкретной редакции плана.</small>
           )}
           {"include" in stage ? (
             <>
               <label>
                 Сценарий
                 <select value={stage.include} onChange={(e) => patch({ include: e.target.value })}>
-                  {stage.id === cycleSlot ? choices(true) : options}
+                  {options}
                 </select>
               </label>
               <label>
@@ -329,6 +355,7 @@ export function RouteEditor({
                           {i + 1}. {s.title} <small>{performers[s.role]}</small>
                         </summary>
                         <div>{s.prompt}</div>
+                        <Preview stage={s} inherited={inherited} />
                       </details>
                     ))}
                   </div>
@@ -357,24 +384,24 @@ export function RouteEditor({
               <label>
                 Исполнитель
                 <select
-                  disabled={frozen || !isCustom(stage.id)}
+                  disabled={frozen || requiresAuthor(stage.id) || op(stage.id) === "approval"}
                   value={stage.role}
                   onChange={(e) => {
                     const role = e.target.value as Stage["role"];
                     patch({ role, rounds: undefined });
                   }}
                 >
-                  {Object.entries(performers).map(([v, name]) => (
-                    <option key={v} value={v}>
-                      {name}
-                    </option>
-                  ))}
+                  {Object.entries(performers)
+                    .filter(([v]) => v !== "reviewer" || stage.role === v)
+                    .map(([v, name]) => (
+                      <option key={v} value={v}>
+                        {name}
+                      </option>
+                    ))}
                 </select>
               </label>
               {isCustom(stage.id) && stage.role === "reviewer" && !stage.rounds && (
-                <small>
-                  Одна проверка через очередь. Для нескольких проходов выберите автора и опишите их в промпте.
-                </small>
+                <small>Для новых запусков автор поручит проверку независимому ревьюеру в сабтреде.</small>
               )}
               <label>
                 Промпт
@@ -397,6 +424,7 @@ export function RouteEditor({
                     />
                     Перечитать правила
                   </label>
+                  <Preview stage={stage} launch={launch} inherited={inherited} />
                   {setStops && !frozen && !pin && (
                     <label className="tp-check">
                       <input
@@ -415,9 +443,92 @@ export function RouteEditor({
               )}
             </>
           )}
+          {extract && range.length > 0 && (
+            <Extract
+              key={stage.id}
+              labels={range.map(title)}
+              start={index}
+              create={(name, count) => {
+                const child: Template = {
+                  id: newId(),
+                  name,
+                  base: "custom",
+                  stages: range.slice(0, count).map((s) => ({ ...s, id: newId() })),
+                };
+                const link = { id: newId(), include: child.id };
+                const next = stages.slice();
+                next.splice(index, count, link);
+                extract({ ...value, stages: next }, child);
+                choose(link.id);
+              }}
+            />
+          )}
         </section>
       </div>
     </div>
+  );
+}
+
+function Preview({ stage, inherited, launch }: { stage: Stage; inherited: string[]; launch?: Launch }) {
+  const [open, setOpen] = useState(false);
+  if (op(stage.id) === "approval") return null;
+  return (
+    <details className="tp-prompt" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Итоговый промпт</summary>
+      {open && (
+        <>
+          <small>
+            {launch
+              ? "Данные из формы. Токен, версии документов и результаты предыдущих шагов появятся во время запуска."
+              : "Пример поручения. Данные задачи появятся при запуске."}
+          </small>
+          <div>{previewPrompt(stage, inherited, launch)}</div>
+        </>
+      )}
+    </details>
+  );
+}
+
+function Extract({
+  labels,
+  start,
+  create,
+}: {
+  labels: string[];
+  start: number;
+  create: (name: string, count: number) => void;
+}) {
+  const [name, setName] = useState("");
+  const [count, setCount] = useState(1);
+  const size = Math.min(count, labels.length);
+  return (
+    <details>
+      <summary>Выделить в сценарий</summary>
+      <div className="pc-stack">
+        <label>
+          До шага включительно
+          <select value={size} onChange={(e) => setCount(+e.target.value)}>
+            {labels.map((label, i) => (
+              <option key={i} value={i + 1}>
+                {start + i + 1}. {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Название сценария
+          <input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <button
+          type="button"
+          className="pc-outline"
+          disabled={!name.trim()}
+          onClick={() => create(name.trim(), size)}
+        >
+          Заменить шаги {start + 1}–{start + size} ссылкой
+        </button>
+      </div>
+    </details>
   );
 }
 
@@ -457,8 +568,17 @@ export function ModeLibrary({
     edit({ presets: [...presets, m] });
     select(m.id);
   }
-  function change(next: Template) {
+  function change(next: Template, child?: Template) {
     ask(false);
+    if (child) {
+      const list = [...presets, child];
+      edit(
+        builtin
+          ? { presets: list, overrides: { ...cfg.overrides, [id]: next.stages } }
+          : { presets: list.map((m) => (m.id === id ? next : m)) },
+      );
+      return;
+    }
     if (builtin) {
       const original = builtinTemplate(id, cfg.refresh);
       if (JSON.stringify(next.stages) === JSON.stringify(original.stages)) remove();
@@ -515,6 +635,11 @@ export function ModeLibrary({
         <RouteEditor
           modes={all}
           initialStage={initial}
+          extract={presets.length < 64 ? change : undefined}
+          inherited={parents.flatMap((p) => {
+            const link = all.find((m) => m.id === p.id)?.stages.find((s) => s.id === p.stage);
+            return link && "include" in link && link.extra?.trim() ? [link.extra.trim()] : [];
+          })}
           openMode={openMode}
           key={id}
           value={current}
@@ -526,12 +651,19 @@ export function ModeLibrary({
   return (
     <div className="pc-stack tp-library">
       {all.map((m) => {
+        let count;
+        try {
+          count = expand(m, all).stages.length;
+        } catch {
+          /* incomplete draft */
+        }
         const modified = isBuiltin(m.id) && cfg.overrides?.[m.id];
         return (
           <div key={m.id} className="pc-flex">
             <strong style={{ flex: 1 }}>{m.name || "Без названия"}</strong>
             <span className="pc-sub">
-              {modified && "Изменён · "}Этапов {m.stages.length}
+              {modified && "Изменён · "}
+              {count ? "Этапов " + count : "Проверьте шаги"}
             </span>
             <button
               type="button"

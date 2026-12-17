@@ -1,6 +1,11 @@
+import { checkProduction, continueReview, repeatTests } from "./legacy-review";
 import { z } from "zod";
 import {
   op,
+  implementation,
+  isImplementation,
+  isReport,
+  isFinalCheck,
   peer,
   hasTask,
   taskStep,
@@ -22,6 +27,11 @@ import {
   stepLabel,
   getStage,
   promptStage,
+  promptLimit,
+  authorStage,
+  queuedStage,
+  documentReview,
+  tasks,
   isReviewStage,
   routeIds,
   validateRoute,
@@ -100,13 +110,18 @@ export const settingsSchema = profileSchema.extend({
   version: z.number().int().nonnegative().optional(),
 });
 export type SettingsData = z.infer<typeof settingsSchema>;
-export function upgradeSettings(cfg: SettingsData) {
+export function upgradeSettings(cfg: SettingsData, migrate = false) {
   for (const stages of [
     ...builtins.map((id) => cfg.overrides?.[id]),
     ...(cfg.presets ?? []).map((m) => m.stages),
   ]) {
     stages?.forEach((s, i) => {
-      if (!("include" in s)) stages[i] = promptStage(s);
+      if ("include" in s) return;
+      // Upgrade untouched v1 document prompts once, preserving user instructions.
+      const step = op(s.id);
+      if (migrate && isDocument(step) && s.prompt === tasks[step]?.replace(documentReview, ""))
+        s.prompt = tasks[step]!;
+      stages[i] = promptStage(s);
     });
   }
   return cfg;
@@ -155,6 +170,8 @@ export const launchSchema = z
     modeId: line(80).optional(),
     replaceRoles: z.boolean().optional(),
     route: recipeSchema.optional(),
+    startAt: stageId.optional(),
+    endAt: stageId.optional(),
     breakpoints: breakpoints.optional(),
     notes: notes.optional(),
     key: line(100),
@@ -177,6 +194,27 @@ export const launchSchema = z
   })
   .strict();
 export type Launch = z.infer<typeof launchSchema>;
+// Whitelist only task inputs. Receipts, authorizations and checkout identity belong to the old run.
+export const rerunSchema = launchSchema
+  .pick({
+    key: true,
+    goal: true,
+    criteria: true,
+    sources: true,
+    decisions: true,
+    notes: true,
+    startAt: true,
+    endAt: true,
+  })
+  .extend({
+    modeId: line(80),
+    stop,
+    author: thread,
+    coordinator: thread,
+    previousScope: line(2000).optional(),
+  })
+  .strip();
+export type Rerun = z.infer<typeof rerunSchema>;
 export const reportSchema = z
   .object({
     token: line(64),
@@ -221,6 +259,7 @@ export const boardOrigin = z.union([
 export const runSchema = z.object({
   // Runs already in progress must keep the receipt contract they started with.
   promptOnly: z.literal(true).optional(),
+  direct: z.literal(true).optional(),
   boardOrigin: boardOrigin.optional(),
   requestOwner: thread.optional(),
   recipe: recipeSchema.optional(),
@@ -246,9 +285,12 @@ export const runSchema = z.object({
   error: z.string().optional(),
   warning: z.string().optional(),
   updated: z.number(),
+  startedAt: z.number().optional(),
+  finishedAt: z.number().optional(),
   pending: z
     .object({
       token: line(64),
+      startedAt: z.number().optional(),
       actor: thread.optional(),
       // Only enforce instructions actually sent with this token, including across plugin upgrades.
       registerWork: z.literal(true).optional(),
@@ -264,6 +306,7 @@ export const runSchema = z.object({
     z.object({
       step: stepSchema,
       title: z.string().optional(),
+      durationMs: z.number().nonnegative().optional(),
       kind: kindSchema,
       round: z.number(),
       actor: thread,
@@ -286,12 +329,28 @@ export const runSchema = z.object({
   nextRole: role.optional(),
 });
 export type Run = z.infer<typeof runSchema>;
+export function rerunDraft(r: Run) {
+  if (r.step !== "done" || r.stopped || !r.author) throw Error("Выберите завершённый запуск.");
+  return jsonData(
+    rerunSchema.parse({
+      ...r.request,
+      notes: r.notes,
+      previousScope: r.request.scope,
+      modeId: r.recipe?.id ?? r.profile.mode,
+      stop: r.profile.stop,
+      author: r.author,
+      coordinator: r.coordinator,
+    }),
+  );
+}
 export const isActive = (r: Pick<Run, "step" | "stopped">) => r.step !== "done" && !r.stopped;
 // Only a requested intermediate result can be extended. A stopped or locally complete run stays closed.
 const milestones = Object.keys(stopLabels) as Profile["stop"][];
-export function nextStops(r: Pick<Run, "step" | "stopped"> & { profile: Pick<Profile, "mode" | "stop"> }) {
+export function nextStops(r: Pick<Card, "step" | "stopped" | "profile" | "recipe">) {
   if (r.stopped || r.step !== "done" || r.profile.mode !== "task") return [];
-  return milestones.slice(milestones.indexOf(r.profile.stop) + 1);
+  return milestones
+    .slice(milestones.indexOf(r.profile.stop) + 1)
+    .filter((s) => s === "local" || routeIds(r).includes(s));
 }
 export function canAssist(
   r: Pick<Run, "step" | "stopped" | "error" | "heldBy" | "issue"> & { pending?: { missingReport?: boolean } },
@@ -303,14 +362,6 @@ export function missingParticipant(
 ) {
   const role = r.kind === "review" ? "reviewer" : "author";
   return r.pending && !r.pending.actor && !r[role] ? role : undefined;
-}
-type QueueEntry = { pending?: unknown; paused: boolean; queuedAt?: number };
-export function reviewOrder(a: QueueEntry, b: QueueEntry) {
-  return (
-    Number(!!b.pending) - Number(!!a.pending) ||
-    Number(a.paused) - Number(b.paused) ||
-    (a.queuedAt ?? 0) - (b.queuedAt ?? 0)
-  );
 }
 // Only send the state needed by the card. Receipts stay in storage until the history is opened.
 export const cardSchema = runSchema
@@ -325,7 +376,7 @@ export const cardSchema = runSchema
     plans: true,
   })
   .extend({
-    request: launchSchema.pick({ key: true, goal: true, criteria: true }).strip(),
+    request: launchSchema.pick({ key: true, goal: true, criteria: true, startAt: true, endAt: true }).strip(),
     profile: profileSchema.pick({ mode: true, stop: true }),
     recipe: recipeSchema
       .extend({
@@ -337,7 +388,12 @@ export const cardSchema = runSchema
     position: z.string().optional(),
     label: z.string().optional(),
     pending: z
-      .object({ actor: thread.optional(), submitted: z.boolean(), missingReport: z.boolean().optional() })
+      .object({
+        actor: thread.optional(),
+        startedAt: z.number().optional(),
+        submitted: z.boolean(),
+        missingReport: z.boolean().optional(),
+      })
       .optional(),
     repeatable: z.array(stepSchema),
     lastSummary: z.string().optional(),
@@ -345,11 +401,17 @@ export const cardSchema = runSchema
 export type Card = z.infer<typeof cardSchema>;
 
 // Step IDs are protocol names. The visible ordinal follows the selected route, including repeats.
-export function stageProgress(r: Pick<Card, "profile" | "step" | "recipe">) {
-  const { profile, step } = r;
+export function runEnd({ profile, request }: Pick<Card, "profile"> & { request?: Pick<Launch, "endAt"> }) {
+  return request?.endAt ?? (profile.mode === "task" && profile.stop !== "local" ? profile.stop : undefined);
+}
+
+export function stageProgress(
+  r: Pick<Card, "profile" | "step" | "recipe"> & { request?: Pick<Launch, "endAt"> },
+) {
+  const { step } = r;
   const all = routeIds(r);
-  const route =
-    profile.mode === "task" && profile.stop !== "local" ? all.slice(0, all.indexOf(profile.stop) + 1) : all;
+  const end = runEnd(r);
+  const route = end ? all.slice(0, all.indexOf(end) + 1) : all;
   const index = step === "done" ? route.length : route.indexOf(step);
   if (index < 0) return null;
   const current = Math.min(index + 1, route.length);
@@ -364,6 +426,7 @@ export function card(r: Run): Card {
       label: stepLabel(r, r.step),
       pending: r.pending && {
         actor: r.pending.actor,
+        startedAt: r.pending.startedAt,
         submitted: !!r.pending.report,
         missingReport: r.pending.missingReport,
       },
@@ -413,6 +476,14 @@ export function repeatable(r: Run) {
   );
 }
 
+// Keep document dependencies and the requested stopping point in the executable suffix.
+export function startChoices(recipe: Recipe, stop: Profile["stop"]) {
+  const end = recipe.stages.findIndex(
+    (s) => op(s.id) === "spec" || (recipe.base === "task" && s.id === stop),
+  );
+  return end < 0 ? recipe.stages : recipe.stages.slice(0, end + 1);
+}
+
 export function begin(
   id: string,
   project: string,
@@ -424,20 +495,46 @@ export function begin(
   const chosen = request.modeId ?? request.mode ?? defaults.defaultId ?? defaults.mode;
   const saved = configuredMode(defaults, chosen);
   const source = route ?? saved;
-  const recipe = { ...source, stages: source.stages.map(promptStage) };
+  // An explicit reviewer keeps the queued API contract. Old snapshots have no direct flag.
+  const direct = !request.reviewerThread && !request.reviewer;
+  const recipe = {
+    ...source,
+    stages: source.stages.map(promptStage).map(direct ? authorStage : queuedStage),
+  };
+  if (recipe.stages.some((s) => s.prompt.length > promptLimit)) throw Error("Сократите промпт ревью.");
   if (recipe.id !== saved.id || recipe.base !== saved.base) throw Error("Выбран другой режим.");
   validateRoute(recipe);
-  validateStops(recipe, breakpoints);
+  if (request.endAt && request.stop && request.stop !== "local")
+    throw Error("Укажите только одну точку остановки.");
+  const selectedStop = request.endAt ? "local" : (request.stop ?? defaults.stop);
+  if (request.startAt) {
+    const index = startChoices(recipe, selectedStop).findIndex((s) => s.id === request.startAt);
+    if (index < 0) throw Error("Недоступный стартовый шаг. Проверьте точку остановки и согласование плана.");
+    recipe.stages = recipe.stages.slice(index);
+    validateRoute(recipe);
+  }
+  validateStops(recipe, breakpoints, request.endAt);
   const profile = profileSchema.parse({
     ...defaults,
+    ...(direct && { gates: {}, refresh: ["resume"] }),
     mode: recipe.base === "task" ? "task" : "cycle",
-    stop: request.stop ?? defaults.stop,
+    stop: selectedStop,
   });
+  if (
+    profile.mode === "task" &&
+    profile.stop !== "local" &&
+    !recipe.stages.some((s) => s.id === profile.stop)
+  )
+    throw Error("В сценарии нет выбранной точки остановки.");
   if (request.mode && request.mode !== profile.mode) throw Error("Несовместимый режим запуска.");
 
   for (const key of ["coordinator", "author", "reviewer"] as const) {
     const override = request[key];
-    profile[key] = request.replaceRoles && override ? override : withRole(defaults[key], override);
+    profile[key] = direct
+      ? (override ?? {})
+      : request.replaceRoles && override
+        ? override
+        : withRole(defaults[key], override);
   }
   if (request.companion !== undefined) profile.companion = request.companion;
   const needsTask = hasTask(recipe);
@@ -461,6 +558,7 @@ export function begin(
   if (needsTask && coordinator === author) throw Error("Для Task Pipeline нужен отдельный автор.");
   const run: Run = {
     promptOnly: true,
+    direct: direct || undefined,
     id,
     recipe,
     notes,
@@ -478,6 +576,7 @@ export function begin(
     step: recipe.stages[0].id,
     kind: "work",
     round: 0,
+    startedAt: Date.now(),
     updated: Date.now(),
     paused: false,
     stopped: false,
@@ -490,9 +589,15 @@ export function begin(
   return run;
 }
 
-function validateStops(recipe: Recipe, points?: string[]) {
-  if (points?.some((id) => op(id) === "approval" || !recipe.stages.some((s) => s.id === id)))
-    throw Error("Укажите существующий этап для паузы.");
+function validateStops(recipe: Recipe, points?: string[], endAt?: string, current?: string) {
+  const ids = recipe.stages.map((s) => s.id);
+  const end = endAt ? ids.indexOf(endAt) : ids.length - 1;
+  if (end < 0 || (endAt && op(endAt) === "approval"))
+    throw Error("Выберите последний шаг после старта или сам стартовый шаг.");
+  const first = current ? ids.indexOf(current) + 1 : 0;
+  const available = new Set(ids.slice(first, end + 1));
+  if (points?.some((id) => op(id) === "approval" || !available.has(id)))
+    throw Error("Выберите для паузы предстоящий этап в пределах запуска.");
 }
 
 function pauseBefore(r: Run) {
@@ -504,11 +609,21 @@ function pauseBefore(r: Run) {
   r.breakpoints = r.breakpoints.filter((id) => id !== r.step);
 }
 
+export function runRecipe(r: Pick<Run, "recipe" | "profile" | "direct">) {
+  if (r.recipe) return r.recipe;
+  const recipe = builtIn(r.profile.mode, r.profile.refresh);
+  if (!r.direct) recipe.stages = recipe.stages.map(queuedStage);
+  return recipe;
+}
+
 const stageFields = stageSchema.keyof().options;
 export function editRun(r: Run, input: Command) {
   if (input.expected !== r.updated) throw Error("Запуск изменился. Откройте маршрут заново.");
-  const old = r.recipe ?? builtIn(r.profile.mode, r.profile.refresh);
-  const next = input.route ?? old;
+  const old = runRecipe(r);
+  const next =
+    input.route && r.direct
+      ? { ...input.route, stages: input.route.stages.map(authorStage) }
+      : (input.route ?? old);
   if (
     next.stages.some(
       (s) => s.rounds && !old.stages.some((prev) => prev.id === s.id && prev.rounds === s.rounds),
@@ -518,6 +633,12 @@ export function editRun(r: Run, input: Command) {
   if (next.base !== old.base || next.id !== old.id || next.name !== old.name)
     throw Error("Нельзя подменить режим запуска.");
   validateRoute(next);
+  if (
+    r.profile.mode === "task" &&
+    r.profile.stop !== "local" &&
+    !next.stages.some((s) => s.id === r.profile.stop)
+  )
+    throw Error("Нельзя удалить точку остановки.");
   if (hasTask(next) && !hasTask(old)) throw Error("Для Task Pipeline нужен новый запуск с координатором.");
   const frozen = lockedCount(r, old);
   if (
@@ -528,14 +649,8 @@ export function editRun(r: Run, input: Command) {
   )
     throw Error("Выданные поручения изменять нельзя.");
   const points = input.breakpoints ?? r.breakpoints?.filter((id) => next.stages.some((s) => s.id === id));
-  validateStops(next, points);
-  if (
-    points?.some(
-      (id) => next.stages.findIndex((s) => s.id === id) <= old.stages.findIndex((s) => s.id === r.step),
-    )
-  )
-    throw Error("Пауза доступна только перед следующим этапом.");
-  r.recipe = next;
+  validateStops(next, points, r.request.endAt, r.step);
+  if (input.route) r.recipe = next;
   r.breakpoints = points;
   r.notes = input.notes ?? r.notes;
 }
@@ -546,10 +661,7 @@ export function lockedCount(r: Pick<Run, "step" | "atBreakpoint">, recipe: Recip
 }
 
 export const isDocument = (step: Step) => op(step) === "spec" || op(step) === "plan";
-export const isFinalCheck = (step: Step) => op(step) === "verify" || op(step) === "accept";
-export const isReport = (step: Step) => isFinalCheck(step) || op(step) === "9";
-export const checkProduction = (step: Step) => step.startsWith("7.") || step === "8";
-
+export { isFinalCheck, isReport } from "./routes";
 export function simpleStep(r: Run) {
   return (
     r.promptOnly &&
@@ -561,9 +673,16 @@ export function simpleStep(r: Run) {
   );
 }
 
-export function sourceSpec(r: Run) {
+// Editing the first step after approval must not bypass document verification.
+export function precedingApproval(r: Run) {
+  if (!r.direct) return;
+  const ids = routeIds(r);
+  const previous = ids[ids.indexOf(r.step) - 1];
+  if (previous && op(previous) === "approval") return previous;
+}
+export function sourceSpec(r: Run, step = r.step) {
   // Only the work report must include the path. The final resolution may have changed the hash.
-  const spec = r.history.filter((h) => h.step === peer(r.step, "spec") && h.report.outcome === "done");
+  const spec = r.history.filter((h) => h.step === peer(step, "spec") && h.report.outcome === "done");
   const path = spec.filter((h) => h.kind === "work").at(-1)?.report.artifact;
   const revision = spec.at(-1)?.report.revision;
   if (!path || !revision) throw Error("Нет исходной спецификации. Повторите этап spec.");
@@ -591,6 +710,22 @@ function stopsStep({ outcome }: Report) {
   return outcome === "blocked" || outcome === "failed" || outcome === "stale";
 }
 
+export function requiresPlan(r: Run) {
+  return (
+    !!r.pending?.implementationSpec ||
+    (r.profile.mode === "cycle" && !!r.request.approvedRevision && r.step === r.recipe?.stages[0].id) ||
+    (isImplementation(r.step) && (!!r.plan || taskStep(r.step, r.profile.mode)))
+  );
+}
+
+function tracksCheckout(r: Run) {
+  return (
+    op(r.step) === "setup" ||
+    isImplementation(r.step) ||
+    (r.kind === "work" && op(r.step) === "6" && isReviewStage(r))
+  );
+}
+
 export function checkReport(r: Run, result: Report) {
   const reviewing = r.kind === "review";
   if (!r.pending || r.pending.token !== result.token) throw Error("Устаревший запрос.");
@@ -602,6 +737,9 @@ export function checkReport(r: Run, result: Report) {
   if (result.question && r.issue && result.question !== r.issue.question)
     throw Error("Сначала разрешите открытый вопрос.");
   if (stopsStep(result)) return;
+  if (requiresPlan(r) && (!r.plan || !r.approval || result.planRevision !== r.plan.revision))
+    throw Error("Сверьте согласованную редакцию плана. При расхождении верните stale.");
+  checkDocumentInputs(r.pending, result, r.artifact);
   const simple = simpleStep(r);
   if (result.skip && r.kind !== "resolve")
     throw Error("Пропуск раунда возможен только при разборе вердикта.");
@@ -621,35 +759,36 @@ export function checkReport(r: Run, result: Report) {
       throw Error(
         "Пропустить можно только неприменимое поручение без изменений. При блокере верните blocked.",
       );
-    if (!simple && !result.rules && needsRules(r)) missing("rules", "Нет отчёта о перечитанных правилах.");
+    if (!r.direct && !simple && !result.rules && needsRules(r))
+      missing("rules", "Нет отчёта о перечитанных правилах.");
     return warnings.join(" ") || undefined;
   }
   if (r.pending.registerWork && !result.workCommit && !result.workSkip)
     throw Error("Укажите полный SHA в workCommit или причину пропуска коммита Companion в workSkip.");
-  if (r.recipe?.base === "custom" && isReviewStage(r) && r.kind === "work" && !result.artifact)
+  if (
+    r.recipe?.base === "custom" &&
+    isReviewStage(r) &&
+    r.kind === "work" &&
+    op(r.step) !== "6" &&
+    !result.artifact
+  )
     throw Error("Укажите источник для ревью в artifact.");
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
-  if (op(r.step) === "setup" || op(r.step) === "0") {
+  if (tracksCheckout(r)) {
+    const knownCheckout = op(r.step) === "6" && r.workspace && r.baseline;
     if (
       (result.workspace && !result.workspace.startsWith("/")) ||
-      (!simple && (!result.workspace || !result.baseline))
+      (!simple && !knownCheckout && (!result.workspace || !result.baseline))
     )
       throw Error("Укажите абсолютный workspace и baseline.");
     if (r.request.worktree && result.workspace && result.workspace !== r.request.worktree.path)
       throw Error("Автор вернул другой ворктри. Сверьте окружение и выбранный путь.");
   }
-  if (
-    op(r.step) === "0" &&
-    (r.plan || taskStep(r.step, r.profile.mode)) &&
-    (!r.plan || !r.approval || result.planRevision !== r.plan.revision)
-  )
-    throw Error("Сверьте согласованную редакцию плана. При расхождении верните stale.");
   if (op(r.step) !== "setup" && r.workspace && result.workspace && r.workspace !== result.workspace)
     throw Error("Рабочее дерево изменилось. Верните stale.");
   if (op(r.step) !== "setup" && r.baseline && result.baseline && r.baseline !== result.baseline)
     throw Error("База изменилась. Верните stale.");
-  checkDocumentInputs(r.pending, result, r.artifact);
   if (simple) return;
   const document = isDocument(r.step);
   if (document && r.kind === "work") {
@@ -667,7 +806,7 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Артефакт изменился. Верните stale.");
   if (
     !["setup", "research"].includes(op(r.step)) &&
-    (r.recipe?.base !== "custom" || isReviewStage(r) || r.revision) &&
+    (document || r.recipe?.base !== "custom" || isReviewStage(r) || r.revision) &&
     !result.revision
   )
     throw Error("Укажите revision.");
@@ -682,6 +821,7 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Менялся проверяемый diff. Верните stale и повторите затронутые этапы.");
   if (checkProduction(r.step) && result.productionChanged === undefined)
     throw Error("Укажите productionChanged для решения о повторе пирамиды.");
+  if (r.direct) return warnings.join(" ") || undefined;
   if (!result.proof) missing("proof", "Нет доказательств проверки.");
   if (isFinalCheck(r.step) && result.evidence?.length !== r.request.criteria.length)
     missing("proof", "В evidence укажите результат для каждого критерия по порядку.");
@@ -699,21 +839,10 @@ export function needsRules(r: Run) {
 }
 
 export function move(r: Run, next: Step) {
-  // An approval belongs to one occurrence of Task Pipeline, including on repeat.
-  const key = peer(next, "0");
   if (["setup", "research", "spec", "plan"].includes(op(next))) {
     r.plan = undefined;
     r.approval = undefined;
-    delete r.plans?.[key];
-  }
-  if (
-    op(next) === "0" &&
-    taskStep(next, r.profile.mode) &&
-    r.plan &&
-    r.approval &&
-    r.recipe?.stages.some((s) => s.id.includes(":"))
-  ) {
-    (r.plans ??= {})[key] = { plan: r.plan, approval: r.approval };
+    delete r.plans?.[peer(next, implementation)];
   }
   r.step = next;
   pauseBefore(r);
@@ -724,17 +853,12 @@ export function move(r: Run, next: Step) {
   // Different free-form stages may work on unrelated documents. Pin one revision throughout each review.
   if (
     isDocument(next) ||
-    ["setup", "0"].includes(op(next)) ||
+    op(next) === "setup" ||
+    isImplementation(next) ||
     (next.startsWith("x-") && r.recipe?.base === "custom")
   )
     r.revision = undefined;
 }
-function queueReview(r: Run) {
-  r.kind = "review";
-  r.round++;
-  r.queuedAt = Date.now();
-}
-
 // Requires an assigned receipt and an idle turn, or explicit reconciliation after failure.
 export function settle(r: Run) {
   const result = r.pending?.report;
@@ -745,6 +869,7 @@ export function settle(r: Run) {
   r.history.push({
     step: r.step,
     title: stepLabel(r, r.step),
+    durationMs: r.pending.startedAt === undefined ? undefined : Math.max(0, Date.now() - r.pending.startedAt),
     kind: r.kind,
     round: r.round,
     actor: r.pending.actor,
@@ -761,7 +886,7 @@ export function settle(r: Run) {
     return;
   }
   if (result.outcome === "skipped") return advance(r, false);
-  if (op(r.step) === "setup" || op(r.step) === "0") {
+  if (tracksCheckout(r)) {
     r.workspace = result.workspace ?? r.workspace ?? r.request.worktree?.path;
     r.baseline = result.baseline ?? r.baseline;
   }
@@ -772,49 +897,37 @@ export function settle(r: Run) {
   r.links = [
     ...new Set([...r.links, ...(result.links ?? []), ...(doc && result.artifact ? [result.artifact] : [])]),
   ];
-  if (r.kind === "review") {
-    r.kind = "resolve";
-    r.queuedAt = undefined;
-    return;
-  }
-  if (doc || isReviewStage(r)) {
-    if (r.kind === "work") return queueReview(r);
-    const changed = previous !== result.revision;
-    const rounds = getStage(r)?.rounds;
-    const repeat = rounds
-      ? r.round < rounds
-      : doc
-        ? r.round < r.profile.rounds
-        : op(r.step) === "6" && (r.round < 2 || (r.round === 2 && changed));
-    if (repeat && !result.skip) return queueReview(r);
-    if (changed) {
-      r.warning = "Последние правки после вердикта ревьюер не проверял.";
-      r.history.at(-1)!.warning = r.warning;
-    }
-    if (op(r.step) === "plan") {
-      r.plan = { path: r.artifact!, revision: r.revision! };
-      if (r.step === "plan" && r.request.approvedRevision === r.revision) r.approval = r.request.approved;
-    }
+  if (!r.direct && continueReview(r, doc, previous, result.skip)) return;
+  if (op(r.step) === "plan") {
+    r.plan = { path: r.artifact!, revision: r.revision! };
+    if (r.step === "plan" && r.request.approvedRevision === r.revision) r.approval = r.request.approved;
   }
   advance(r, !!result.productionChanged);
+}
+export function afterStage(r: Run, id: string) {
+  const route = routeIds(r);
+  const index = route.indexOf(id);
+  if (index < 0) throw Error("Этап отсутствует в маршруте.");
+  // The first step after approval may be replaced or omitted in a custom cycle.
+  if (op(id) === "approval" && r.plan && r.approval && route.some((step) => step.includes(":"))) {
+    (r.plans ??= {})[peer(id, implementation)] = { plan: r.plan, approval: r.approval };
+  }
+  move(r, route[index + 1] ?? "done");
 }
 function advance(r: Run, productionChanged: boolean) {
   const route = routeIds(r);
   const milestone = r.profile.mode === "task" && r.step === r.profile.stop;
-  const last = r.step === route.at(-1);
+  const last = r.step === (r.request.endAt ?? route.at(-1));
   if (r.issue && (milestone || isReport(r.step) || last)) {
     r.paused = true;
-    r.afterAnswer = milestone || (last && r.recipe?.base === "custom") ? "finish" : "resume";
+    r.afterAnswer = milestone || (last && !isReport(r.step)) ? "finish" : "resume";
     return;
   }
   if (milestone || last) return move(r, "done");
-  if (op(r.step) === "plan" && r.approval && !r.issue) return move(r, peer(r.step, "0"));
+  if (op(r.step) === "plan" && r.approval && !r.issue) return afterStage(r, peer(r.step, "approval"));
   const index = route.indexOf(r.step);
-  if (!r.promptOnly && productionChanged && checkProduction(r.step)) {
-    const firstTest = route.findIndex((id) => id.startsWith("7."));
-    if (firstTest >= 0 && firstTest <= index) return move(r, route[firstTest]);
-  }
-  move(r, route[index + 1] ?? "done");
+  const repeat = !r.promptOnly && productionChanged && repeatTests(route, index);
+  move(r, repeat || route[index + 1] || "done");
   if (r.issue && isReport(r.step)) {
     r.paused = true;
     r.afterAnswer = "resume";

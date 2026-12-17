@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import {
   experimental_FileLink as FileLink,
   experimental_Icon as Icon,
@@ -27,6 +27,7 @@ const completed = {
 
 function status(r: Card) {
   if (r.stopped) return "Остановлено";
+  if (r.step === "done" && r.request.endAt) return "Завершено · " + stepLabel(r, r.request.endAt);
   if (r.step === "done") return r.profile.mode === "cycle" ? "Готово" : completed[r.profile.stop];
   if (r.error) return "Сбой";
   if (r.atBreakpoint) return "Перед этапом";
@@ -52,6 +53,36 @@ function Documents({ run }: { run: Card }) {
           <span key={path}>{path}</span>
         );
       })}
+    </div>
+  );
+}
+
+function duration(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  return [hours && hours + " ч", minutes && (minutes % 60) + " мин", !hours && (seconds % 60) + " с"]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function Timing({ run }: { run: Card }) {
+  const [now, tick] = useState(Date.now);
+  const live = isActive(run) && run.startedAt !== undefined;
+  useEffect(() => {
+    if (!live) return;
+    const timer = setInterval(() => tick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+  if (run.startedAt === undefined) return null;
+  return (
+    <div
+      className="pc-sub"
+      style={{ fontVariantNumeric: "tabular-nums" }}
+      title="Общее время с паузами и ожиданием. Время поручения — с момента отправки до завершения хода."
+    >
+      Всего · {duration((run.finishedAt ?? now) - run.startedAt)}
+      {run.pending?.startedAt !== undefined && " · Текущий ход · " + duration(now - run.pending.startedAt)}
     </div>
   );
 }
@@ -203,6 +234,11 @@ export function TaskCard({
       )}
       {view && (
         <div className="pc-details">
+          <Timing run={r} />
+          {r.request.endAt && (
+            <span className="pc-sub">До шага «{stepLabel(r, r.request.endAt)}» включительно</span>
+          )}
+          {r.request.startAt && <span className="pc-sub">Старт · {stepLabel(r, r.request.startAt)}</span>}
           {path && <div className="pc-sub pc-path">{path}</div>}
           {expanded ? (
             <>
@@ -296,6 +332,14 @@ export function TaskCard({
           )}
           {view !== "menu" && (
             <div className="pc-flex">
+              {r.step === "done" && !r.stopped && (
+                <Button
+                  className="pc-outline"
+                  onClick={() => nav.toPluginPanel("pipeline", { subPath: "rerun/" + r.id })}
+                >
+                  Повторить запуск
+                </Button>
+              )}
               <Button className="pc-outline" onClick={() => toggle("route")}>
                 {view === "route"
                   ? "Закрыть этапы"
@@ -382,6 +426,7 @@ function History({ run: r }: { run: Card }) {
                 {h.title ?? stepLabel(r, h.step)}{" "}
                 {h.kind === "review" ? "· ревью" : h.kind === "resolve" ? "· разбор" : ""} {h.round || ""} ·{" "}
                 {h.report.outcome === "skipped" ? "Пропущен" : h.report.outcome}{" "}
+                {h.durationMs !== undefined && <span className="pc-sub">· {duration(h.durationMs)} </span>}
                 <code>{h.report.revision?.slice(0, 8)}</code>
               </summary>
               <p>{h.report.summary}</p>

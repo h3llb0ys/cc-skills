@@ -1,8 +1,13 @@
+import { reviewOrder } from "./legacy-review";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   begin,
+  runRecipe,
+  afterStage,
+  precedingApproval,
   catalog,
   canAssist,
   nextStops,
@@ -17,7 +22,6 @@ import {
   isActive,
   isDocument,
   repeatable,
-  reviewOrder,
   thread,
   settle,
   sourceSpec,
@@ -32,6 +36,9 @@ import {
 import {
   op,
   peer,
+  isImplementation,
+  isReport,
+  implementation,
   taskStep,
   hasTask,
   expand,
@@ -47,6 +54,7 @@ import { prompt } from "./prompts";
 
 import { boardTag, workspaceRpc } from "./contract";
 import { runStore } from "./run-store";
+export const hiddenKey = (thread: string) => "hidden-group:" + thread;
 const PROFILE = "profile";
 const FAILED_TURN = "Ошибка выполнения хода.";
 type AssignmentFiles = Pick<NonNullable<Run["pending"]>, "document" | "skillFile" | "implementationSpec">;
@@ -61,7 +69,8 @@ export function runner(bb: BbPluginApi) {
   const { threads } = bb.sdk;
   const { runs, serial, persist } = runStore(bb);
   async function profile() {
-    const cfg = upgradeSettings(settingsSchema.parse((await kv.get(PROFILE)) ?? {}));
+    const stored = await kv.get<SettingsData & { format?: number }>(PROFILE);
+    const cfg = upgradeSettings(settingsSchema.parse(stored ?? {}), stored?.format !== 2);
     // Before 1.17 a customized MR Cycle could include the flat Task Pipeline.
     // Only migrate stored profiles. Newly introduced cycles still fail on save.
     if (cfg.overrides?.cycle && !cfg.overrides.task && dependents(catalog(cfg), "task").has("cycle"))
@@ -120,9 +129,10 @@ export function runner(bb: BbPluginApi) {
   }
 
   async function assignmentFiles(r: Run, environmentId?: string | null): Promise<AssignmentFiles> {
-    if (op(r.step) === "0" && taskStep(r.step, r.profile.mode)) {
+    const approval = precedingApproval(r);
+    if (approval || (isImplementation(r.step) && taskStep(r.step, r.profile.mode))) {
       if (!r.plan || !r.approval) throw Error("Сначала согласуйте план этой задачи.");
-      return { implementationSpec: sourceSpec(r) };
+      return { implementationSpec: sourceSpec(r, approval) };
     }
     if (!isDocument(r.step)) return {};
     const document: AssignmentFiles["document"] =
@@ -147,7 +157,7 @@ export function runner(bb: BbPluginApi) {
     const review = r.kind === "review";
     const role = review
       ? "reviewer"
-      : op(r.step) === "accept" || (r.kind === "work" && getStage(r)?.role === "coordinator")
+      : (!r.recipe && op(r.step) === "accept") || (r.kind === "work" && getStage(r)?.role === "coordinator")
         ? "coordinator"
         : "author";
     const config: Role = withRole(r.profile[role], r.nextRole);
@@ -178,21 +188,20 @@ export function runner(bb: BbPluginApi) {
       }
     }
     if (target && role === "author" && r.request.worktree) await verifyCheckout(r, target.environmentId);
-    const files = await assignmentFiles(r, target?.environmentId);
+    const parentThreadId = review ? r.author! : r.coordinator;
+    const environmentId = actor ? undefined : (await participant(parentThreadId, r.project)).environmentId;
+    if (!actor && !environmentId) throw Error("Нет рабочего окружения для дочернего треда.");
+    const files = await assignmentFiles(r, target?.environmentId ?? environmentId);
     if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor });
       // Older SDK versions returned only { ok: true }.
       if (!reset.ok || ("progress" in reset && reset.progress !== "complete"))
         throw Error("Очистка контекста ещё не завершена. Проверьте тред перед продолжением.");
     }
-    const parentThreadId = review ? r.author! : r.coordinator;
-    const environmentId = actor ? undefined : (await participant(parentThreadId, r.project)).environmentId;
-    if (!actor && !environmentId) throw Error("Нет рабочего окружения для дочернего треда.");
-
     // Record the assignment before delivery. BB may start the turn but lose the acknowledgement.
     if (review && actor) await kv.set("review-task:" + actor, r.id);
     const token = randomUUID();
-    r.pending = { token, actor, ...files };
+    r.pending = { token, actor, startedAt: Date.now(), ...files };
     if (op(r.step) === "setup" && r.profile.companion) r.pending.registerWork = true;
     r.nextRole = undefined;
     await persist(r);
@@ -257,7 +266,7 @@ export function runner(bb: BbPluginApi) {
   }
 
   async function notify(r: Run, message: string) {
-    if (r.author === r.coordinator || op(r.step) === "accept" || !r.author) return;
+    if (r.author === r.coordinator || (!r.recipe && op(r.step) === "accept") || !r.author) return;
     try {
       await sendToCoordinator(
         r,
@@ -335,7 +344,8 @@ export function runner(bb: BbPluginApi) {
         (x) => x.requestOwner === coordinator && x.request.requestId === request.requestId,
       );
       if (previous) {
-        if (previous.request.key !== request.key || previous.request.modeId !== request.modeId)
+        const fields = ["key", "modeId", "mode", "stop", "startAt", "endAt"] as const;
+        if (fields.some((key) => previous.request[key] !== request[key]))
           throw Error("Идентификатор запроса уже занят.");
         return previous;
       }
@@ -358,6 +368,24 @@ export function runner(bb: BbPluginApi) {
     if (ctx.archivedAt || ctx.deletedAt || active().some((x) => x.reviewer === coordinator))
       throw Error("Тред координатора недоступен.");
     const r = begin(randomUUID(), ctx.projectId, coordinator, request, await profile());
+    if (
+      r.direct &&
+      request.companion === undefined &&
+      !r.profile.companion &&
+      r.recipe?.stages.some((s) => op(s.id) === "setup")
+    ) {
+      const lookup = (method: string) =>
+        bb.sdk.plugins.callRpc({
+          pluginId: "companion",
+          method,
+          input: null,
+          outputSchema: z.object({ project: z.string(), root: z.string().startsWith("/").max(512) }),
+        });
+      const work = await lookup("tasks_context")
+        .catch(() => lookup("tasks_get")) // Companion before 1.13
+        .catch(() => undefined);
+      if (work?.project === r.project) r.profile.companion = work.root;
+    }
     if (origin && "threadId" in origin && origin.threadId !== coordinator && origin.threadId !== r.author)
       throw Error("Выбранный тред не участвует в запуске");
     if (origin) r.boardOrigin = origin;
@@ -457,7 +485,7 @@ export function runner(bb: BbPluginApi) {
     r.answers.push("Продолжение · " + stopLabels[stop] + " — " + value);
     r.profile.stop = stop;
     unpause(r);
-    move(r, from === "research" ? "spec" : from === "spec" ? "plan" : "0");
+    afterStage(r, from === "plan" ? "approval" : from);
   }
 
   // Send once, even when BB loses the acknowledgement. Only the coordinator can decide to retry a turn.
@@ -492,17 +520,24 @@ export function runner(bb: BbPluginApi) {
       throw Error("Укажите пройденный этап и основание возврата, дождитесь конца хода.");
     checkAvailable(r);
     const ids = routeIds(r);
+    const index = ids.indexOf(step);
     r.needsRepeat = false;
     r.answers.push("Повтор " + step + " — " + value);
     r.afterAnswer = undefined;
-    if (!["9", "verify", "accept"].includes(op(step))) r.revision = undefined;
-    const approved = r.plans?.[step];
-    if (approved) {
-      r.plan = approved.plan;
-      r.approval = approved.approval;
+    if (!isReport(step)) r.revision = undefined;
+    // A custom first step has no task prefix. Resolve its enclosing approval in the frozen route.
+    const boundary = ids
+      .slice(0, index + 1)
+      .reverse()
+      .find((id) => op(id) === "approval" || isDocument(id) || ["research", "setup"].includes(op(id)));
+    if (boundary && op(boundary) === "approval") {
+      const saved = r.plans?.[peer(boundary, implementation)];
+      if (saved) Object.assign(r, saved);
+      else if (ids.slice(index).some((id) => op(id) === "plan" && r.history.some((h) => h.step === id)))
+        throw Error("Для этого этапа не сохранено согласование. Повторите подготовку плана.");
     }
-    r.breakpoints = r.breakpoints?.filter((id) => ids.indexOf(id) > ids.indexOf(step));
-    if (step === "0" && r.profile.mode === "cycle") {
+    r.breakpoints = r.breakpoints?.filter((id) => ids.indexOf(id) > index);
+    if (isImplementation(step) && !taskStep(step, r.profile.mode)) {
       r.workspace = undefined;
       r.baseline = r.request.baseline;
     }
@@ -558,6 +593,7 @@ export function runner(bb: BbPluginApi) {
       throw Error("Действие доступно координатору.");
     const { value, action } = input;
     if (action === "assist") return assist(r);
+    const reopening = r.step === "done";
     if (action !== "override") r.assistance = undefined;
     if (action === "edit") editRun(r, input);
     if (action === "continue") extend(r, input);
@@ -576,14 +612,14 @@ export function runner(bb: BbPluginApi) {
       if (r.issue || op(r.step) !== "approval" || !value || !r.revision || input.revision !== r.revision)
         throw Error("Нужны текущая редакция плана и явное решение пользователя.");
       r.approval = value;
-      move(r, peer(r.step, "0"));
+      afterStage(r, r.step);
     }
     if (action === "answer") {
       if (!r.issue || !value) throw Error("Нет открытого вопроса или ответа.");
       r.answers.push(r.issue.question + " → " + value);
       if (r.pending) r.pending.answered = r.issue.question;
       r.issue = undefined;
-      if (op(r.step) === "approval" && r.approval) move(r, peer(r.step, "0"));
+      if (op(r.step) === "approval" && r.approval) afterStage(r, r.step);
       if (r.afterAnswer) {
         if (r.afterAnswer === "finish") move(r, "done");
         r.afterAnswer = undefined;
@@ -592,6 +628,7 @@ export function runner(bb: BbPluginApi) {
       }
     }
     if (action === "repeat") repeat(r, input);
+    if (action === "reviewer" && r.direct) throw Error("Ревью задаётся в промпте автора.");
     if (action === "author" || action === "reviewer" || action === "transfer") {
       await assign(r, action, value);
     }
@@ -600,6 +637,7 @@ export function runner(bb: BbPluginApi) {
       if (input.forRole) r.profile[input.forRole] = withRole(r.profile[input.forRole], input.role);
       else r.nextRole = input.role;
     }
+    if (reopening && isActive(r)) await kv.delete(hiddenKey(r.coordinator));
     await persist(r);
     if (action === "transfer" && !r.paused)
       await notify(
@@ -618,7 +656,7 @@ export function runner(bb: BbPluginApi) {
         const r = rows.find((x) => x.id === id);
         if (!r) throw Error("Запуск не найден.");
         return jsonData({
-          recipe: r.recipe ?? builtIn(r.profile.mode, r.profile.refresh),
+          recipe: runRecipe(r),
           updated: r.updated,
         });
       }),
@@ -649,7 +687,7 @@ export function runner(bb: BbPluginApi) {
         cfg = jsonData({ ...cfg, version: (current.version ?? 0) + 1 });
         if (Buffer.byteLength(JSON.stringify(cfg)) > 220000)
           throw Error("Слишком большой список режимов. Сократите промпты или сошлитесь на скил.");
-        await kv.set(PROFILE, cfg);
+        await kv.set(PROFILE, { ...cfg, format: 2 });
         bb.rpc.experimental_invalidate([boardTag]);
         return cfg;
       }),

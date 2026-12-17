@@ -7,11 +7,12 @@ import {
   configuredMode,
   listModes,
   stageProgress,
+  runRecipe,
   reportSchema,
   isActive,
   type Run,
 } from "./pipeline";
-import { op, builtIn, stepLabel } from "./routes";
+import { op, stepLabel } from "./routes";
 import type { Runner } from "./runner";
 import type { CycleStore } from "./store";
 
@@ -25,20 +26,40 @@ const extra = [
 ].map(([name, args, summary]) => ({ name, usage: `bb mr-cycle ${name} ${args}`.trim(), summary }));
 export const commands = [...COMMANDS, ...extra];
 
-function summary({ request, profile, answers, plan, plans, history, pending, ...state }: Run, detail = false) {
+function summary(
+  { request, profile, answers, plan, plans, history, pending, ...state }: Run,
+  detail = false,
+) {
   const registration = detail && [...history].reverse().find((h) => op(h.step) === "setup")?.report;
   return {
     ...state,
     key: request.key,
     stop: profile.stop,
+    endAt: request.endAt,
     label: stepLabel(state, state.step),
-    recipe: detail ? (state.recipe ?? builtIn(profile.mode, profile.refresh)) : undefined,
+    recipe: detail ? runRecipe({ recipe: state.recipe, direct: state.direct, profile }) : undefined,
     modeId: state.recipe?.id ?? profile.mode,
-    position: stageProgress({ ...state, profile })?.position,
+    position: stageProgress({ ...state, profile, request })?.position,
+    startedStepAt: pending?.startedAt,
+    elapsedMs:
+      state.startedAt === undefined
+        ? undefined
+        : Math.max(0, (state.finishedAt ?? Date.now()) - state.startedAt),
     awaiting: pending?.actor,
     submitted: !!pending?.report,
     ...(registration && { workCommit: registration.workCommit, workSkip: registration.workSkip }),
-    ...(detail ? { request, profile, answers, plan, last: history.slice(-3) } : {}),
+    ...(detail
+      ? {
+          request,
+          profile,
+          answers,
+          plan,
+          last: history.slice(-3),
+          timings: history
+            .filter((h) => h.durationMs !== undefined)
+            .map(({ step, kind, round, durationMs }) => ({ step, kind, round, durationMs })),
+        }
+      : {}),
   };
 }
 const json = (data: unknown) => ({ exitCode: 0, stdout: JSON.stringify(data) });

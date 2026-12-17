@@ -24,8 +24,9 @@ export function useLaunchContext(
   target: string,
   title: string,
   resetOverrides: () => void,
+  initial?: Inputs,
 ) {
-  const [draft, setDraft] = useState<Inputs>({});
+  const [draft, setDraft] = useState<Inputs>(initial ?? {});
   const [reuse, setReuse] = useState<string | false>();
   const id = threadId ?? "";
   const authorId = target === "new" ? "" : target;

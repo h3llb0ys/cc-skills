@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { jsonData, runSchema, type Run } from "./pipeline";
+import { isActive, jsonData, runSchema, type Run } from "./pipeline";
 import { boardTag, historyTag } from "./contract";
 
 export function runStore(bb: BbPluginApi) {
@@ -44,7 +44,10 @@ export function runStore(bb: BbPluginApi) {
     return next;
   }
   async function persist(r: Run) {
-    r.updated = Math.max(Date.now(), r.updated + 1);
+    const now = Date.now();
+    r.updated = Math.max(now, r.updated + 1);
+    if (isActive(r)) delete r.finishedAt;
+    else if (r.startedAt !== undefined) r.finishedAt ??= now;
     // Keep old receipts immutable. Only switch the manifest after the page is durable.
     const archive = pages.get(r.id) ?? { count: 0, keys: [] };
     const row = jsonData({
