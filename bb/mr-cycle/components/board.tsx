@@ -2,6 +2,8 @@ import { useState } from "react";
 import { experimental_useRpcQuery, experimental_useSidebarThreads, useRpc } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import {
+  catalog,
+  otherModes,
   configuredMode,
   jsonData,
   launchSchema,
@@ -18,7 +20,7 @@ import type { EditorProps, BoardTools } from "../../shared-ui/tasks/board-tools"
 import { ThreadForm } from "./thread-form";
 import { TaskCard } from "./task-card";
 import { RouteEditor } from "./route-editor";
-import { type Recipe, validateRoute } from "../routes";
+import { op, hasTask, expand, type Recipe, type Template, validateRoute } from "../routes";
 import { useLaunchContext } from "./launch-context";
 import { Stop, Model } from "./settings";
 
@@ -30,7 +32,7 @@ export function Launch({
   work,
   done,
   cancel,
-}: Omit<EditorProps, "register"> & { profile: SettingsData; preset?: Recipe }) {
+}: Omit<EditorProps, "register"> & { profile: SettingsData; preset?: Template }) {
   const { threads } = experimental_useSidebarThreads();
   const rpc = useRpc<typeof rpcContract>();
   const [thread, setThread] = useState(threadId ?? "");
@@ -41,7 +43,7 @@ export function Launch({
   const [notes, note] = useState("");
   const [points, stops] = useState<string[]>([]);
   const [models, setModels] = useState<Partial<Record<"author" | "reviewer" | "coordinator", Role>>>({});
-  const base = preset ?? configuredMode(profile, mode);
+  const base = preset ? expand(preset, catalog(profile)) : configuredMode(profile, mode);
 
   const [stop, setStop] = useState(profile.stop);
   const stages = (route ?? base).stages;
@@ -54,7 +56,8 @@ export function Launch({
   const parent = available.find(
     (t) => t.id === selected?.parentThreadId && t.projectId === selected.projectId,
   );
-  const authorId = mode === "cycle" || role !== false ? thread : author;
+  const task = hasTask(base);
+  const authorId = !task || role !== false ? thread : author;
   const context = useLaunchContext(
     { row, work, threadId: thread },
     selected?.projectId,
@@ -62,7 +65,7 @@ export function Launch({
     selected?.displayTitle ?? "",
     resetOverrides,
   );
-  const asAuthor = mode === "task" && (role ?? !!(parent || context.tree));
+  const asAuthor = task && (role ?? !!(parent || context.tree));
   const companion = context.field(
     "companion",
     context.task && work ? work.root : row ? "" : profile.companion,
@@ -114,10 +117,10 @@ export function Launch({
             scope: field("scope") || undefined,
             decisions: field("decisions") || undefined,
             baseline: field("baseline") || undefined,
-            companion: mode === "task" ? companion.value.trim() : undefined,
+            companion: task ? companion.value.trim() : undefined,
             worktree: context.checked ? context.tree : undefined,
             stop,
-            authorThread: mode === "task" && asAuthor ? thread : field("author") || undefined,
+            authorThread: task && asAuthor ? thread : field("author") || undefined,
             reviewerThread: field("reviewer") || undefined,
           });
           const origin =
@@ -126,7 +129,7 @@ export function Launch({
               : row?.pin?.threadId === thread
                 ? { threadId: thread }
                 : undefined;
-          const coordinator = mode === "task" && asAuthor ? field("coordinator") : thread;
+          const coordinator = task && asAuthor ? field("coordinator") : thread;
           const run = await rpc.call("launch", {
             coordinator,
             request: jsonData(request),
@@ -154,7 +157,7 @@ export function Launch({
       </div>
       <div className="pc-flex pc-fields">
         <label>
-          {mode === "task" && !asAuthor ? "Координатор" : "Тред автора"}
+          {task && !asAuthor ? "Координатор" : "Тред автора"}
           <select
             name="thread"
             required
@@ -225,7 +228,7 @@ export function Launch({
         Цель
         <input required {...context.field("goal", context.goal)} placeholder="Цель и ожидаемый результат" />
       </label>
-      {mode === "task" && (
+      {task && (
         <label>
           Критерии приёмки
           <textarea
@@ -235,7 +238,7 @@ export function Launch({
           />
         </label>
       )}
-      {mode === "task" && (
+      {task && (
         <div className="pc-stack">
           <label>
             Роль текущего треда
@@ -303,7 +306,7 @@ export function Launch({
         <summary>Дополнительные параметры</summary>
         <div className="pc-stack">
           <div className="pc-flex pc-fields">
-            {mode === "task" && !asAuthor && (
+            {task && !asAuthor && (
               <label>
                 Автор
                 <select
@@ -330,10 +333,8 @@ export function Launch({
               </label>
             )}
           </div>
-          {queuedReview && (
-            <p className="pc-sub">Для документов и этапов с исполнителем «Ревьюер».</p>
-          )}
-          {mode === "cycle" && (
+          {queuedReview && <p className="pc-sub">Для документов и этапов с исполнителем «Ревьюер».</p>}
+          {!task && (
             <textarea
               {...context.field("criteria", context.criteria)}
               placeholder="Критерии приёмки, по одному на строку"
@@ -344,7 +345,7 @@ export function Launch({
             placeholder="План, спецификация и другие источники, по одному на строку"
           />
           <input {...context.field("baseline", context.baseline)} placeholder="Базовая ветка / SHA" />
-          {mode === "task" && (
+          {task && (
             <input
               aria-label="Корень Companion"
               {...companion}
@@ -355,16 +356,16 @@ export function Launch({
           <textarea {...context.field("scope")} placeholder="Область работ, разрешения и запреты" />
         </div>
       </details>
-      {mode === "task" && companion.value.trim() && (
+      {task && companion.value.trim() && (
         <p className="pc-sub">
           При старте автор сохранит реестр и документы задачи локальным коммитом в main Companion. Чтобы
           отключить Companion для этого запуска, очистите путь в дополнительных параметрах.
         </p>
       )}
       <p className="pc-sub">
-        {base.base === "custom"
+        {!task && base.base === "custom"
           ? "Выполняются только поручения этого режима."
-          : mode === "cycle"
+          : !task
             ? "Запуск по согласованному плану."
             : "План требует отдельного согласования."}{" "}
         При совпадении ключа откроется текущая задача.
@@ -372,9 +373,7 @@ export function Launch({
       {error && <div role="alert">{error}</div>}
       <div className="pc-flex">
         <button disabled={busy || context.loading} className="pc-primary">
-          {mode === "task" && !asAuthor && author === "new"
-            ? "Создать автора и запустить"
-            : "Запустить или открыть"}
+          {task && !asAuthor && author === "new" ? "Создать автора и запустить" : "Запустить или открыть"}
         </button>
         <button type="button" onClick={cancel}>
           Отмена
@@ -389,7 +388,8 @@ function Editor(props: EditorProps & { profile?: SettingsData }) {
   const [choice, setMode] = useState<string>();
   const mode =
     choice ?? props.mode ?? (threadId ? (profile?.defaultId ?? profile?.mode ?? "task") : "thread");
-  const preset = profile?.presets?.find((x) => x.id === mode);
+  const presets = profile ? otherModes(profile) : [];
+  const preset = presets.find((x) => x.id === mode);
   return (
     <div className="pc pc-stack">
       <div className="cb-modes tp-modes">
@@ -404,12 +404,12 @@ function Editor(props: EditorProps & { profile?: SettingsData }) {
         <button aria-pressed={mode === "cycle"} onClick={() => setMode("cycle")}>
           MR Cycle
         </button>
-        {!!profile?.presets?.length && (
+        {!!presets.length && (
           <select aria-label="Свой режим" value={preset?.id ?? ""} onChange={(e) => setMode(e.target.value)}>
             <option value="" disabled>
-              Мои режимы…
+              Другие режимы…
             </option>
-            {profile.presets.map((m) => (
+            {presets.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.name}
               </option>
@@ -444,7 +444,8 @@ export function useFeed() {
   const query = experimental_useRpcQuery({ ...config, method: "runs" });
   const pins = experimental_useRpcQuery({ ...config, method: "pins" });
   return {
-    runs: (query.data ?? []).map((r) => ({ ...r, continuable: !!nextStops(r).length })),
+    cards: query.data ?? [],
+    runs: (query.data ?? []).map((r) => ({ ...r, step: op(r.step), continuable: !!nextStops(r).length })),
     pins: pins.data ?? [],
     error: (query.error || pins.error)?.message,
     refresh: () => Promise.all([query.refetch(), pins.refetch()]),
@@ -460,7 +461,7 @@ export function Board({ subPath }: { subPath: string }) {
   const feed = useFeed();
   const profile = experimental_useRpcQuery({ contract: rpcContract, input: null, method: "profile" });
   const [drafts] = useState(() => new Map<string, string>());
-  const { runs } = feed;
+  const runs = feed.cards;
   const completed = runs.filter((r) => !isActive(r));
   const queue = runs.filter((r) => isActive(r) && r.kind === "review").sort(reviewOrder);
   let waiting = 0;

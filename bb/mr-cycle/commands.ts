@@ -4,14 +4,14 @@ import { COMMANDS, runCli } from "./cli";
 import {
   commandSchema,
   launchSchema,
-  catalog,
+  configuredMode,
   listModes,
   stageProgress,
   reportSchema,
   isActive,
   type Run,
 } from "./pipeline";
-import { builtIn, stepLabel } from "./routes";
+import { op, builtIn, stepLabel } from "./routes";
 import type { Runner } from "./runner";
 import type { CycleStore } from "./store";
 
@@ -25,8 +25,8 @@ const extra = [
 ].map(([name, args, summary]) => ({ name, usage: `bb mr-cycle ${name} ${args}`.trim(), summary }));
 export const commands = [...COMMANDS, ...extra];
 
-function summary({ request, profile, answers, plan, history, pending, ...state }: Run, detail = false) {
-  const registration = detail && [...history].reverse().find((h) => h.step === "setup")?.report;
+function summary({ request, profile, answers, plan, plans, history, pending, ...state }: Run, detail = false) {
+  const registration = detail && [...history].reverse().find((h) => op(h.step) === "setup")?.report;
   return {
     ...state,
     key: request.key,
@@ -54,11 +54,7 @@ export async function execute(
   try {
     if (cmd === "modes") {
       const cfg = await engine.profile();
-      if (value) {
-        const entry = catalog(cfg).find((m) => m.id === value || m.name === value);
-        if (!entry) throw Error("Режим не найден.");
-        return json(entry);
-      }
+      if (value) return json(configuredMode(cfg, value));
       return json(listModes(cfg));
     }
     if (cmd === "profile") return json(await engine.profile());

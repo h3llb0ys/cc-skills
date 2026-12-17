@@ -1,3 +1,4 @@
+import { op } from "./routes";
 import { boardPanel } from "../shared-ui/tasks/board-tools";
 import {
   definePluginApp,
@@ -102,6 +103,7 @@ function useRowCycles({ threads }: ExperimentalThreadRowMetadataDataInput) {
 
 function badge({ paused, step, kind, position }: RowStatus) {
   if (step === "done") return "✓";
+  step = op(step);
   if (paused) return "Пауза";
   if (kind === "review") return "Ревью";
   return /^(?:\d|x-)/.test(step) && position ? position : names[step];

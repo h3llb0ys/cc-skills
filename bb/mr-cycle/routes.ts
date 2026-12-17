@@ -59,7 +59,8 @@ export const tasks: Partial<Record<Step, string>> = {
   "4": "Проверь интеграционные сценарии. Для нового теста укажи пропускаемую нижним уровнем регрессию. Проверь реальный запуск и выборку CI.",
   "5": "Заново проверь весь diff и исправь подтверждённые замечания.",
   "6": "Проведи до трёх раундов независимого ревью всего diff в отдельном сабтреде. Для каждого раунда передай актуальную редакцию и критерии без подсказки вывода. Проверь замечания, исправь подтверждённые и повтори затронутые проверки. Если существенных замечаний нет, закончи раньше. В отчёте укажи число проходов, исправления и что осталось непроверенным.",
-  "7.1": "Проверь пирамиду тестирования снизу. Добавь недостающие проверки ошибок, граничных условий и веток на самом дешёвом подходящем уровне.",
+  "7.1":
+    "Проверь пирамиду тестирования снизу. Добавь недостающие проверки ошибок, граничных условий и веток на самом дешёвом подходящем уровне.",
   "7.2":
     "Пирамида сверху. Проверь каждый дорогой сценарий, убери дубли и сохрани отдельные риски на правильном уровне.",
   "7.3":
@@ -75,7 +76,17 @@ export const tasks: Partial<Record<Step, string>> = {
 // Built-in ids also identify contracts (document hashes, approvals and final evidence).
 // User steps have independent ids, even when titles or instructions are identical.
 export const customId = z.string().regex(/^x-[a-zA-Z0-9_-]{1,64}$/);
-export const stageId = z.union([z.enum(steps), customId]);
+// Each occurrence has its own IDs, even when the same built-in is linked twice.
+export const op = (id: string) => id.slice(id.indexOf(":") + 1);
+export const peer = (id: string, step: string) => id.slice(0, id.indexOf(":") + 1) + step;
+export const taskStep = (id: string, mode: string) =>
+  id.includes(":") ? id.startsWith("t") : mode === "task";
+export const hasTask = (recipe: Recipe) => recipe.stages.some((s) => op(s.id) === "setup");
+const nested = z
+  .string()
+  .regex(/^[tc]\d{1,4}:[a-z0-9.]+$/)
+  .refine((id) => steps.includes(op(id)));
+export const stageId = z.union([z.enum(steps), customId, nested]);
 export const performers = { author: "Автор", reviewer: "Ревьюер", coordinator: "Координатор" };
 // Leave room for the review instruction added to existing 8,000-character prompts.
 export const promptLimit = 8400;
@@ -86,27 +97,120 @@ export const stageSchema = z
     role: z.enum(["author", "reviewer", "coordinator"]),
     prompt: z.string().trim().min(1).max(promptLimit),
     refresh: z.boolean(),
+    trail: z.string().max(7000).optional(),
     // Only persisted pre-1.14 routes carry a counter.
     rounds: z.number().int().min(1).max(3).optional(),
   })
   .strict();
 export type Stage = z.infer<typeof stageSchema>;
+export const builtins = ["cycle", "task", "pyramid"] as const;
+type Builtin = (typeof builtins)[number];
+export const isBuiltin = (id: string): id is Builtin => builtins.some((key) => key === id);
+export const cycleSlot = "x-main-cycle";
+const pyramidSlot = "x-main-pyramid";
 export const recipeSchema = z
   .object({
-    id: z.union([customId, z.enum(["task", "cycle"])]),
+    id: z.union([customId, z.enum(builtins)]),
     name: z.string().trim().min(1).max(80),
     base: z.enum(["task", "cycle", "custom"]),
     stages: z.array(stageSchema).min(1).max(60),
   })
   .strict();
 export type Recipe = z.infer<typeof recipeSchema>;
+// Links live only in settings. Every running recipe contains executable stages.
+const link = z
+  .object({ id: customId, include: recipeSchema.shape.id, extra: z.string().trim().max(4000).optional() })
+  .strict();
+export const templateSchema = recipeSchema.extend({
+  stages: z
+    .array(z.union([link, stageSchema]))
+    .min(1)
+    .max(60),
+});
+export type Template = z.infer<typeof templateSchema>;
+export type Item = Template["stages"][number];
+
+// A mode cannot include itself or any mode that already uses it.
+export function dependents(modes: Template[], id: string) {
+  const blocked = new Set([id]);
+  let size;
+  do {
+    size = blocked.size;
+    for (const m of modes)
+      if (m.stages.some((s) => "include" in s && blocked.has(s.include))) blocked.add(m.id);
+  } while (size !== blocked.size);
+  return blocked;
+}
+
+export function expand(mode: Template, modes: Template[]): Recipe {
+  const stages: Stage[] = [];
+  const used = new Set(mode.stages.map((s) => s.id));
+  if (used.size !== mode.stages.length) throw Error("Повторяется идентификатор этапа.");
+  const path = new Set([mode.id]);
+  let serial = 0;
+  function visit(target: Template, extra: string[], trail: string[], scope?: string) {
+    const scopes = new Map<string, string>();
+    if (scope !== undefined) scopes.set("", scope);
+    for (const [index, s] of target.stages.entries()) {
+      const crumb = target.name + " " + (index + 1) + "/" + target.stages.length;
+      if ("include" in s) {
+        const child = modes.find((m) => m.id === s.include);
+        if (!child) throw Error(`В «${mode.name}» есть ссылка на удалённый режим.`);
+        if (path.has(child.id)) throw Error(`Циклическая ссылка на «${child.name}» в «${mode.name}».`);
+        path.add(child.id);
+        // The primary cycle owns this task's approved implementation step. Extra
+        // occurrences have their own IDs and never replace that approval boundary.
+        const primary =
+          (s.id === cycleSlot && target.base === "task" && child.base === "cycle") ||
+          (s.id === pyramidSlot && target.base === "cycle" && child.id === "pyramid");
+        visit(
+          child,
+          s.extra?.trim() ? [...extra, s.extra.trim()] : extra,
+          [...trail, crumb],
+          primary ? scopes.get("") : undefined,
+        );
+        path.delete(child.id);
+        continue;
+      }
+      if (stages.length >= 60) throw Error(`В «${mode.name}» больше 60 этапов с учётом сценариев.`);
+      if (target === mode) {
+        stages.push(s);
+        continue;
+      }
+      let id: string;
+      if (isCustom(s.id) || (target.base === "custom" && s.id.startsWith("7.") && scope === undefined)) {
+        do id = "x-included-" + ++serial;
+        while (used.has(id));
+      } else {
+        const key = peer(s.id, "");
+        if (!scopes.has(key)) {
+          const prefix = taskStep(s.id, target.base) ? "t" : "c";
+          let scope: string;
+          do scope = prefix + ++serial + ":";
+          while (used.has(scope + "0"));
+          scopes.set(key, scope);
+        }
+        id = scopes.get(key)! + op(s.id);
+      }
+      const prompt = extra.length
+        ? s.prompt + "\n\nДополнительные инструкции\n" + extra.join("\n")
+        : s.prompt;
+      if (prompt.length > promptLimit)
+        throw Error(`Сократите инструкции для «${s.title}» до ${promptLimit} символов вместе с промптом.`);
+      stages.push({ ...s, id, prompt, trail: [...trail, crumb].join(" › ") });
+    }
+  }
+  visit(mode, [], [], "");
+  return { ...mode, stages };
+}
+
 type Routed = {
   recipe?: { base: Recipe["base"]; stages: Pick<Stage, "id" | "title">[] };
   profile: { mode: "task" | "cycle" };
 };
 const builtinRole = (id: string) => (id === "accept" || id === "approval" ? "coordinator" : "author");
 export const isCustom = (id: string) => id.startsWith("x-");
-export const isFixed = (id: string) => !isCustom(id) && !/^([1-6]|7\.[123]|8)$/.test(id);
+export const isFixed = (id: string) => !isCustom(id) && !/^([1-6]|7\.[123]|8)$/.test(op(id));
 export function routeIds(r: Routed) {
   if (r.recipe && (r.recipe.base === "custom" || r.recipe.base === r.profile.mode))
     return r.recipe.stages.map((s) => s.id);
@@ -130,7 +234,7 @@ export function canSkip(r: { step: string; kind: string; recipe?: Recipe }) {
     r.kind === "work" &&
     !!stage &&
     !isFixed(stage.id) &&
-    (isCustom(stage.id) || stage.prompt !== (stage.role === "reviewer" ? oldReviewTask : tasks[stage.id]))
+    (isCustom(stage.id) || stage.prompt !== (stage.role === "reviewer" ? oldReviewTask : tasks[op(stage.id)]))
   );
 }
 const oldReviewTask =
@@ -146,30 +250,95 @@ export function promptStage(stage: Stage): Stage {
       : `Поручи независимому ревьюеру в сабтреде проверку. Количество раундов — ${rounds ?? "2, после правок во втором ещё 1"}. После каждого раунда разбери замечания, исправь подтверждённые и перепроверь изменения. Задание ревьюеру:\n${stage.prompt}`;
   return { ...rest, role: "author", prompt };
 }
+function builtinStage(id: string, refresh: Refresh[]): Stage {
+  return {
+    id,
+    title: names[id],
+    role: builtinRole(id),
+    prompt: id === "approval" ? "Дождаться согласования проверенной редакции плана." : tasks[id]!,
+    refresh: refresh.includes(refreshByStep[id]),
+  };
+}
+
+// Flat fallback for tasks persisted before the plugin stored a recipe per run.
 export function builtIn(mode: "task" | "cycle", refresh: Refresh[]): Recipe {
   return {
     id: mode,
     base: mode,
     name: mode === "task" ? "Task Pipeline" : "MR Cycle",
-    stages: routeIds({ profile: { mode } }).map((id) => ({
-      id,
-      title: names[id],
-      role: builtinRole(id),
-      prompt: id === "approval" ? "Дождаться согласования проверенной редакции плана." : tasks[id]!,
-      refresh: refresh.includes(refreshByStep[id]),
-    })),
+    stages: routeIds({ profile: { mode } }).map((id) => builtinStage(id, refresh)),
   };
 }
 
-export function validateRoute(recipe: Recipe) {
+export function builtinTemplate(id: Builtin, refresh: Refresh[]): Template {
+  const section = (from: string, to: string) =>
+    steps.slice(steps.indexOf(from), steps.indexOf(to) + 1).map((step) => builtinStage(step, refresh));
+  switch (id) {
+    case "task":
+      return {
+        id,
+        base: id,
+        name: "Task Pipeline",
+        stages: [
+          ...section("setup", "approval"),
+          { id: cycleSlot, include: "cycle" },
+          ...section("verify", "accept"),
+        ],
+      };
+    case "cycle":
+      return {
+        id,
+        base: id,
+        name: "MR Cycle",
+        stages: [...section("0", "6"), { id: pyramidSlot, include: "pyramid" }, ...section("8", "9")],
+      };
+    case "pyramid":
+      return {
+        id,
+        base: "custom",
+        name: "Пирамида тестирования",
+        stages: section("7.1", "7.3"),
+      };
+  }
+}
+
+export function validateRoute(recipe: Recipe): void {
   const { stages, base } = recipe;
   const ids = stages.map((s) => s.id);
+  // Validate each included built-in as a complete route. Never permit interleaved approvals.
+  if (ids.some((id) => id.includes(":"))) {
+    const outer: Stage[] = [];
+    for (let i = 0; i < stages.length; i++) {
+      const s = stages[i];
+      if (!s.id.includes(":")) {
+        outer.push(s);
+        continue;
+      }
+      const type = taskStep(s.id, base) ? "task" : "cycle";
+      const end = ids.indexOf(peer(s.id, type === "task" ? "accept" : "9"), i);
+      if (end < i || op(s.id) !== (type === "task" ? "setup" : "0"))
+        throw Error("Сохраните границы вложенного сценария.");
+      const inner = stages.slice(i, end + 1).map((t) => {
+        if (!isCustom(t.id) && !t.id.includes(":")) throw Error("Нарушены границы вложенного сценария.");
+        return peer(t.id, "") === peer(s.id, "") ? { ...t, id: op(t.id) } : t;
+      });
+      validateRoute({ ...recipe, base: type, stages: inner });
+      let placeholder = "x-block-" + i;
+      while (ids.includes(placeholder)) placeholder += "-";
+      outer.push({ ...s, id: placeholder });
+      i = end;
+    }
+    if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
+    return validateRoute({ ...recipe, stages: outer });
+  }
   if (new Set(ids).size !== ids.length) throw Error("Повторяется идентификатор этапа.");
   for (const s of stages) {
     const legacy = s.id === "6" && s.role === "reviewer";
     if (
       !isCustom(s.id) &&
-      (base === "custom" || s.id === "done" || (!legacy && s.role !== builtinRole(s.id)))
+      ((base === "custom" && !s.id.startsWith("7.")) ||
+        s.id === "done" ||
+        (!legacy && s.role !== builtinRole(s.id)))
     )
       throw Error("Для встроенного этапа сохраните исходную роль.");
     if (s.role !== "reviewer" && s.rounds) throw Error("Раунды задаются только для ревьюера.");
@@ -177,10 +346,12 @@ export function validateRoute(recipe: Recipe) {
   if (base === "custom") return;
   const original = routeIds({ profile: { mode: base } });
   const prefix = original.slice(0, original.indexOf("0") + 1);
-  const suffix = original.slice(original.indexOf("9"));
+  const suffix = original.slice(original.indexOf(base === "task" ? "verify" : "9"));
   if (
     !prefix.every((id, i) => ids[i] === id) ||
+    !ids.includes("9") ||
     !suffix.every((id, i) => ids[ids.length - suffix.length + i] === id) ||
+    ids.slice(ids.indexOf("9") + 1).some((id) => !isCustom(id) && !suffix.includes(id)) ||
     ids.some((id) => !isCustom(id) && !original.includes(id))
   )
     throw Error(

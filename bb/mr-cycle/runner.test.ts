@@ -1,6 +1,7 @@
+import { op, builtIn } from "./routes";
 import { describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { configuredMode, card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
+import { catalog, configuredMode, card, missingParticipant, launchSchema, profileSchema, reportSchema, type Profile, type Run, type Report } from "./pipeline";
 import { runner } from "./runner";
 import { execute } from "./commands";
 import type { CycleStore } from "./store";
@@ -94,9 +95,9 @@ function harness() {
       summary: "Checked",
       proof: "Test",
       rules: "rules/testing.md",
-      ...(r.step === "setup" && r.profile.companion ? { workCommit: "c".repeat(40) } : {}),
-      ...(r.step === "spec" ? { skillFile: "/skills/brainstorming/SKILL.md" } : {}),
-      ...(r.step === "plan"
+      ...(op(r.step) === "setup" && r.profile.companion ? { workCommit: "c".repeat(40) } : {}),
+      ...(op(r.step) === "spec" ? { skillFile: "/skills/brainstorming/SKILL.md" } : {}),
+      ...(op(r.step) === "plan"
         ? {
             skillFile: "/skills/writing-plans/SKILL.md",
             specRevision: role.document?.skill === "writing-plans" ? role.document.spec.revision : undefined,
@@ -105,7 +106,7 @@ function harness() {
       revision: r.revision ?? a,
       before: r.revision,
       outcome: r.kind === "review" ? "lgtm" : "done",
-      ...(r.step === "0"
+      ...(op(r.step) === "0"
         ? {
             workspace: r.workspace ?? "/work",
             baseline: r.baseline ?? "main",
@@ -113,7 +114,7 @@ function harness() {
             specRevision: role.implementationSpec?.revision,
           }
         : {}),
-      ...(["verify", "accept"].includes(r.step)
+      ...(["verify", "accept"].includes(op(r.step))
         ? { evidence: r.request.criteria.map((c) => c + " - unit test ok") }
         : {}),
       productionChanged: false,
@@ -1365,13 +1366,137 @@ describe("named modes in Task Pipeline", () => {
     authorThread: author,
     reviewerThread: reviewer,
   });
+  const link = { id: "x-link", include: recipe.id };
+  const outer = { ...recipe, id: "x-outer", name: "Сборка", stages: [link] };
+  it("shares the same editable pyramid through MR Cycle and Task Pipeline", async () => {
+    const h = harness();
+    const before = await h.engine.profile();
+    const [cycle, full] = catalog(before);
+    expect(full.stages.filter(s => "include" in s)).toEqual([expect.objectContaining({ include: "cycle" })]);
+    expect(cycle.stages.filter(s => "include" in s)).toEqual([expect.objectContaining({ include: "pyramid" })]);
+    const active = await h.start();
+    const saved = await h.engine.save({ ...before, defaultId:"pyramid", overrides:{ pyramid:[task,finish] } });
+    h.reload();
+    const updated = await h.engine.profile();
+    const code = configuredMode(updated,"cycle").stages;
+    const all = configuredMode(updated,"task").stages;
+    expect(all.map(s => s.prompt)).toEqual([
+      ...builtIn("task",saved.refresh).stages.slice(0,5).map(s => s.prompt),
+      ...code.map(s => s.prompt), ...builtIn("task",saved.refresh).stages.slice(-2).map(s => s.prompt),
+    ]);
+    for (const stages of [code,all]) {
+      expect(stages.filter(s=>s.prompt === task.prompt)).toHaveLength(1);
+      expect(stages.some(s=>s.id.startsWith("7."))).toBe(false);
+    }
+    expect(all.find(s=>s.prompt === task.prompt)?.trail).toBe("Task Pipeline 6/8 › MR Cycle 8/10 › Пирамида тестирования 1/2");
+    expect((await h.engine.route(active.id)).recipe).toEqual(active.recipe);
+    expect((await h.start("P","thr_two")).recipe!.stages).toEqual([task,finish]);
+  });
+  it("resolves nested links for each new run, keeping repeats, roles, pauses and the running snapshot", async () => {
+    const h = harness();
+    const twice = { ...outer, stages: [link, { ...link, id: "x-again" }] };
+    const root = { ...outer, id: "x-root", name: "Релиз", stages: [{ ...link, include: twice.id }] };
+    const saved = await h.engine.save({ ...cfg, presets: [recipe, twice, root] });
+    const steps = configuredMode(saved, root.id).stages;
+    expect(steps.map(s => s.role)).toEqual(["author","reviewer","coordinator","author","reviewer","coordinator"]);
+    expect(new Set(steps.map(s => s.id)).size).toBe(6);
+    const run = await h.engine.launch({ ...request, modeId: root.id, breakpoints: [steps[1].id] }, parent);
+    expect(h.prompt()).toContain(task.prompt);
+    await h.engine.save({ ...saved, presets: [{ ...recipe, name: "Обновлено", stages: [finish] }, twice, root] });
+    h.reload();
+    expect((await h.engine.route(run.id)).recipe.stages).toEqual(steps);
+    expect((await h.next()).atBreakpoint).toBe(true);
+    expect(configuredMode(await h.engine.profile(), root.id).stages.map(s => s.prompt)).toEqual([finish.prompt, finish.prompt]);
+  });
+  it("keeps a saved 1.16 cycle linking back to the formerly flat task usable",async () => {
+    const h = harness();
+    const cycle = builtIn("cycle", cfg.refresh).stages;
+    const nested = {...outer, stages:[{...link,include:"task"}]};
+    h.values.set("profile",{...cfg, presets:[nested], defaultId:undefined, overrides:{
+      cycle:[cycle[0],{...link,include:nested.id},cycle.at(-1)!]
+    }});
+    const saved = await h.engine.profile();
+    expect(configuredMode(saved,"cycle").stages.map(s=>op(s.id))).toEqual([
+      "0", ...builtIn("task", cfg.refresh).stages.map(s=>s.id),"9",
+    ]);
+    await h.engine.save(saved);
+  });
+  it("rejects a nested task whose plan step belongs to the outer task", async () => {
+    const h = harness();
+    const mode = { ...outer, stages: [{...link,include:"task"}] };
+    const saved = await h.engine.save({ ...cfg, defaultId:mode.id, presets:[mode] });
+    const route = configuredMode(saved,mode.id);
+    route.stages[3].id = "plan";
+    await expect(h.engine.launch({...request,criteria:["API"],route},parent)).rejects.toThrow(/вложенного/);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+  it("rejects recursion, missing modes and expansion beyond the run limit", async () => {
+    const h = harness();
+    await expect(h.engine.save({ ...cfg, presets: [outer], defaultId: undefined })).rejects.toThrow(/удалённый/);
+    const loop = { ...recipe, stages: [{ ...link, include: outer.id }] };
+    await expect(h.engine.save({ ...cfg, presets: [outer, loop] })).rejects.toThrow(/Циклическая/);
+    const repeated = Array.from({ length: 21 }, (_, i) => ({ ...link, id: "x-" + i }));
+    await expect(h.engine.save({ ...cfg, presets: [recipe, { ...outer, stages: repeated }] })).rejects.toThrow(/60/);
+    expect(h.send).not.toHaveBeenCalled();
+  });
+  it("includes full built-ins, inherits instructions only on that branch and counts each level", () => {
+    for (const include of ["cycle", "task"]) {
+      const mode = { ...outer, stages: [{ ...link, include, extra:"SQL" }, { id:"x-again", include }, finish] };
+      const root = { ...outer, id:"x-root", name:"Релиз", stages: [{ ...link, include:mode.id, extra:"API" }] };
+      const resolved = configuredMode({ ...cfg, presets: [mode, root] }, root.id);
+      const ids = configuredMode(cfg,include).stages.map(s => s.id);
+      const stages = resolved.stages;
+      expect(stages.slice(0,-1).map(s => op(s.id))).toEqual([...ids,...ids]);
+      expect(stages[0].trail).toBe("Релиз 1/1 › Сборка 1/3 › " + (include === "task" ? "Task Pipeline 1/8" : "MR Cycle 1/10"));
+      expect(stages.slice(0,ids.length).every(s => s.prompt.endsWith("API\nSQL"))).toBe(true);
+      expect(stages.slice(ids.length).every(s => s.prompt.endsWith("API"))).toBe(true);
+    }
+  });
+  it.each([true, false])("restores the first approved plan on repeat, second approval pending: %s", async (early) => {
+    const h = harness();
+    const mode = { ...outer, stages: [{ ...link, include:"task" }, { id:"x-next", include:"task" }, finish] };
+    await h.engine.save({ ...cfg, defaultId:mode.id, presets:[mode], rounds:1 });
+    await expect(h.engine.launch(request,parent)).rejects.toThrow(/критерии/);
+    const run = await h.engine.launch({ ...request, criteria:["API"] },parent);
+    const steps = run.recipe!.stages;
+    for (const offset of [0,19]) {
+      expect((await h.state()).step).toBe(steps[offset].id);
+      await h.next({ workspace:"/work",baseline:"main" });
+      await h.next();
+      for (const doc of ["spec","plan"]) {
+        await h.next({ artifact:"/work/"+doc+offset,revision:offset ? b : a });
+        await h.next();
+        await h.next();
+      }
+      h.reload();
+      const approval = await h.state();
+      expect(approval.step).toBe(steps[offset+4].id);
+      expect(approval.pending).toBeUndefined();
+      expect(approval.approval).toBeUndefined();
+      if (early && offset) break;
+      await h.engine.command({id:run.id,action:"approve",value:"User",revision:offset ? b : a},parent);
+      expect(h.prompt()).toContain("/work/spec"+offset);
+      expect(h.prompt()).toContain("/work/plan"+offset);
+      for (let i=5; i<19; i++) await h.next();
+    }
+    if (!early) {
+      expect((await h.state()).step).toBe(finish.id);
+      expect((await h.next()).step).toBe("done");
+    }
+    h.reload();
+    await h.engine.command({id:run.id,action:"repeat",step:steps[5].id,value:"New checks"},parent);
+    expect(h.prompt()).toContain("/work/plan0");
+    expect(h.prompt()).not.toContain("/work/plan19 =");
+    await expect(h.next({planRevision:b})).rejects.toThrow(/плана/);
+    await h.next({planRevision:a});
+  });
   it("turns old counters into visible author instructions without rewriting the saved template", async () => {
     const h = harness();
     const old = { ...review, rounds: 3, prompt: "Gemini Neon High. " + review.prompt };
     const saved = { ...cfg, presets: [{ ...recipe, stages: [old] }] };
     h.values.set("profile", saved);
     const upgraded = await h.engine.profile();
-    const stage = upgraded.presets![0].stages[0];
+    const stage = configuredMode(upgraded, recipe.id).stages[0];
     expect(stage.role).toBe("author");
     expect(stage.prompt).toContain(old.prompt);
     expect(stage.prompt).toContain("раундов — 3");
@@ -1508,7 +1633,7 @@ describe("named modes in Task Pipeline", () => {
     delete stored.recipe;
     h.reload();
     const status = await execute(h.engine, {} as CycleStore, ["status", r.id], author);
-    expect(JSON.parse(status.stdout!).recipe).toEqual(r.recipe);
+    expect(JSON.parse(status.stdout!).recipe).toEqual(builtIn("cycle",r.profile.refresh));
     expect((await h.next()).step).toBe("1");
     const other = harness();
     await other.engine.save(cfg);

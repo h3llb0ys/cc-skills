@@ -5,6 +5,7 @@ import { ModeLibrary } from "./route-editor";
 import { rpcContract } from "../contract";
 import {
   catalog,
+  otherModes,
   jsonData,
   gateLabels,
   profileSchema,
@@ -171,7 +172,15 @@ type Tab = (typeof tabs)[number];
 
 function sections(p: SettingsData) {
   return {
-    Режимы: [p.mode, p.defaultId, p.stop, p.presets ?? [], p.overrides?.cycle, p.overrides?.task],
+    Режимы: [
+      p.mode,
+      p.defaultId,
+      p.stop,
+      p.presets ?? [],
+      p.overrides?.cycle,
+      p.overrides?.task,
+      p.overrides?.pyramid,
+    ],
     "Роли и модели": [p.coordinator, p.author, p.reviewer],
     Companion: [p.companion, [...p.refresh].sort()],
     Проверки: [p.rounds, p.gates],
@@ -253,7 +262,7 @@ export function Settings() {
     setEditor("");
     setNotice("");
   }
-  const preset = p.presets?.find((x) => x.id === p.defaultId);
+  const preset = catalog(p).find((x) => x.id === p.defaultId);
   function edit(changes: Partial<SettingsData>) {
     setDefaults(undefined);
     setNotice("");
@@ -269,7 +278,9 @@ export function Settings() {
         setBusy(true);
         try {
           const missing = catalog(p).find(
-            (m) => !m.name.trim() || m.stages.some((s) => !s.prompt.trim() || !s.title.trim()),
+            (m) =>
+              !m.name.trim() ||
+              m.stages.some((s) => !("include" in s) && (!s.prompt.trim() || !s.title.trim())),
           );
           if (missing) {
             setTab("Режимы");
@@ -309,7 +320,7 @@ export function Settings() {
                         Режим по умолчанию
                         <Mode
                           value={p.defaultId ?? p.mode}
-                          presets={p.presets}
+                          presets={otherModes(p)}
                           change={(v) =>
                             edit(
                               v === "task" || v === "cycle"
@@ -331,7 +342,7 @@ export function Settings() {
                     )}
                   </>
                 )}
-                <ModeLibrary key={editor} cfg={p} edit={edit} id={editor} select={setEditor} />
+                <ModeLibrary cfg={p} edit={edit} id={editor} select={setEditor} />
               </>
             )}
             {tab === "Роли и модели" && (

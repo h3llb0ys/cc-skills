@@ -144,7 +144,9 @@ export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
         <select name="step" aria-label="Этап" defaultValue={options.at(-1)}>
           {options.map((step) => (
             <option key={step} value={step}>
-              {stepLabel(run, step)}
+              {[run.recipe?.stages.find((s) => s.id === step)?.trail, stepLabel(run, step)]
+                .filter(Boolean)
+                .join(" › ")}
             </option>
           ))}
         </select>

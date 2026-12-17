@@ -1,15 +1,24 @@
 import { z } from "zod";
 import {
+  op,
+  peer,
+  hasTask,
+  taskStep,
   refreshByStep,
   refreshLabels,
   type Refresh,
   type Step,
   type Recipe,
   recipeSchema,
+  templateSchema,
+  expand,
+  type Template,
   stageId,
   stageSchema,
   customId,
   builtIn,
+  builtinTemplate,
+  builtins,
   stepLabel,
   getStage,
   promptStage,
@@ -80,43 +89,54 @@ export type Profile = z.infer<typeof profileSchema>;
 export const settingsSchema = profileSchema.extend({
   overrides: z
     .object({
-      cycle: recipeSchema.shape.stages.optional(),
-      task: recipeSchema.shape.stages.optional(),
+      cycle: templateSchema.shape.stages.optional(),
+      pyramid: templateSchema.shape.stages.optional(),
+      task: templateSchema.shape.stages.optional(),
     })
     .strict()
     .optional(),
-  presets: z.array(recipeSchema).max(64).optional(),
-  defaultId: customId.optional(),
+  presets: z.array(templateSchema).max(64).optional(),
+  defaultId: z.union([customId, z.literal("pyramid")]).optional(),
   version: z.number().int().nonnegative().optional(),
 });
 export type SettingsData = z.infer<typeof settingsSchema>;
 export function upgradeSettings(cfg: SettingsData) {
   for (const stages of [
-    cfg.overrides?.task,
-    cfg.overrides?.cycle,
+    ...builtins.map((id) => cfg.overrides?.[id]),
     ...(cfg.presets ?? []).map((m) => m.stages),
   ]) {
     stages?.forEach((s, i) => {
-      stages[i] = promptStage(s);
+      if (!("include" in s)) stages[i] = promptStage(s);
     });
   }
   return cfg;
 }
-export function configuredMode(cfg: SettingsData, id: Profile["mode"]) {
-  const recipe = builtIn(id, cfg.refresh);
-  recipe.stages = cfg.overrides?.[id] ?? recipe.stages;
-  return recipe;
+export function catalog(cfg: SettingsData): Template[] {
+  return [
+    ...builtins.map((id) => {
+      const mode = builtinTemplate(id, cfg.refresh);
+      return { ...mode, stages: cfg.overrides?.[id] ?? mode.stages };
+    }),
+    ...(cfg.presets ?? []),
+  ];
 }
-export function catalog(cfg: SettingsData) {
-  return [configuredMode(cfg, "cycle"), configuredMode(cfg, "task"), ...(cfg.presets ?? [])];
+export function otherModes(cfg: SettingsData) {
+  return catalog(cfg).filter((m) => m.id !== "task" && m.id !== "cycle");
+}
+export function configuredMode(cfg: SettingsData, id: string) {
+  const modes = catalog(cfg);
+  const saved = modes.find((m) => m.id === id || m.name === id);
+  if (!saved) throw Error("Режим не найден. Проверьте список режимов.");
+  return expand(saved, modes);
 }
 export function listModes(cfg: SettingsData) {
-  return catalog(cfg).map(({ id, name, base, stages }) => ({
-    id,
-    name,
-    base,
-    count: stages.length,
-    isDefault: id === (cfg.defaultId ?? cfg.mode),
+  const modes = catalog(cfg);
+  return modes.map((m) => ({
+    id: m.id,
+    name: m.name,
+    base: m.base,
+    count: expand(m, modes).stages.length,
+    isDefault: m.id === (cfg.defaultId ?? cfg.mode),
   }));
 }
 const breakpoints = z.array(stageId).max(60);
@@ -259,6 +279,7 @@ export const runSchema = z.object({
   revision: hash.optional(),
   artifact: z.string().optional(),
   plan: documentRef.optional(),
+  plans: z.record(z.string(), z.object({ plan: documentRef, approval: z.string() })).optional(),
   afterAnswer: z.enum(["finish", "resume"]).optional(),
   links: z.array(z.string()),
   resumed: z.boolean(),
@@ -301,12 +322,17 @@ export const cardSchema = runSchema
     pending: true,
     nextRole: true,
     plan: true,
+    plans: true,
   })
   .extend({
     request: launchSchema.pick({ key: true, goal: true, criteria: true }).strip(),
     profile: profileSchema.pick({ mode: true, stop: true }),
     recipe: recipeSchema
-      .extend({ stages: z.array(recipeSchema.shape.stages.element.pick({ id: true, title: true }).strip()) })
+      .extend({
+        stages: z.array(
+          recipeSchema.shape.stages.element.pick({ id: true, title: true, trail: true }).strip(),
+        ),
+      })
       .optional(),
     position: z.string().optional(),
     label: z.string().optional(),
@@ -343,7 +369,7 @@ export function card(r: Run): Card {
       },
       repeatable: repeatable(r),
       lastSummary:
-        r.step === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
+        op(r.step) === "approval" || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,
     }),
   );
 }
@@ -382,7 +408,8 @@ export function repeatable(r: Run) {
   const visited = new Set(r.history.map((h) => h.step));
   const progress = stageProgress(r);
   return (
-    progress?.route.slice(0, progress.index + 1).filter((id) => id !== "approval" && visited.has(id)) ?? []
+    progress?.route.slice(0, progress.index + 1).filter((id) => op(id) !== "approval" && visited.has(id)) ??
+    []
   );
 }
 
@@ -395,8 +422,7 @@ export function begin(
 ): Run {
   const { route, breakpoints, notes, ...request } = input;
   const chosen = request.modeId ?? request.mode ?? defaults.defaultId ?? defaults.mode;
-  const saved = catalog(defaults).find((m) => m.id === chosen || m.name === chosen);
-  if (!saved) throw Error("Режим не найден. Проверьте список режимов.");
+  const saved = configuredMode(defaults, chosen);
   const source = route ?? saved;
   const recipe = { ...source, stages: source.stages.map(promptStage) };
   if (recipe.id !== saved.id || recipe.base !== saved.base) throw Error("Выбран другой режим.");
@@ -414,9 +440,12 @@ export function begin(
     profile[key] = request.replaceRoles && override ? override : withRole(defaults[key], override);
   }
   if (request.companion !== undefined) profile.companion = request.companion;
-  if (profile.mode === "task" && profile.companion && !profile.companion.startsWith("/"))
+  const needsTask = hasTask(recipe);
+  if (needsTask && profile.mode === "cycle" && request.approvedRevision)
+    throw Error("Согласуйте план внутри вложенного Task Pipeline.");
+  if (needsTask && profile.companion && !profile.companion.startsWith("/"))
     throw Error("Укажите абсолютный путь к каноническому Companion на машине автора.");
-  if (profile.mode === "task" && (!request.criteria.length || !request.authorThread))
+  if (needsTask && (!request.criteria.length || !request.authorThread))
     throw Error("Для задачи укажите критерии и authorThread (существующий ID или new по явному поручению).");
   const { approved, approvedRevision, sources } = request;
   if (!!approved !== !!approvedRevision)
@@ -429,8 +458,7 @@ export function begin(
   const reviewer = request.reviewerThread === "new" ? undefined : request.reviewerThread;
   if (reviewer && (reviewer === author || reviewer === coordinator))
     throw Error("Нужен независимый тред ревьюера.");
-  if (profile.mode === "task" && coordinator === author)
-    throw Error("Для Task Pipeline нужен отдельный автор.");
+  if (needsTask && coordinator === author) throw Error("Для Task Pipeline нужен отдельный автор.");
   const run: Run = {
     promptOnly: true,
     id,
@@ -463,7 +491,7 @@ export function begin(
 }
 
 function validateStops(recipe: Recipe, points?: string[]) {
-  if (points?.some((id) => id === "approval" || !recipe.stages.some((s) => s.id === id)))
+  if (points?.some((id) => op(id) === "approval" || !recipe.stages.some((s) => s.id === id)))
     throw Error("Укажите существующий этап для паузы.");
 }
 
@@ -490,6 +518,7 @@ export function editRun(r: Run, input: Command) {
   if (next.base !== old.base || next.id !== old.id || next.name !== old.name)
     throw Error("Нельзя подменить режим запуска.");
   validateRoute(next);
+  if (hasTask(next) && !hasTask(old)) throw Error("Для Task Pipeline нужен новый запуск с координатором.");
   const frozen = lockedCount(r, old);
   if (
     old.stages
@@ -516,9 +545,9 @@ export function lockedCount(r: Pick<Run, "step" | "atBreakpoint">, recipe: Recip
   return recipe.stages.findIndex((s) => s.id === r.step) + (r.atBreakpoint ? 0 : 1);
 }
 
-export const isDocument = (step: Step) => step === "spec" || step === "plan";
-export const isFinalCheck = (step: Step) => step === "verify" || step === "accept";
-export const isReport = (step: Step) => isFinalCheck(step) || step === "9";
+export const isDocument = (step: Step) => op(step) === "spec" || op(step) === "plan";
+export const isFinalCheck = (step: Step) => op(step) === "verify" || op(step) === "accept";
+export const isReport = (step: Step) => isFinalCheck(step) || op(step) === "9";
 export const checkProduction = (step: Step) => step.startsWith("7.") || step === "8";
 
 export function simpleStep(r: Run) {
@@ -526,7 +555,7 @@ export function simpleStep(r: Run) {
     r.promptOnly &&
     !!r.recipe &&
     r.kind === "work" &&
-    r.step !== "setup" &&
+    op(r.step) !== "setup" &&
     !isDocument(r.step) &&
     !isReviewStage(r)
   );
@@ -534,7 +563,7 @@ export function simpleStep(r: Run) {
 
 export function sourceSpec(r: Run) {
   // Only the work report must include the path. The final resolution may have changed the hash.
-  const spec = r.history.filter((h) => h.step === "spec" && h.report.outcome === "done");
+  const spec = r.history.filter((h) => h.step === peer(r.step, "spec") && h.report.outcome === "done");
   const path = spec.filter((h) => h.kind === "work").at(-1)?.report.artifact;
   const revision = spec.at(-1)?.report.revision;
   if (!path || !revision) throw Error("Нет исходной спецификации. Повторите этап spec.");
@@ -601,7 +630,7 @@ export function checkReport(r: Run, result: Report) {
     throw Error("Укажите источник для ревью в artifact.");
   if (reviewing !== (result.outcome === "changes" || result.outcome === "lgtm"))
     throw Error("Неверный тип ответа для этой роли.");
-  if (r.step === "setup" || r.step === "0") {
+  if (op(r.step) === "setup" || op(r.step) === "0") {
     if (
       (result.workspace && !result.workspace.startsWith("/")) ||
       (!simple && (!result.workspace || !result.baseline))
@@ -610,11 +639,15 @@ export function checkReport(r: Run, result: Report) {
     if (r.request.worktree && result.workspace && result.workspace !== r.request.worktree.path)
       throw Error("Автор вернул другой ворктри. Сверьте окружение и выбранный путь.");
   }
-  if (r.step === "0" && r.plan && (!r.approval || result.planRevision !== r.plan.revision))
+  if (
+    op(r.step) === "0" &&
+    (r.plan || taskStep(r.step, r.profile.mode)) &&
+    (!r.plan || !r.approval || result.planRevision !== r.plan.revision)
+  )
     throw Error("Сверьте согласованную редакцию плана. При расхождении верните stale.");
-  if (r.step !== "setup" && r.workspace && result.workspace && r.workspace !== result.workspace)
+  if (op(r.step) !== "setup" && r.workspace && result.workspace && r.workspace !== result.workspace)
     throw Error("Рабочее дерево изменилось. Верните stale.");
-  if (r.step !== "setup" && r.baseline && result.baseline && r.baseline !== result.baseline)
+  if (op(r.step) !== "setup" && r.baseline && result.baseline && r.baseline !== result.baseline)
     throw Error("База изменилась. Верните stale.");
   checkDocumentInputs(r.pending, result, r.artifact);
   if (simple) return;
@@ -633,7 +666,7 @@ export function checkReport(r: Run, result: Report) {
   if (r.kind !== "work" && result.artifact && result.artifact !== r.artifact)
     throw Error("Артефакт изменился. Верните stale.");
   if (
-    !["setup", "research"].includes(r.step) &&
+    !["setup", "research"].includes(op(r.step)) &&
     (r.recipe?.base !== "custom" || isReviewStage(r) || r.revision) &&
     !result.revision
   )
@@ -661,19 +694,39 @@ export function needsRules(r: Run) {
   const stage = getStage(r);
   if (stage && (r.kind === "work" || stage.id.startsWith("x-")))
     return stage.refresh || (r.resumed && r.profile.refresh.includes("resume"));
-  const refresh = r.kind === "work" ? refreshByStep[r.step] : r.kind === "review" ? "review" : "fix";
+  const refresh = r.kind === "work" ? refreshByStep[op(r.step)] : r.kind === "review" ? "review" : "fix";
   return r.profile.refresh.includes(refresh) || (r.resumed && r.profile.refresh.includes("resume"));
 }
 
 export function move(r: Run, next: Step) {
+  // An approval belongs to one occurrence of Task Pipeline, including on repeat.
+  const key = peer(next, "0");
+  if (["setup", "research", "spec", "plan"].includes(op(next))) {
+    r.plan = undefined;
+    r.approval = undefined;
+    delete r.plans?.[key];
+  }
+  if (
+    op(next) === "0" &&
+    taskStep(next, r.profile.mode) &&
+    r.plan &&
+    r.approval &&
+    r.recipe?.stages.some((s) => s.id.includes(":"))
+  ) {
+    (r.plans ??= {})[key] = { plan: r.plan, approval: r.approval };
+  }
   r.step = next;
   pauseBefore(r);
   r.round = 0;
   r.kind = "work";
   r.queuedAt = undefined;
-  if (next !== "approval") r.artifact = undefined;
+  if (op(next) !== "approval") r.artifact = undefined;
   // Different free-form stages may work on unrelated documents. Pin one revision throughout each review.
-  if (isDocument(next) || next === "0" || (next !== "done" && r.recipe?.base === "custom"))
+  if (
+    isDocument(next) ||
+    ["setup", "0"].includes(op(next)) ||
+    (next.startsWith("x-") && r.recipe?.base === "custom")
+  )
     r.revision = undefined;
 }
 function queueReview(r: Run) {
@@ -708,14 +761,14 @@ export function settle(r: Run) {
     return;
   }
   if (result.outcome === "skipped") return advance(r, false);
-  if (r.step === "setup" || r.step === "0") {
+  if (op(r.step) === "setup" || op(r.step) === "0") {
     r.workspace = result.workspace ?? r.workspace ?? r.request.worktree?.path;
     r.baseline = result.baseline ?? r.baseline;
   }
   const doc = isDocument(r.step);
   if (r.kind === "work" && (doc || isReviewStage(r))) r.artifact = result.artifact;
   if (simpleStep(r)) r.revision = undefined;
-  else if (r.step !== "research" && r.step !== "setup") r.revision = result.revision;
+  else if (op(r.step) !== "research" && op(r.step) !== "setup") r.revision = result.revision;
   r.links = [
     ...new Set([...r.links, ...(result.links ?? []), ...(doc && result.artifact ? [result.artifact] : [])]),
   ];
@@ -732,15 +785,15 @@ export function settle(r: Run) {
       ? r.round < rounds
       : doc
         ? r.round < r.profile.rounds
-        : r.step === "6" && (r.round < 2 || (r.round === 2 && changed));
+        : op(r.step) === "6" && (r.round < 2 || (r.round === 2 && changed));
     if (repeat && !result.skip) return queueReview(r);
     if (changed) {
       r.warning = "Последние правки после вердикта ревьюер не проверял.";
       r.history.at(-1)!.warning = r.warning;
     }
-    if (r.step === "plan") {
+    if (op(r.step) === "plan") {
       r.plan = { path: r.artifact!, revision: r.revision! };
-      if (r.request.approvedRevision === r.revision) r.approval = r.request.approved;
+      if (r.step === "plan" && r.request.approvedRevision === r.revision) r.approval = r.request.approved;
     }
   }
   advance(r, !!result.productionChanged);
@@ -755,7 +808,7 @@ function advance(r: Run, productionChanged: boolean) {
     return;
   }
   if (milestone || last) return move(r, "done");
-  if (r.step === "plan" && r.approval && !r.issue) return move(r, "0");
+  if (op(r.step) === "plan" && r.approval && !r.issue) return move(r, peer(r.step, "0"));
   const index = route.indexOf(r.step);
   if (!r.promptOnly && productionChanged && checkProduction(r.step)) {
     const firstTest = route.findIndex((id) => id.startsWith("7."));

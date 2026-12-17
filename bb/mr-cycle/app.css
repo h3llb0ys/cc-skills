@@ -314,7 +314,7 @@
   }
 }
 @container (max-width: 510px) {
-  .pc-hint {
+  .pc-hint:not(.pc-crumb) {
     display: none;
   }
 }
@@ -582,3 +582,15 @@
 .tp-checkout { border-left: 2px solid var(--border); padding-left: 10px; overflow-wrap: anywhere; }
 .pc-launch .tp-checkout label { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
 .tp-checkout strong { font-size: 12px; }
+
+.tp-layers { color:var(--brand) }
+.tp-preview { border:1px solid var(--border); border-radius:8px; overflow:hidden }
+.tp-preview strong,.tp-preview summary,.tp-preview details div { display:block; padding:10px 12px }
+.tp-preview summary { display:list-item; cursor:pointer; border-top:1px solid var(--border); overflow-wrap:anywhere }
+.tp-preview summary small { float:right; margin-left:6px }
+.tp-preview details div { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--muted); line-height:1.5 }
+.pc-crumb { direction:rtl; text-align:left; text-overflow:ellipsis; overflow:hidden; white-space:nowrap }
+.pc-path { overflow-wrap:anywhere; line-height:1.5 }
+.tp-insert { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px }
+.pc .tp-insert select { flex:1 1 158px; min-width:0; color:var(--brand) }
+.tp-insert button { flex:1 0 auto }

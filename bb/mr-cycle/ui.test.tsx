@@ -108,6 +108,17 @@ afterEach(() => {
   pins = [];
   threads = [author];
 });
+it("shows the nested path and global progress in the compact and expanded card", () => {
+  const data = run();
+  data.recipe!.stages[0].trail = "Разработка 4/7 › Ревью 2/3";
+  const path = data.recipe!.stages[0].trail + " › " + data.recipe!.stages[0].title;
+  const view = render(<TaskCard run={card(data)} />);
+  expect(screen.getByText(path)).toBeTruthy();
+  expect(screen.getByText("Этап 1/12")).toBeTruthy();
+  view.unmount();
+  render(<TaskCard run={card(data)} expanded />);
+  expect(screen.getByText(path)).toBeTruthy();
+});
 it("expands the compact task row and approves exactly the displayed plan", async () => {
   const data = run();
   data.step = "approval";
@@ -813,12 +824,61 @@ it("shows the review loop in the author prompt for both built-in modes", () => {
   render(<Settings />);
   for (const mode of ["MR Cycle", "Task Pipeline"]) {
     fireEvent.click(screen.getByLabelText("Редактировать " + mode));
+    if (mode === "Task Pipeline") {
+      fireEvent.click(screen.getByText("MR Cycle", {selector:".tp-route span"}));
+      fireEvent.click(screen.getByText("Редактировать сценарий ↗"));
+    }
     fireEvent.click(screen.getByText("Внешний ревьюер"));
     expect((screen.getByLabelText("Исполнитель") as HTMLSelectElement).value).toBe("author");
     expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).value).toContain("до трёх раундов");
     expect(screen.queryByLabelText("Раунды ревью")).toBeNull();
+    if (mode === "Task Pipeline") fireEvent.click(screen.getByText("‹ Назад"));
     backToModes();
   }
+});
+it("edits the shared pyramid from Task Pipeline through MR Cycle and only saves the source", async () => {
+  render(<Settings />);
+  fireEvent.click(screen.getByLabelText("Редактировать Task Pipeline"));
+  for (const name of ["MR Cycle", "Пирамида тестирования"]) {
+    fireEvent.click(screen.getByText(name, {selector:".tp-route span"}));
+    fireEvent.click(screen.getByText("Редактировать сценарий ↗"));
+  }
+  // Both candidate parents would introduce a cycle, including Task Pipeline via MR Cycle.
+  expect(screen.queryByLabelText("Вставить сценарий")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Промпт"),{target:{value:"Проверь дату начисления"}});
+  for (let i=0; i<2; i++) {
+    fireEvent.click(screen.getByText("‹ Назад"));
+    expect(screen.getByText("Проверь дату начисления")).toBeTruthy();
+  }
+  fireEvent.click(screen.getByText("Сохранить"));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("save_profile",expect.objectContaining({
+    overrides: { pyramid: expect.arrayContaining([expect.objectContaining({prompt:"Проверь дату начисления"})]) },
+  })));
+});
+it("inserts a linked scenario and guards the referenced mode against deletion", async () => {
+  render(<Settings />);
+  fireEvent.click(screen.getByText("＋ Создать режим"));
+  fireEvent.change(screen.getByLabelText("Название режима"), { target: { value: "Контроль" } });
+  fireEvent.change(screen.getByLabelText("Промпт"), { target: { value: "Сверь даты" } });
+  backToModes();
+  fireEvent.click(screen.getByLabelText("Редактировать MR Cycle"));
+  const picker = screen.getByLabelText("Вставить сценарий");
+  const include = (within(picker).getByText("Контроль") as HTMLOptionElement).value;
+  fireEvent.change(picker, { target: { value: include } });
+  expect(screen.queryByLabelText("Промпт")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Дополнительные инструкции"), {target:{value:"Проверь SQL"}});
+  expect(screen.getByText(/Сверь даты.*Проверь SQL/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Редактировать сценарий ↗"));
+  expect((screen.getByLabelText("Промпт") as HTMLTextAreaElement).value).toBe("Сверь даты");
+  fireEvent.click(screen.getByText("‹ Назад"));
+  expect((screen.getByLabelText("Дополнительные инструкции") as HTMLTextAreaElement).value).toBe("Проверь SQL");
+  backToModes();
+  fireEvent.click(screen.getByLabelText("Редактировать Контроль"));
+  expect((screen.getByText("Удалить режим") as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByText("Сохранить"));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("save_profile",expect.objectContaining({
+    overrides: {cycle: expect.arrayContaining([expect.objectContaining({ include })])},
+  })));
 });
 it("keeps exactly four stage fields even for reviewers", async () => {
   render(<Settings />);
@@ -836,7 +896,7 @@ it("keeps exactly four stage fields even for reviewers", async () => {
   fireEvent.click(screen.getByTitle("Поднять"));
   backToModes();
   const selector = screen.getByLabelText("Режим по умолчанию") as HTMLSelectElement;
-  const modeId = selector.options[2].value;
+  const modeId = Array.from(selector.options).find(o => o.text === "Контроль")!.value;
   input("Режим по умолчанию", modeId);
   call.mockResolvedValueOnce(profile);
   fireEvent.click(screen.getByText("Сохранить"));

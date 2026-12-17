@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   begin,
-  configuredMode,
+  catalog,
   canAssist,
   nextStops,
   stopLabels,
@@ -29,7 +29,20 @@ import {
   type Role,
   type Run,
 } from "./pipeline";
-import { getStage, isReviewStage, isCustom, validateRoute, routeIds, builtIn } from "./routes";
+import {
+  op,
+  peer,
+  taskStep,
+  hasTask,
+  expand,
+  dependents,
+  getStage,
+  isReviewStage,
+  isCustom,
+  validateRoute,
+  routeIds,
+  builtIn,
+} from "./routes";
 import { prompt } from "./prompts";
 
 import { boardTag, workspaceRpc } from "./contract";
@@ -48,7 +61,12 @@ export function runner(bb: BbPluginApi) {
   const { threads } = bb.sdk;
   const { runs, serial, persist } = runStore(bb);
   async function profile() {
-    return upgradeSettings(settingsSchema.parse((await kv.get(PROFILE)) ?? {}));
+    const cfg = upgradeSettings(settingsSchema.parse((await kv.get(PROFILE)) ?? {}));
+    // Before 1.17 a customized MR Cycle could include the flat Task Pipeline.
+    // Only migrate stored profiles. Newly introduced cycles still fail on save.
+    if (cfg.overrides?.cycle && !cfg.overrides.task && dependents(catalog(cfg), "task").has("cycle"))
+      cfg.overrides.task = builtIn("task", cfg.refresh).stages;
+    return cfg;
   }
   const active = () => [...runs.values()].filter(isActive);
   const forAuthor = (id: string) => active().find((r) => r.author === id);
@@ -102,10 +120,13 @@ export function runner(bb: BbPluginApi) {
   }
 
   async function assignmentFiles(r: Run, environmentId?: string | null): Promise<AssignmentFiles> {
-    if (r.step === "0" && r.profile.mode === "task") return { implementationSpec: sourceSpec(r) };
+    if (op(r.step) === "0" && taskStep(r.step, r.profile.mode)) {
+      if (!r.plan || !r.approval) throw Error("Сначала согласуйте план этой задачи.");
+      return { implementationSpec: sourceSpec(r) };
+    }
     if (!isDocument(r.step)) return {};
     const document: AssignmentFiles["document"] =
-      r.step === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
+      op(r.step) === "spec" ? { skill: "brainstorming" } : { skill: "writing-plans", spec: sourceSpec(r) };
     // Reviewers can be in a different environment with a different edition of the same skill.
     if (r.kind !== "work") {
       const last = [...r.history].reverse().find((h) => h.step === r.step && h.report.outcome === "done");
@@ -126,7 +147,7 @@ export function runner(bb: BbPluginApi) {
     const review = r.kind === "review";
     const role = review
       ? "reviewer"
-      : r.step === "accept" || (r.kind === "work" && getStage(r)?.role === "coordinator")
+      : op(r.step) === "accept" || (r.kind === "work" && getStage(r)?.role === "coordinator")
         ? "coordinator"
         : "author";
     const config: Role = withRole(r.profile[role], r.nextRole);
@@ -156,8 +177,7 @@ export function runner(bb: BbPluginApi) {
         r.reviewer = target.id;
       }
     }
-    if (target && role === "author" && r.request.worktree)
-      await verifyCheckout(r, target.environmentId);
+    if (target && role === "author" && r.request.worktree) await verifyCheckout(r, target.environmentId);
     const files = await assignmentFiles(r, target?.environmentId);
     if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor });
@@ -173,7 +193,7 @@ export function runner(bb: BbPluginApi) {
     if (review && actor) await kv.set("review-task:" + actor, r.id);
     const token = randomUUID();
     r.pending = { token, actor, ...files };
-    if (r.step === "setup" && r.profile.companion) r.pending.registerWork = true;
+    if (op(r.step) === "setup" && r.profile.companion) r.pending.registerWork = true;
     r.nextRole = undefined;
     await persist(r);
     const { message, text } = prompt(r);
@@ -217,7 +237,7 @@ export function runner(bb: BbPluginApi) {
   async function pump() {
     const list = active().sort(reviewOrder);
     for (const r of list) {
-      if (r.paused || r.pending || r.step === "approval") continue;
+      if (r.paused || r.pending || op(r.step) === "approval") continue;
       if (r.kind === "review" && list.some((x) => x.kind === "review" && x.pending && !x.error)) continue;
       try {
         await dispatch(r);
@@ -237,7 +257,7 @@ export function runner(bb: BbPluginApi) {
   }
 
   async function notify(r: Run, message: string) {
-    if (r.author === r.coordinator || r.step === "accept" || !r.author) return;
+    if (r.author === r.coordinator || op(r.step) === "accept" || !r.author) return;
     try {
       await sendToCoordinator(
         r,
@@ -257,7 +277,7 @@ export function runner(bb: BbPluginApi) {
     await persist(r);
     if (r.issue && r.issue.question !== previousQuestion) await notify(r, r.issue.question);
     else if (r.error) await notify(r, r.error);
-    else if (r.step === "approval" && !r.issue)
+    else if (op(r.step) === "approval" && !r.issue)
       await notify(r, "План готов. Требуется решение пользователя.");
     else if (r.step === "done" && !coordinatorTurn) await notify(r, "Завершено. " + result.summary);
   }
@@ -472,14 +492,15 @@ export function runner(bb: BbPluginApi) {
       throw Error("Укажите пройденный этап и основание возврата, дождитесь конца хода.");
     checkAvailable(r);
     const ids = routeIds(r);
-    if (r.profile.mode === "task" && ids.indexOf(step) <= ids.indexOf("plan")) {
-      r.approval = undefined;
-      r.plan = undefined;
-    }
     r.needsRepeat = false;
     r.answers.push("Повтор " + step + " — " + value);
     r.afterAnswer = undefined;
-    if (!["9", "verify", "accept"].includes(step)) r.revision = undefined;
+    if (!["9", "verify", "accept"].includes(op(step))) r.revision = undefined;
+    const approved = r.plans?.[step];
+    if (approved) {
+      r.plan = approved.plan;
+      r.approval = approved.approval;
+    }
     r.breakpoints = r.breakpoints?.filter((id) => ids.indexOf(id) > ids.indexOf(step));
     if (step === "0" && r.profile.mode === "cycle") {
       r.workspace = undefined;
@@ -497,7 +518,9 @@ export function runner(bb: BbPluginApi) {
       forAuthor(value) ||
       active().some((x) => x.reviewer === value && action !== "reviewer") ||
       (action === "reviewer" && nonReviewer(value)) ||
-      (action === "author" && value === r.coordinator && r.profile.mode === "task")
+      (action === "author" &&
+        value === r.coordinator &&
+        (r.recipe ? hasTask(r.recipe) : r.profile.mode === "task"))
     )
       throw Error("Тред занят другой ролью.");
     const role = action === "transfer" ? "coordinator" : action;
@@ -550,17 +573,17 @@ export function runner(bb: BbPluginApi) {
     }
     if (action === "resume" || action === "retry") await resume(r, input);
     if (action === "approve") {
-      if (r.issue || r.step !== "approval" || !value || !r.revision || input.revision !== r.revision)
+      if (r.issue || op(r.step) !== "approval" || !value || !r.revision || input.revision !== r.revision)
         throw Error("Нужны текущая редакция плана и явное решение пользователя.");
       r.approval = value;
-      move(r, "0");
+      move(r, peer(r.step, "0"));
     }
     if (action === "answer") {
       if (!r.issue || !value) throw Error("Нет открытого вопроса или ответа.");
       r.answers.push(r.issue.question + " → " + value);
       if (r.pending) r.pending.answered = r.issue.question;
       r.issue = undefined;
-      if (r.step === "approval" && r.approval) move(r, "0");
+      if (op(r.step) === "approval" && r.approval) move(r, peer(r.step, "0"));
       if (r.afterAnswer) {
         if (r.afterAnswer === "finish") move(r, "done");
         r.afterAnswer = undefined;
@@ -604,19 +627,24 @@ export function runner(bb: BbPluginApi) {
         const current = await profile();
         cfg = upgradeSettings(settingsSchema.parse(cfg));
         if (current.version !== cfg.version) throw Error("Настройки изменились. Обновите список режимов.");
-        for (const id of ["cycle", "task"] as const) {
-          if (cfg.overrides?.[id]) validateRoute(configuredMode(cfg, id));
-        }
-        const reserved = new Set(["task", "cycle", "mr cycle", "task pipeline"]);
+        const modes = catalog(cfg);
+        const reserved = new Set(
+          modes.filter((m) => !isCustom(m.id)).flatMap((m) => [m.id, m.name.toLowerCase()]),
+        );
         for (const m of cfg.presets ?? []) {
-          validateRoute(m);
           const name = m.name.toLowerCase();
           if (!isCustom(m.id) || reserved.has(m.id) || reserved.has(name) || m.id === name)
             throw Error("Названия и идентификаторы режимов должны быть уникальными.");
           reserved.add(m.id);
           reserved.add(name);
         }
-        if (cfg.defaultId && !cfg.presets?.some((m) => m.id === cfg.defaultId))
+        for (const mode of modes) {
+          const recipe = expand(mode, modes);
+          validateRoute(recipe);
+          if (Buffer.byteLength(JSON.stringify(recipe)) > 220000)
+            throw Error(`Сценарий «${mode.name}» слишком большой после вставки. Сократите промпты.`);
+        }
+        if (cfg.defaultId && !modes.some((m) => m.id === cfg.defaultId))
           throw Error("Режим по умолчанию не найден.");
         cfg = jsonData({ ...cfg, version: (current.version ?? 0) + 1 });
         if (Buffer.byteLength(JSON.stringify(cfg)) > 220000)

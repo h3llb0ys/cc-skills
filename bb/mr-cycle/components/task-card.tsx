@@ -8,7 +8,7 @@ import {
   experimental_useRpcQuery,
 } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
-import { stepLabel } from "../routes";
+import { op, stepLabel } from "../routes";
 import { RunRoute } from "./run-route";
 import { nextStops, canAssist, isActive, stageProgress, type Command, type Card } from "../pipeline";
 import { ContinueTask, Question, TaskMenu } from "./task-actions";
@@ -100,7 +100,9 @@ export function TaskCard({
   const label = status(r);
   const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
   const hint = !done && (r.paused || r.error) ? stepLabel(r, r.step) : r.request.goal;
-  const plan = r.step === "approval";
+  const plan = op(r.step) === "approval";
+  const trail = r.recipe?.stages.find((s) => s.id === r.step)?.trail;
+  const path = trail && trail + " › " + stepLabel(r, r.step) + (r.round ? " · раунд " + r.round : "");
   const extend = nextStops(r).length > 0;
   const assist = canAssist(r);
   const toggle = (to: string) => {
@@ -131,7 +133,7 @@ export function TaskCard({
             <Button
               className="pc-main"
               aria-expanded={!!view}
-              title={r.request.goal}
+              title={path ?? r.request.goal}
               onClick={() => toggle("detail")}
             >
               <i
@@ -139,9 +141,17 @@ export function TaskCard({
                 data-state={done ? "done" : r.paused || r.error || r.issue || plan ? "attention" : "active"}
               />
               <strong>{r.request.key}</strong>
-              <span className="pc-label">{label}</span>
+              {(!path || label !== stepLabel(r, r.step)) && <span className="pc-label">{label}</span>}
               <Progress run={r} />
-              <span className="pc-hint">{r.round ? `${stepLabel(r, r.step)} · раунд ${r.round}` : hint}</span>
+              {path ? (
+                <span className="pc-hint pc-crumb" title={path}>
+                  <bdi>{path}</bdi>
+                </span>
+              ) : (
+                <span className="pc-hint">
+                  {r.round ? `${stepLabel(r, r.step)} · раунд ${r.round}` : hint}
+                </span>
+              )}
             </Button>
             {extend && (
               <Button className="pc-next" onClick={() => toggle("continue")}>
@@ -193,6 +203,7 @@ export function TaskCard({
       )}
       {view && (
         <div className="pc-details">
+          {path && <div className="pc-sub pc-path">{path}</div>}
           {expanded ? (
             <>
               <div className="pc-board-meta">

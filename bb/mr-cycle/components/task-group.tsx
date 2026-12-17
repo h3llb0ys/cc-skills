@@ -1,3 +1,4 @@
+import { op } from "../routes";
 import { useEffect, useState } from "react";
 import { experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
@@ -6,7 +7,7 @@ import { PIPELINE_ICON } from "./icons";
 import { TaskCard } from "./task-card";
 
 export function needsAttention(r: Card) {
-  return isActive(r) && !!(r.atBreakpoint || r.issue || r.step === "approval" || r.error || r.warning);
+  return isActive(r) && !!(r.atBreakpoint || r.issue || op(r.step) === "approval" || r.error || r.warning);
 }
 
 export function TaskGroup({ runs }: { runs: Card[] }) {
