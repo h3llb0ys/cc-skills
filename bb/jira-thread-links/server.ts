@@ -1,7 +1,7 @@
 import { type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { issueInstance, jiraStatusSchema, sidebarAppearanceInputSchema, statusColorsSchema, type JiraStatus } from './lib/sidebar-appearance';
-import { collectCandidates, type Candidate } from './lib/candidates';
+import { candidateLimit, collectCandidates, type Candidate } from './lib/candidates';
 import { normalizeKeys, changeKeys } from './lib/bindings';
 import { BindingStore, type Binding } from './lib/store';
 import {
@@ -326,6 +326,24 @@ export default function plugin(bb: BbPluginApi) {
     return typeof binding.instance === 'string' && binding.instance === instance;
   }
 
+  async function collectSubthreadTasks(threadId: string, candidates: Map<string, Candidate>, signal?: AbortSignal) {
+    const instance = await jiraInstance();
+    if (!instance || signal?.aborted || candidates.size >= candidateLimit) return false;
+    const { threads } = await bb.sdk.threads.experimental_listDescendants({ threadIds: [threadId], signal });
+    let partial = false;
+    for (const id of threads[0]?.descendantIds ?? []) {
+      if (signal?.aborted) break;
+      const binding = await store.read(id).catch(() => null);
+      if (!binding) partial = true;
+      if (!binding || !isBindingAllowedForInstance(binding, instance)) continue;
+      for (const key of binding.keys) {
+        if (!candidates.has(key)) candidates.set(key, { key, context: 'Привязана в сабтреде' });
+        if (candidates.size >= candidateLimit) return true;
+      }
+    }
+    return partial;
+  }
+
   async function view(threadId: string, cachedOnly = false) {
     const [binding, projectPrefix, instance] = await Promise.all([
       store.read(threadId),
@@ -597,23 +615,26 @@ export default function plugin(bb: BbPluginApi) {
         const thread = await bb.sdk.threads.get({ threadId, signal: effectiveSignal });
         const candidates = new Map<string, Candidate>();
         collectCandidates(thread.title ?? '', candidates);
-        let cursor: { anchorId: string; anchorSeq: number } | null = null;
+        const partial = await collectSubthreadTasks(threadId, candidates, effectiveSignal).catch(() => true);
+        const result = (truncated: boolean) => ({ candidates: [...candidates.values()], truncated });
+        type Cursor = { anchorId: string; anchorSeq: number } | null;
+        type Timeline = { rows: ConversationScanRow[]; timelinePage: { olderCursor: Cursor } };
+        let cursor: Cursor = null;
         for (let page = 0; page < 50; page++) {
-          if (effectiveSignal?.aborted) {
-            return { candidates: [...candidates.values()], truncated: true };
-          }
-          const timeline: {
-            rows: ConversationScanRow[];
-            timelinePage: { olderCursor: { anchorId: string; anchorSeq: number } | null };
-          } = await bb.sdk.threads.timeline({
+          if (effectiveSignal?.aborted || candidates.size >= candidateLimit) break;
+          const timeline: Timeline | null = await bb.sdk.threads.timeline({
             threadId,
             signal: effectiveSignal,
             segmentLimit: '100',
             includeNestedRows: 'true',
             deferContent: 'false',
             ...(cursor ? { beforeAnchorId: cursor.anchorId, beforeAnchorSeq: String(cursor.anchorSeq) } : {}),
+          }).catch(error => {
+            if (!candidates.size) throw error;
+            return null;
           });
-          function scan(rows: typeof timeline.rows) {
+          if (!timeline) break;
+          function scan(rows: ConversationScanRow[]) {
             for (const row of rows) {
               if (row.kind === 'conversation' && (row.role === 'assistant' || row.initiator === 'user')) {
                 collectCandidates(row.text ?? '', candidates);
@@ -622,12 +643,12 @@ export default function plugin(bb: BbPluginApi) {
             }
           }
           scan(timeline.rows);
-          const older = timeline.timelinePage.olderCursor;
-          if (!older) return { candidates: [...candidates.values()], truncated: candidates.size >= 100 };
-          if (candidates.size >= 100 || (cursor && cursor.anchorId === older.anchorId && cursor.anchorSeq === older.anchorSeq)) break;
+          const older: Cursor = timeline.timelinePage.olderCursor;
+          if (!older) return result(partial || candidates.size >= candidateLimit);
+          if (cursor && cursor.anchorId === older.anchorId && cursor.anchorSeq === older.anchorSeq) break;
           cursor = older;
         }
-        return { candidates: [...candidates.values()], truncated: true };
+        return result(true);
       } finally {
         if (scanId && localController && activeCandidateScans.get(scanId) === localController) {
           activeCandidateScans.delete(scanId);

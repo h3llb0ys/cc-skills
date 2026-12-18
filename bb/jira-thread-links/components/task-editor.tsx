@@ -160,7 +160,7 @@ export function TaskEditor() {
           Актуальные задачи Jira
         </h2>
         <fieldset style={{ border: 0, padding: 0, margin: '0 0 20px' }} disabled={!view || pending}>
-          <legend style={{ fontWeight: 600, marginBottom: 8 }}>Задачи из переписки</legend>
+          <legend style={{ fontWeight: 600, marginBottom: 8 }}>Задачи из треда и сабтредов</legend>
           <p style={{ fontSize: 12, opacity: 0.7, margin: '0 0 8px' }}>
             Отметь задачи, которые нужно привязать к треду.
           </p>
@@ -168,8 +168,8 @@ export function TaskEditor() {
           {searchError && (
             <p role="alert">Не удалось прочитать переписку: {searchError}. Можно добавить задачи вручную.</p>
           )}
-          {!searching && !searchError && !candidates.length && (
-            <p style={{ fontSize: 12, opacity: 0.7 }}>Ключи задач в названии и сообщениях не найдены.</p>
+          {!searching && !searchError && !truncated && !candidates.length && (
+            <p style={{ fontSize: 12, opacity: 0.7 }}>В треде и сабтредах задач не найдено.</p>
           )}
           <div style={{ maxHeight: 'min(36dvh, 320px)', overflowY: 'auto' }}>
             {candidates.map(candidate => (

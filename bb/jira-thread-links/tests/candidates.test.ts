@@ -34,3 +34,86 @@ test('discovery pages through conversation, includes title, and does not change 
    assert.deepEqual(view.thr_test.keys,[]);
  } finally {await harness.lifecycle.dispose();}
 });
+
+const instance = 'https://jira.example';
+const binding = { instance, revision: 1, updatedAt: 1, reason: 'test' };
+
+function setupDiscovery(t: import('node:test').TestContext, ids: string[]) {
+  const timelines: string[] = [];
+  const failures = { tree: false, timeline: false };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: 'jira-thread-links',
+    sdk: {
+      plugins: { getSettings: async () => ({ values: { baseUrl: instance } }) },
+      threads: {
+        get: async ({ threadId }) => makeThreadResponse({ id: threadId, title: 'AFT-1' }),
+        experimental_listDescendants: async () => {
+          if (failures.tree) throw new Error('unavailable');
+          return { threads: [{ threadId: 'thr_parent', descendantIds: ids }] };
+        },
+        timeline: async ({ threadId }) => {
+          if (failures.timeline) throw new Error('unavailable');
+          timelines.push(threadId);
+          return {
+            rows: [{ kind: 'conversation', role: 'assistant', text: 'AFT-2 AFT-4' }],
+            timelinePage: { olderCursor: null },
+          };
+        },
+      },
+    },
+  });
+  plugin(bb);
+  t.after(() => harness.lifecycle.dispose());
+  const scan = () => harness.behavior.callRpc('candidates', { threadId: 'thr_parent' }) as
+    Promise<{ candidates: { key: string; context: string }[]; truncated: boolean }>;
+  return { kv: bb.storage.kv, scan, timelines, failures };
+}
+
+test('suggests descendant links once, without reading child messages or saving links', async t => {
+  const { kv, scan, timelines } = setupDiscovery(t, ['thr_child', 'thr_nested', 'thr_other']);
+  await kv.set('binding:thr_child', { ...binding, keys: ['AFT-2', 'AFT-3'] });
+  await kv.set('binding:thr_nested', { ...binding, keys: ['AFT-3', 'AFT-5'] });
+  await kv.set('binding:thr_other', { ...binding, instance: 'https://other.example', keys: ['AFT-6'] });
+  const result = await scan();
+  assert.deepEqual(result.candidates.map(c => c.key), ['AFT-1', 'AFT-2', 'AFT-3', 'AFT-5', 'AFT-4']);
+  assert.match(result.candidates[1].context, /сабтред/);
+  assert.equal(result.truncated, false);
+  assert.deepEqual(timelines, ['thr_parent']);
+  assert.equal(await kv.get('binding:thr_parent'), undefined);
+});
+
+test('one broken binding does not hide other suggestions', async t => {
+  const { kv, scan } = setupDiscovery(t, ['thr_bad', 'thr_child']);
+  await kv.set('binding:thr_bad', {});
+  await kv.set('binding:thr_child', { ...binding, keys: ['AFT-3'] });
+  const result = await scan();
+  assert.deepEqual(result.candidates.map(c => c.key), ['AFT-1', 'AFT-3', 'AFT-2', 'AFT-4']);
+  assert.equal(result.truncated, true);
+});
+
+test('keeps suggestions when either discovery source fails', async t => {
+  const { kv, scan, failures } = setupDiscovery(t, ['thr_child']);
+  await kv.set('binding:thr_child', { ...binding, keys: ['AFT-3'] });
+  failures.tree = true;
+  const parent = await scan();
+  assert.deepEqual(parent.candidates.map(c => c.key), ['AFT-1', 'AFT-2', 'AFT-4']);
+  assert.equal(parent.truncated, true);
+  failures.tree = false;
+  failures.timeline = true;
+  const child = await scan();
+  assert.deepEqual(child.candidates.map(c => c.key), ['AFT-1', 'AFT-3']);
+  assert.equal(child.truncated, true);
+});
+
+test('stops before reading history at the shared 100-key limit', async t => {
+  const ids = Array.from({ length: 5 }, (_, i) => 'thr_' + i);
+  const { kv, scan, timelines } = setupDiscovery(t, ids);
+  for (const [i, id] of ids.entries()) {
+    const keys = Array.from({ length: 20 }, (_, j) => 'AFT-' + (20 * i + j + 2));
+    await kv.set('binding:' + id, { ...binding, keys });
+  }
+  const result = await scan();
+  assert.equal(result.candidates.length, 100);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(timelines, []);
+});

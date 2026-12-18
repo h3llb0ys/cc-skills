@@ -1,3 +1,4 @@
+import { candidateLimit } from './candidates';
 import { defineRpcContract } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { hexColorSchema, jiraStatusSchema, sidebarAppearanceInputSchema, sidebarAppearanceSchema, statusIdSchema } from './sidebar-appearance';
@@ -64,7 +65,7 @@ export const rpcContract = defineRpcContract({
   candidates: {
     input: z.object({ threadId: threadIdSchema, scanId: z.string().min(1).max(100).optional() }),
     output: z.object({
-      candidates: z.array(z.object({ key: z.string(), context: z.string() })).max(100),
+      candidates: z.array(z.object({ key: z.string(), context: z.string() })).max(candidateLimit),
       truncated: z.boolean(),
     }),
   },
