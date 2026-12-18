@@ -3,7 +3,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import plugin, { acceptanceCriteria } from "./server";
 import { rpcContract } from "./contract";
 import { sources } from "../shared-ui/tasks/task-integrations";
-import { begin, profileSchema, launchSchema, cardSchema, runSchema } from "./pipeline";
+import { begin, settingsSchema, profileSchema, launchSchema, cardSchema, runSchema } from "./pipeline";
 
 it("round-trips an assigned turn through BB's RPC, agent tool, storage, idle event and CLI", async () => {
   const thread = makeThreadResponse({
@@ -298,4 +298,33 @@ it("reads acceptance criteria without carrying over the next step or decisions",
     ),
   ).toBe("First continuation\nSecond");
   expect(acceptanceCriteria("## Следующий шаг\n- Запросить согласование")).toBe("");
+});
+
+it("shares template edits and undo between registered BB commands and settings", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "mr-cycle" });
+  const api = harness.behavior;
+  try {
+    await plugin(bb);
+    const read = async () => JSON.parse((await api.runCli(["modes", "--source", "cycle"])).stdout!);
+    const source = await read();
+    expect(source.version).toBe(0);
+    const original = source.templates[0];
+    expect(original.stages).toContainEqual(expect.objectContaining({ include: "pyramid" }));
+    const copy = structuredClone(original);
+    copy.stages[0].prompt = "Исправь дефект";
+    const command = ["mode", JSON.stringify({ action: "apply", expected: 0, upsert: [copy] })];
+    expect((await api.runCli(command)).exitCode).toBe(1);
+    const ctx = { threadId: "thr_test" };
+    expect((await api.runCli(command, ctx)).exitCode).toBe(0);
+    const saved = await api.callRpc("profile", null);
+    expect(saved).toMatchObject({ version: 1, overrides: { cycle: copy.stages } });
+    expect(saved).not.toHaveProperty("previous");
+    await api.callRpc("save_profile", { ...settingsSchema.parse(saved), overrides: {} });
+    expect((await read()).templates[0]).toEqual(original);
+    const undo = ["mode", JSON.stringify({ action: "undo", expected: 2, id: "cycle" })];
+    expect((await api.runCli(undo, ctx)).exitCode).toBe(0);
+    expect((await read()).templates[0]).toEqual(copy);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
 });

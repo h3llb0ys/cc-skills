@@ -11,7 +11,6 @@ import {
   runRecipe,
   afterStage,
   precedingApproval,
-  catalog,
   canAssist,
   nextStops,
   stopLabels,
@@ -19,8 +18,6 @@ import {
   jsonData,
   missingParticipant,
   move,
-  settingsSchema,
-  upgradeSettings,
   editRun,
   isActive,
   isDocument,
@@ -31,7 +28,6 @@ import {
   withRole,
   type Command,
   type Launch,
-  type SettingsData,
   type Report,
   type Role,
   type Run,
@@ -45,21 +41,17 @@ import {
   implementation,
   taskStep,
   hasTask,
-  expand,
-  dependents,
   getStage,
   isReviewStage,
-  isCustom,
-  validateRoute,
   routeIds,
-  builtIn,
 } from "./routes";
 import { prompt } from "./prompts";
 
-import { boardTag, workspaceRpc } from "./contract";
+import { modeStore } from "./modes";
+import { workspaceRpc } from "./contract";
 import { runStore } from "./run-store";
 export const hiddenKey = (thread: string) => "hidden-group:" + thread;
-const PROFILE = "profile";
+
 const FAILED_TURN = "Ошибка выполнения хода.";
 type AssignmentFiles = Pick<NonNullable<Run["pending"]>, "document" | "skillFile" | "implementationSpec">;
 const assignment = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -72,15 +64,8 @@ export function runner(bb: BbPluginApi) {
   const { kv } = bb.storage;
   const { threads } = bb.sdk;
   const { runs, serial, persist } = runStore(bb);
-  async function profile() {
-    const stored = await kv.get<SettingsData & { format?: number }>(PROFILE);
-    const cfg = upgradeSettings(settingsSchema.parse(stored ?? {}), stored?.format !== 2);
-    // Before 1.17 a customized MR Cycle could include the flat Task Pipeline.
-    // Only migrate stored profiles. Newly introduced cycles still fail on save.
-    if (cfg.overrides?.cycle && !cfg.overrides.task && dependents(catalog(cfg), "task").has("cycle"))
-      cfg.overrides.task = builtIn("task", cfg.refresh).stages;
-    return cfg;
-  }
+  const modes = modeStore(bb, serial);
+  const { profile } = modes;
   const active = () => [...runs.values()].filter(isActive);
   const forAuthor = (id: string) => active().find((r) => r.author === id);
   const nonReviewer = (id: string) => active().some((r) => r.author === id || r.coordinator === id);
@@ -705,7 +690,7 @@ export function runner(bb: BbPluginApi) {
 
   return {
     read,
-    profile,
+    ...modes,
     route: (id: string) =>
       read((rows) => {
         const r = rows.find((x) => x.id === id);
@@ -714,37 +699,6 @@ export function runner(bb: BbPluginApi) {
           recipe: runRecipe(r),
           updated: r.updated,
         });
-      }),
-    save: (cfg: SettingsData) =>
-      serial(async () => {
-        const current = await profile();
-        cfg = upgradeSettings(settingsSchema.parse(cfg));
-        if (current.version !== cfg.version) throw Error("Настройки изменились. Обновите список режимов.");
-        const modes = catalog(cfg);
-        const reserved = new Set(
-          modes.filter((m) => !isCustom(m.id)).flatMap((m) => [m.id, m.name.toLowerCase()]),
-        );
-        for (const m of cfg.presets ?? []) {
-          const name = m.name.toLowerCase();
-          if (!isCustom(m.id) || reserved.has(m.id) || reserved.has(name) || m.id === name)
-            throw Error("Названия и идентификаторы режимов должны быть уникальными.");
-          reserved.add(m.id);
-          reserved.add(name);
-        }
-        for (const mode of modes) {
-          const recipe = expand(mode, modes);
-          validateRoute(recipe);
-          if (Buffer.byteLength(JSON.stringify(recipe)) > 220000)
-            throw Error(`Сценарий «${mode.name}» слишком большой после вставки. Сократите промпты.`);
-        }
-        if (cfg.defaultId && !modes.some((m) => m.id === cfg.defaultId))
-          throw Error("Режим по умолчанию не найден.");
-        cfg = jsonData({ ...cfg, version: (current.version ?? 0) + 1 });
-        if (Buffer.byteLength(JSON.stringify(cfg)) > 220000)
-          throw Error("Слишком большой список режимов. Сократите промпты или сошлитесь на скил.");
-        await kv.set(PROFILE, { ...cfg, format: 2 });
-        bb.rpc.experimental_invalidate([boardTag]);
-        return cfg;
       }),
     launch: (req: Launch, threadId: string, origin?: Run["boardOrigin"]) =>
       serial(async () => structuredClone(await launch(req, threadId, origin))),

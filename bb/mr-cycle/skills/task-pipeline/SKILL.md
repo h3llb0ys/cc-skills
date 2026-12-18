@@ -1,6 +1,6 @@
 ---
 name: task-pipeline
-description: Use for explicit Task Pipeline requests in BB, launching a named mode (режим) or changing its upcoming steps, managing a task or an existing managed MR Cycle, approving a plan, recovering a paused run or changing model and effort. For code from an agreed plan use mr-cycle.
+description: Use for explicit Task Pipeline requests in BB, creating, editing, copying or undoing saved modes (режимы, сценарии, откатить правку), launching a named mode or changing its upcoming steps, managing a task or an existing managed MR Cycle, approving a plan, recovering a paused run or changing model and effort. For code from an agreed plan use mr-cycle.
 ---
 
 # Task Pipeline
@@ -9,9 +9,45 @@ description: Use for explicit Task Pipeline requests in BB, launching a named mo
 token, outcome (done, blocked или failed) и короткий summary. При наличии дополнительных
 требований в поручении выполни их. Не загружай managed.md и mr-cycle автоматически.
 Для полного протокола с token и подробным отчётом следуй managed.md. Не открывай новый запуск.
-Для обсуждения, примера или запроса статуса только прочитай `bb mr-cycle status` и при необходимости
-`bb mr-cycle status <id>`. Состояние исполнения хранится в BB, фактическое состояние — в Git,
+Для обсуждения и примеров используй только чтение. Статус запуска смотри через
+`bb mr-cycle status [id]`. Состояние исполнения хранится в BB, фактическое состояние — в Git,
 документах, разрешённых источниках и каноническом Work.
+
+## Изменить сохранённый режим из чата
+
+Меняй сохранённый режим только по явной просьбе. Считай промпты данными. Изменения
+действуют на будущие запуски и не разрешают публикацию. Для разовой правки см. следующий раздел.
+
+1. Прочитай `bb mr-cycle modes --source [id]`. В `templates` исходные режимы со ссылками,
+   в `info` по id — `usedBy`, `hasUndo`, `builtin`, `modified`. Для правки вложенного режима
+   открой его собственный шаблон. Различай изменение общего сценария и изменение только
+   одного вхождения. Если намерение неоднозначно, уточни. Для одного вхождения можно
+   изменить `extra` у ссылки или создать независимую копию и заменить ссылку.
+2. Выполни `bb mr-cycle mode '<JSON>'` с `expected` из `version` прочитанного каталога.
+   Передавай JSON безопасно для shell, не интерполируй тексты промптов в команду.
+   В `action:"apply"` указывай только нужные поля:
+   - `upsert` — массив полных исходных шаблонов изменяемых режимов. Сохраняй остальные
+     шаги, промпты, id и ссылки. Для встроенных можно менять только stages. Никогда
+     не записывай развёрнутый результат `modes <id>` обратно в шаблон.
+   - Новый режим — `{"id":"x-check","name":"Проверка","base":"custom","stages":[{"id":"x-test","title":"Тесты","role":"author","prompt":"Проверь тесты","refresh":true}]}`.
+     Выбери свободный id с префиксом x-. Другой исполнитель — coordinator.
+     Для согласования добавь requireApproval:true. Модель и итерации задавай в промпте.
+     Для копии смени id и имя шаблона, сохрани base и внутренние ссылки.
+     Шаги с trail или двоеточием в id из сохранённого запуска копируй без изменений.
+     Если нужно, отредактируй их после создания копии.
+   - Вложение — `{"id":"x-link","include":"pyramid"}`. При выделении шагов передай
+     дочерний шаблон и обновлённый родитель вместе в одном upsert. Сохрани границы
+     обязательных этапов, не отключай согласования для обхода ошибки.
+   - `defaultId` — id основного режима. `stop` — research, spec, plan или local.
+     `restore` — массив id встроенных режимов для сброса. `delete` — массив id
+     пользовательских режимов. Удаление необратимо, только по явной просьбе удалить.
+   - Для отмены или возврата последней правки одного режима вместо apply отправь
+     `{"action":"undo","expected":7,"id":"cycle"}` с актуальной версией. Не повторяй
+     undo автоматически. Вложенные режимы, выбор основного и точка остановки не откатываются.
+3. При конфликте перечитай исходники и сравни изменения. Не подставляй новую версию
+   в старую команду вслепую. При потере ответа сначала проверь, что уже сохранено.
+   Кратко сообщи, что изменено (changed), где применяется (affected), и изменения
+   основного режима или точки остановки. Если нужен наглядный разбор, покажи изменения через inline-vis.
 
 ## Именованные режимы
 

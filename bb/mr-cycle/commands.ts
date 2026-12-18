@@ -21,7 +21,8 @@ const extra = [
   ["status", "[id]", "Состояние управляемого запуска"],
   ["report", "<JSON>", "Отчёт текущего исполнителя"],
   ["control", "<JSON>", "Управление запуском"],
-  ["modes", "[id]", "Список режимов Task Pipeline"],
+  ["modes", "[--source] [id]", "Режимы Task Pipeline и исходные шаблоны"],
+  ["mode", "<JSON>", "Изменить режимы или отменить правку"],
   ["profile", "", "Посмотреть настройки"],
 ].map(([name, args, summary]) => ({ name, usage: `bb mr-cycle ${name} ${args}`.trim(), summary }));
 export const commands = [...COMMANDS, ...extra];
@@ -74,6 +75,7 @@ export async function execute(
   const [cmd, value] = argv;
   try {
     if (cmd === "modes") {
+      if (value === "--source") return json(await engine.sources(argv[2]));
       const cfg = await engine.profile();
       if (value) return json(configuredMode(cfg, value));
       return json(listModes(cfg));
@@ -90,9 +92,10 @@ export async function execute(
         return json(runs.slice(0, 40).map((r) => summary(r)));
       });
     }
-    if (["run", "control", "report"].includes(cmd)) {
+    if (["run", "control", "report", "mode"].includes(cmd)) {
       if (!actor || argv.length !== 2) throw Error("Нужны тред BB и один аргумент JSON.");
       const input = JSON.parse(value);
+      if (cmd === "mode") return json(await engine.mode(input));
       if (cmd === "report")
         return { exitCode: 0, stdout: await engine.report(actor, reportSchema.parse(input)) };
       const r =
