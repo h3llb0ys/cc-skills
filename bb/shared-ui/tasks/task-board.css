@@ -247,3 +247,7 @@
   .cb-marker input { opacity:1 }
   .cb-marker svg,.cb-row .cb-quick { display:none }
 }
+
+.cb-row .cb-close { grid-column:1/-1; margin:0; overflow-wrap:anywhere }
+.cb-close[role=alert] { color:var(--cb-red) }
+.cb-close button { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }

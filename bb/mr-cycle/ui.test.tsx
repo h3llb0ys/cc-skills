@@ -36,7 +36,7 @@ const author = {
   projectId: "proj",
   status: "idle",
 };
-let threads: (typeof author & { host?: {id:string}; environment: {id:string; path?:string}; parentThreadId?: string; hasPendingInteraction?: boolean })[] = [author];
+let threads: (typeof author & { host?: {id:string}; environment: {id:string; path?:string}; parentThreadId?: string; hasPendingInteraction?: boolean; queuedWork?: string })[] = [author];
 let chat: string | null = "thr_active";
 let workKeys: string[] = [];
 const send = vi.fn();
@@ -1110,6 +1110,51 @@ it("detects concurrent changes during reset even without prior edits", () => {
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
 
+it("closes from the row menu via the linked completed author when the board has no active chat", async () => {
+  chat = null;
+  workKeys = ["DEV-1"];
+  threads = [{ ...author, displayTitle: "DEV-1 · Author" }];
+  const task = run();
+  task.request.key = "DEV-1";
+  rows = [{ ...task, step: "done", author: author.id }];
+  send.mockResolvedValue({ delivery: "sent" });
+  render(<Board subPath="" />);
+  const row = within(screen.getByLabelText("Выбрать DEV-1").closest("article")!);
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { value: vi.fn(), configurable: true });
+  try {
+    fireEvent.click(row.getByLabelText("Действия · DEV-1"));
+    fireEvent.click(row.getByText("Закрыть в Companion"));
+  } finally {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+  await row.findByText("Отправлено в чат");
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0][0].threadId).toBe(author.id);
+});
+
+it("offers the linked thread explicitly without a focused chat and retries in the same thread", async () => {
+  chat = null;
+  workKeys = ["DEV-1"];
+  threads = [{ ...author, displayTitle: "DEV-1 · Author" }];
+  send.mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce({ delivery: "sent" });
+  const view = render(<Board subPath="" />);
+  const row = within(screen.getByLabelText("Выбрать DEV-1").closest("article")!);
+  fireEvent.click(screen.getByLabelText("Выбрать DEV-1"));
+  fireEvent.click(screen.getByText("Закрыть в Companion"));
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(row.getByText("Отправить в DEV-1 · Author"));
+  await row.findByText(/offline/);
+  chat = "thr_other";
+  view.rerender(<Board subPath="" />);
+  fireEvent.click(row.getByText("Повторить"));
+  await row.findByText("Отправлено в чат");
+  expect(send.mock.calls.map(([args]) => args.threadId)).toEqual(["thr_a", "thr_a"]);
+  threads = [{ ...threads[0], status: "active" }];
+  view.rerender(<Board subPath="" />);
+  row.getByText("Закрывается…");
+  expect((screen.getByLabelText("Выбрать DEV-1") as HTMLInputElement).disabled).toBe(true);
+});
+
 it("sends a visible close request for only the clicked row to the active chat", async () => {
   workKeys = ["DEV-1", "DEV-2"];
   send.mockResolvedValue({ delivery: "sent" });
@@ -1123,7 +1168,9 @@ it("sends a visible close request for only the clicked row to the active chat", 
   } finally {
     Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   }
-  await screen.findByText("Отправлено в чат · api/DEV-1");
+  await within(row).findByText("Отправлено в чат");
+  fireEvent.click(within(row).getByText("thr_active"));
+  expect(toThread).toHaveBeenCalledWith("thr_active", { split: true });
   expect(send).toHaveBeenCalledOnce();
   const [{ threadId, mode, input }] = send.mock.calls[0];
   expect(threadId).toBe("thr_active");
@@ -1143,15 +1190,15 @@ it("keeps the selection until the active chat accepts one batch", async () => {
   for (const key of workKeys) fireEvent.click(screen.getByLabelText("Выбрать " + key));
   const close = () => fireEvent.click(screen.getByText("Закрыть в Companion"));
   close();
-  screen.getByText(/Открой чат/);
+  expect(screen.getAllByText(/Открой чат/)).toHaveLength(2);
   expect(send).not.toHaveBeenCalled();
   chat = "thr_busy";
   view.rerender(<Board subPath="" />);
   send.mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce({ delivery: "queued" });
   close();
-  await screen.findByText("offline");
+  expect(await screen.findAllByText(/offline/)).toHaveLength(2);
   close();
-  await screen.findByText("В очереди чата · api/DEV-1, api/DEV-2");
+  expect(await screen.findAllByText("В очереди чата")).toHaveLength(2);
   expect(send).toHaveBeenCalledTimes(2);
   expect(send.mock.calls[1][0]).toMatchObject({ threadId: "thr_busy", mode: "queue-if-active" });
   expect(send.mock.calls[1][0].input[0].text).toContain("api/DEV-1, api/DEV-2");
@@ -1159,8 +1206,11 @@ it("keeps the selection until the active chat accepts one batch", async () => {
   const active = { ...author, id: chat, status: "active", queuedWork: "waiting" };
   threads = [active];
   view.rerender(<Board subPath="" />);
+  threads = [{ ...active, queuedWork: "none" }];
+  view.rerender(<Board subPath="" />);
+  expect(screen.getAllByText("Закрывается…")).toHaveLength(2);
   rereadWork.mockClear();
-  const idle = { ...active, status: "idle", queuedWork: "none" };
+  const idle = { ...active, status: "idle", queuedWork: "waiting" };
   threads = [idle];
   view.rerender(<Board subPath="" />);
   expect(rereadWork).toHaveBeenCalledOnce();

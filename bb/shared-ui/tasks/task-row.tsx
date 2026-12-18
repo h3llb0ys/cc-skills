@@ -164,6 +164,7 @@ type RowProps = {
   expanded: boolean;
   selected: boolean;
   closing: boolean;
+  closeNotice?: import("react").ReactNode;
   current: boolean;
   focused: boolean;
   parentVisible: boolean;
@@ -461,6 +462,7 @@ export function TaskRow(props: RowProps) {
           />
         </div>
         {!expanded && !closing && !row.conflict && live.approval && run && tools?.decision?.(run.id, () => expand("run"))}
+        {props.closeNotice}
         {menu === id && (
           <div className="cb-actions-menu cb-popup">
             <strong>{t.key || t.title}</strong>

@@ -146,6 +146,18 @@ export function runner(bb: BbPluginApi) {
     return { document, skillFile: skill.filePath };
   }
 
+  async function onlyDrafts(threadId: string, count: number) {
+    try {
+      const rows = await threads.queuedMessages.list({ threadId });
+      return rows.length === count && rows.every(({ state, waitingOn }) =>
+        state === "waiting" && waitingOn?.kind === "plugin" && waitingOn.pluginId === "drafts"
+      );
+    } catch {
+      // Keep waiting on older SDKs or a transient queue read failure.
+      return false;
+    }
+  }
+
   async function dispatch(r: Run) {
     const review = r.kind === "review";
     const role = review
@@ -172,7 +184,8 @@ export function runner(bb: BbPluginApi) {
       if (active().some((x) => x.pending?.actor === target.id)) return;
       if (target.status === "error" && !r.resumed)
         throw Error("Ошибка треда. Проверьте состояние и повторите этап.");
-      if ((target.status !== "idle" && target.status !== "error") || target.queuedMessageCount) return;
+      if (target.status !== "idle" && target.status !== "error") return;
+      if (target.queuedMessageCount && !(await onlyDrafts(target.id, target.queuedMessageCount))) return;
       if (config.providerId && target.providerId !== config.providerId)
         throw Error("У треда другой провайдер. Выберите совместимый тред.");
       if (review) {

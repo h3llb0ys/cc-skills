@@ -39,7 +39,8 @@ function harness() {
   const failed = new Set<string>();
   const providers = new Map<string, string>();
   const lookupErrors = new Map<string, number>();
-  const queued = new Set<string>();
+  const queued = new Map<string, unknown[]>();
+  const listQueue = vi.fn(async ({ threadId }: { threadId: string }) => queued.get(threadId) ?? []);
   const get = async ({ threadId }: { threadId: string }) => {
     const status = lookupErrors.get(threadId);
     if (status) throw Object.assign(new Error("lookup " + status), { status });
@@ -48,7 +49,7 @@ function harness() {
       status: failed.has(threadId) ? "error" : working.has(threadId) ? "active" : "idle",
       projectId: "proj_one",
       environmentId: noEnvironment.has(threadId) ? null : "env_one",
-      queuedMessageCount: queued.has(threadId) ? 1 : 0,
+      queuedMessageCount: queued.get(threadId)?.length ?? 0,
       providerId: providers.get(threadId) ?? "acp-antigravity-cli",
     };
   };
@@ -83,7 +84,7 @@ function harness() {
       files: {read:readFile},
       plugins: { callRpc },
       environments: { get: async () => ({ hostId: "host_a" }) },
-      threads: { send, spawn, clearContext, get, getPluginMetadata },
+      threads: { send, spawn, clearContext, get, getPluginMetadata, queuedMessages: { list: listQueue } },
       skills: { list: listSkills },
     },
     rpc: { experimental_invalidate: () => {} },
@@ -182,6 +183,7 @@ function harness() {
     providers,
     lookupErrors,
     queued,
+    listQueue,
   };
 }
 
@@ -1025,12 +1027,56 @@ it("releases a failed review slot without automatically accepting a saved verdic
   expect(recovered.history.filter((h) => h.kind === "review")).toHaveLength(1);
 });
 
+const draft = { state: "waiting", waitingOn: { kind: "plugin", pluginId: "drafts", reason: "Draft" } };
+
+it("delivers successive steps once while Drafts keeps an unsent message", async () => {
+  const h = harness();
+  await h.start();
+  expect(h.listQueue).not.toHaveBeenCalled();
+  h.queued.set(author, [draft]);
+  const second = await h.next();
+  expect(second.pending?.actor).toBe(author);
+  await h.engine.recover();
+  expect(h.send).toHaveBeenCalledTimes(2);
+  const third = await h.next();
+  expect(third.pending?.actor).toBe(author);
+  expect(third.pending?.token).not.toBe(second.pending?.token);
+  expect(h.send).toHaveBeenCalledTimes(3);
+  expect(h.queued.get(author)).toEqual([draft]);
+});
+
+it.each([
+  { state: "waiting", waitingOn: null },
+  { state: "waiting", waitingOn: { kind: "plugin", pluginId: "other", reason: "Draft" } },
+  { state: "waiting", waitingOn: { kind: "time" } },
+  { ...draft, state: "sending" },
+])("waits for non-draft queue entries alongside Drafts (%j)", async (row) => {
+  const h = harness();
+  h.queued.set(author, [draft, row]);
+  await h.start();
+  expect(h.send).not.toHaveBeenCalled();
+  h.queued.set(author, [draft]);
+  await h.idle(author);
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it("retries an unreadable or incomplete queue without pausing or sending", async () => {
+  const h = harness();
+  h.queued.set(author, [draft, draft]);
+  h.listQueue.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([draft]);
+  await h.start();
+  await h.idle(author);
+  expect(h.send).not.toHaveBeenCalled();
+  await h.idle(author);
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
 it("retries a failed turn only after reconciliation and respects queued messages", async () => {
   const h = harness();
   const r = await h.start();
   h.failed.add(author);
   await h.engine.fail(author, "failed");
-  h.queued.add(author);
+  h.queued.set(author, [{ state: "waiting", waitingOn: null }]);
   await h.engine.command({ id: r.id, action: "retry", value: "no report, checked history" });
   expect(h.send).toHaveBeenCalledOnce();
   h.queued.clear();

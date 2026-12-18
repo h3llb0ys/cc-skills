@@ -50,6 +50,12 @@ const empty: BoardData = {
   results: [],
   resultThread: "",
 };
+type CloseNotice = {
+  thread?: string;
+  state: "sending" | "sent" | "queued" | "idle" | "error";
+  error?: string;
+};
+
 type View = {
   filter: number;
   query: string;
@@ -131,15 +137,32 @@ function Board({
   const change = useMutation({ ...work, method: "tasks_action" });
   const layout = useSidebarSplitLayout();
   const chat = layout?.panes.find(p => p.isFocused)?.threadId ?? activeThread;
-  const refreshOnIdle = useRef(new Set<string>());
+  const [notices, setNotices] = useState<Record<string, CloseNotice>>({});
+  const chats = model.sidebar.threads;
   useEffect(() => {
-    const finished = model.sidebar.threads.filter(t =>
-      refreshOnIdle.current.has(t.id) && t.status === "idle" && t.queuedWork === "none"
-    );
-    if (!finished.length) return;
-    for (const t of finished) refreshOnIdle.current.delete(t.id);
-    void model.query.refetch();
-  }, [model.sidebar.threads]);
+    const updates: Record<string, CloseNotice> = {};
+    let refresh = false;
+    for (const [id, notice] of Object.entries(notices)) {
+      if (notice.state !== "sent" && notice.state !== "queued") continue;
+      const t = chats.find(t => t.id === notice.thread);
+      if (!t) continue;
+      if (notice.state === "queued" && t.queuedWork === "waiting") continue;
+      if (t.status === "error" || (notice.state === "queued" && t.queuedWork === "failed")) {
+        updates[id] = { ...notice, state: "error", error: "Ошибка в чате. Проверь поручение перед повтором." };
+      } else if (t.status === "idle") {
+        updates[id] = { ...notice, state: "idle" };
+        refresh = true;
+      } else if (notice.state === "queued") {
+        updates[id] = { ...notice, state: "sent" };
+      }
+    }
+    if (Object.keys(updates).length) setNotices(prev => ({ ...prev, ...updates }));
+    if (refresh) void model.query.refetch();
+  }, [chats]);
+  function closing(id: string) {
+    const state = notices[id]?.state;
+    return data.closing.includes(id) || state === "sent" || state === "queued";
+  }
   const list = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<View>(() => views.get(viewKey) ?? { filter: 0, query: "", collapsed: [] });
@@ -259,7 +282,7 @@ function Board({
     update({ collapsed: expandAll ? hidden : hidden.concat(foldable) });
   }
   const ordered = [...sections].flatMap(([key, group]) => (collapsed(key) ? [] : group));
-  const candidates = ordered.filter(r => !r.blocked && !data.closing.includes(r.task.id));
+  const candidates = ordered.filter(r => !r.blocked && !closing(r.task.id));
   const cursor = expanded ? ordered.indexOf(expanded) : -1;
   function step(delta: number) {
     const next = ordered[cursor + delta];
@@ -312,25 +335,72 @@ function Board({
         setMessage("Открой в Companion · " + path);
     });
   }
-  function closeTasks(tasks: Row[]) {
+  function closeTasks(tasks: Row[], thread = chat) {
     setMenu(undefined);
-    if (!chat) return setMessage("Открой чат, в который отправить поручение о закрытии.");
     const ids = tasks.map(row => row.task.id);
+    function notify(state: CloseNotice["state"], error?: string) {
+      const notice = { thread: thread ?? undefined, state, error };
+      setNotices(prev => ({ ...prev, ...Object.fromEntries(ids.map(id => [id, notice])) }));
+    }
+    if (!thread && tasks.length === 1) {
+      const row = tasks[0];
+      const author = row.last?.step === "done" && row.last.author;
+      if (author && !row.conflict && row.ids.includes(author) &&
+          row.related.some(t => t.id === author && !t.isArchived && !t.isHidden)) thread = author;
+    }
+    if (!thread) return notify("error", "Открой чат для закрытия задачи.");
     const text = [
       `Закрой в Companion (${data.root}) ${ids.length === 1 ? "задачу" : "задачи"} ${ids.join(", ")}.`,
       "Обнови документы Work и реестр. Закоммить только эти изменения в локальный main Companion по его правилам.",
       "Без push, изменений сервисов, Jira и GitLab. Сообщи результат и SHA коммита.",
     ].join(" ");
     void act(async () => {
-      const { delivery } = await sdk.threads.send({
-        threadId: chat,
-        mode: "queue-if-active",
-        input: [{ type: "text", mentions: [], text }],
-      });
-      refreshOnIdle.current.add(chat);
-      select(prev => prev.filter(id => !ids.includes(id)));
-      setMessage((delivery === "queued" ? "В очереди чата" : "Отправлено в чат") + " · " + ids.join(", "));
+      notify("sending");
+      try {
+        const { delivery } = await sdk.threads.send({
+          threadId: thread,
+          mode: "queue-if-active",
+          input: [{ type: "text", mentions: [], text }],
+        });
+        notify(delivery);
+        select(prev => prev.filter(id => !ids.includes(id)));
+      } catch (error) {
+        notify("error", error instanceof Error ? error.message : String(error));
+      }
     });
+  }
+  function closeNotice(row: Row) {
+    const notice = notices[row.task.id];
+    if (!notice) return null;
+    const { state, thread, error } = notice;
+    const target = thread ?? chat ?? row.launchThread;
+    const recipient = chats.find(t => t.id === target);
+    const title = recipient?.displayTitle || target;
+    const label = {
+      sending: "Отправляю…",
+      queued: "В очереди чата",
+      sent: recipient?.status === "active" ? "Закрывается…" : "Отправлено в чат",
+      idle: "Чат завершил ход. Проверь результат.",
+      error,
+    }[state];
+    return (
+      <div className="cb-notice cb-close" role={error ? "alert" : "status"}>
+        <span>{label}</span>
+        {thread && <button title={thread} onClick={() => open(thread)}>{title}</button>}
+        {error && target && (
+          <button disabled={busy || !!row.blocked || closing(row.task.id)} onClick={() => closeTasks([row], target)}>
+            {thread ? "Повторить" : "Отправить в " + title}
+          </button>
+        )}
+        {state !== "sending" && (
+          <ToolButton icon={X} label="Скрыть статус закрытия" onClick={() => setNotices(prev => {
+            const next = { ...prev };
+            delete next[row.task.id];
+            return next;
+          })} />
+        )}
+      </div>
+    );
   }
   const folder = (threadId: string) => void act(() => openFolder.mutate({ threadId, application: "finder" }));
   function soloTask(row: Row) {
@@ -676,7 +746,8 @@ function Board({
                       lifted={!key || key === pinnedKey}
                       selected={chosen.includes(row)}
                       expanded={row === expanded}
-                      closing={data.closing.includes(id)}
+                      closing={closing(id)}
+                      closeNotice={closeNotice(row)}
                       current={!!layout?.panes.some(p => row.related.some(x => x.id === p.threadId))}
                       parentVisible={group.some(r => r.task.id === parent)}
                       focused={focused === row}
