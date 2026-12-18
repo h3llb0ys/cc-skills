@@ -7,6 +7,7 @@ import {
   decodeStoredState,
   emptyStoredState,
   groupKeySchema,
+  hexColorSchema,
   isLegacySoloState,
   resolveBaselineHiddenGroups,
   soloStateViewSchema,
@@ -42,6 +43,14 @@ export const rpcContract = defineRpcContract({
     output: soloStateViewSchema,
   },
   stopSolo: { input: z.object({ treeOwner: z.string().min(1) }).nullable(), output: soloStateViewSchema },
+  setDimConfig: {
+    input: z.object({
+      dimInactive: z.boolean().optional(),
+      activeThreadColor: hexColorSchema.nullable().optional(),
+      dimIncludeUnread: z.boolean().optional(),
+    }),
+    output: soloStateViewSchema,
+  },
 });
 
 export default function plugin(bb: BbPluginApi) {
@@ -120,6 +129,9 @@ export default function plugin(bb: BbPluginApi) {
       treeOwner: stored.treeOwner ?? null,
       soloThreads: stored.soloThreads,
       lastSoloThreads: stored.lastSoloThreads,
+      dimInactive: stored.dimInactive,
+      activeThreadColor: stored.activeThreadColor,
+      dimIncludeUnread: stored.dimIncludeUnread,
       organizationMode: resolvedPrefs.organizationMode,
       availableGroups,
       hiddenGroups: resolvedPrefs.hiddenGroups,
@@ -160,6 +172,7 @@ export default function plugin(bb: BbPluginApi) {
       await writeHiddenGroups(nextHidden);
 
       const nextStored: StoredSoloState = {
+        ...stored,
         active: true,
         treeOwner: input.treeOwner ?? null,
         soloThreads,
@@ -180,7 +193,9 @@ export default function plugin(bb: BbPluginApi) {
         await writeHiddenGroups(restoredHidden);
       }
       const nextStored: StoredSoloState = {
+        ...stored,
         active: false,
+        treeOwner: null,
         soloThreads: [],
         savedHiddenGroups: null,
         lastSoloThreads: stored.lastSoloThreads,
@@ -189,6 +204,19 @@ export default function plugin(bb: BbPluginApi) {
       notifyChanged();
 
       return buildView(nextStored, { organizationMode: prefs.organizationMode, hiddenGroups: restoredHidden });
+    }),
+
+    setDimConfig: input => serialize(async () => {
+      const stored = await readStored();
+      const nextStored: StoredSoloState = {
+        ...stored,
+        dimInactive: input.dimInactive ?? stored.dimInactive,
+        activeThreadColor: input.activeThreadColor !== undefined ? input.activeThreadColor : stored.activeThreadColor,
+        dimIncludeUnread: input.dimIncludeUnread ?? stored.dimIncludeUnread,
+      };
+      await bb.storage.kv.set(storageKey, nextStored);
+      notifyChanged();
+      return buildView(nextStored);
     }),
   });
 }

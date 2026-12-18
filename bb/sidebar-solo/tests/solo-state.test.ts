@@ -54,6 +54,7 @@ test('computeSoloHiddenGroups hides non-selected mode groups and keeps other-mod
 
 test('resolveBaselineHiddenGroups preserves saved snapshot even when active is false after partial failure', () => {
   const stored = {
+    ...emptyStoredState,
     active: false,
     soloThreads: [],
     savedHiddenGroups: ['section:archived'],
@@ -64,7 +65,7 @@ test('resolveBaselineHiddenGroups preserves saved snapshot even when active is f
 
 test('computeRestoredHiddenGroups restores saved snapshot on stop', () => {
   const restored = computeRestoredHiddenGroups(
-    { active: true, soloThreads: ['t1'], savedHiddenGroups: ['project:p1'], lastSoloThreads: ['t1'] },
+    { ...emptyStoredState, active: true, soloThreads: ['t1'], savedHiddenGroups: ['project:p1'], lastSoloThreads: ['t1'] },
     ['project:p1', 'section:b', 'threads'],
   );
   assert.deepEqual(restored, ['project:p1']);
@@ -96,6 +97,7 @@ test('tree focus follows new descendants, never siblings or loops', async () => 
 
 test('task focus survives reopening and keeps the previous manual selection', () => {
   const snapshot = {
+    ...emptyStoredState,
     active: true,
     treeOwner: 'scope/project/DEV-1',
     soloThreads: ['thr_root'],
@@ -103,6 +105,38 @@ test('task focus survives reopening and keeps the previous manual selection', ()
     savedHiddenGroups: ['section:archive'],
   };
   assert.deepEqual(decodeStoredState(snapshot), snapshot);
+});
+
+test('collectActiveThreadIds marks running, pending, activity, unread (optional) threads and their ancestors', async () => {
+  const { collectActiveThreadIds } = await import('../lib/solo-state');
+  const threads: SidebarThreadLike[] = [
+    { id: 'p', displayTitle: 'Parent', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+    { id: 'c', displayTitle: 'Child', projectId: 'p1', sectionId: 's1', parentThreadId: 'p', isPinned: false, isHidden: false, isArchived: false, status: 'active' },
+    { id: 'pend', displayTitle: 'Pending', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle', hasPendingInteraction: true },
+    { id: 'bg', displayTitle: 'Bg', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle', activity: { workflows: 0, backgroundAgents: 1, backgroundCommands: 0 } },
+    { id: 'prov', displayTitle: 'Prov', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle', runtimeStatus: 'provisioning' },
+    { id: 'u', displayTitle: 'Unread', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle', isUnread: true },
+    { id: 'i', displayTitle: 'Idle', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+  ];
+  assert.deepEqual([...collectActiveThreadIds(threads, true)].sort(), ['bg', 'c', 'p', 'pend', 'prov', 'u']);
+  assert.deepEqual([...collectActiveThreadIds(threads, false)].sort(), ['bg', 'c', 'p', 'pend', 'prov']);
+});
+
+test('decodeStoredState falls back invalid activeThreadColor to null without losing Solo snapshot', () => {
+  const decoded = decodeStoredState({
+    active: true,
+    soloThreads: ['t1'],
+    savedHiddenGroups: ['section:archive'],
+    lastSoloThreads: ['t1'],
+    dimInactive: true,
+    activeThreadColor: 'not-a-color',
+    dimIncludeUnread: false,
+  });
+  assert.equal(decoded.active, true);
+  assert.deepEqual(decoded.savedHiddenGroups, ['section:archive']);
+  assert.equal(decoded.activeThreadColor, null);
+  assert.equal(decoded.dimInactive, true);
+  assert.equal(decoded.dimIncludeUnread, false);
 });
 
 test('task focus counts children and only switches with a matching owner in the same scope', () => {

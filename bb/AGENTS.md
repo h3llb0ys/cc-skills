@@ -41,7 +41,7 @@
 
 | Изменённый путь | Какие плагины бампать |
 | --- | --- |
-| `bb/shared-ui/color-palette.*` | `jira-thread-links`, `mattermost`, `section-style`, `workspace-labels` |
+| `bb/shared-ui/color-palette.*` | `jira-thread-links`, `mattermost`, `section-style`, `sidebar-solo`, `workspace-labels` |
 | `bb/shared-ui/thread-row.ts` | `gitlab-mr`, `jira-thread-links`, `section-style`, `workspace-labels` |
 | `bb/shared-ui/thread-picker.*`, `bb/shared-ui/thread-tree.ts` | `companion`, `mattermost`, `message-forward`, `mr-cycle` |
 | `bb/shared-ui/tasks/**` | `companion`, `mr-cycle` |

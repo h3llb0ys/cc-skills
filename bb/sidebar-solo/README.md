@@ -8,7 +8,8 @@ GitKraken-style Solo mode for BB's standard **Thread list**. Focus on any combin
 - Or open any section or thread menu (`⋯`) and click **Solo** for instant focus.
 - While active, a top banner shows `Soloing N/M` (selected/total threads) with **Настроить** (inline tree picker without mutating `hiddenGroups` until saved) and **Stop Soloing** (restores your exact pre-solo `hiddenGroups`).
 - Sections with 0 selected threads hide via BB's native `hiddenGroups`; non-selected threads inside partially selected sections collapse cleanly to `0px`.
-- Also available under **Settings → Plugins → Sidebar Solo**, including **Вернуть последний**.
+- Click the lightning icon (`⚡`) in the sidebar header to dim inactive threads while keeping running/waiting (and optionally unread) threads bright, with an optional shared active text color configured in **Settings → Plugins → Sidebar Solo**. Stacks cleanly on top of active Solo.
+- Also available under **Settings → Plugins → Sidebar Solo**, including **Вернуть последний** and active thread color palette.
 
 ## Compatibility
 

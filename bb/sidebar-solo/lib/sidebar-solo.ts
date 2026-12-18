@@ -12,7 +12,8 @@ export const soloActionEvent = 'sidebar-solo:action';
 
 export type SoloActionDetail =
   | { type: 'setSolo'; threadIds: string[]; keepGroups: string[] }
-  | { type: 'stopSolo' };
+  | { type: 'stopSolo' }
+  | { type: 'toggleDim'; dimInactive: boolean };
 
 const sidebarSelector = '[data-testid="app-sidebar-body"]';
 const topRowSelector = '[data-testid="app-sidebar-top-reserve-row"]';
@@ -34,6 +35,11 @@ const targetIcons: Record<PickState, string> = {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
     '<circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="2.2" fill="currentColor" opacity="0.45"></circle></svg>',
 };
+
+const zapIconSvg =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>';
 
 const emptyIndex: SidebarThreadIndex = {
   totalThreads: 0,
@@ -181,6 +187,8 @@ export function mountSidebarSolo(doc: Document) {
   const win = doc.defaultView!;
   let state: SoloStateView | null = null;
   let threadIndex: SidebarThreadIndex = emptyIndex;
+  let activeThreadIds: ReadonlySet<string> = new Set();
+  let currentThreadId: string | null = null;
   let picking = false;
   let picked = new Set<string>();
   let busy = false;
@@ -195,6 +203,8 @@ export function mountSidebarSolo(doc: Document) {
   const markedRoots = new Set<HTMLElement>();
   const markedThreadRows = new Set<HTMLElement>();
   const hiddenTargets = new Set<HTMLElement>();
+  const dimmedRows = new Set<HTMLElement>();
+  const dimmedGroups = new Set<HTMLElement>();
   const menuItems = new Set<HTMLElement>();
 
   const triggerBtn = doc.createElement('button');
@@ -205,6 +215,16 @@ export function mountSidebarSolo(doc: Document) {
   triggerBtn.innerHTML = targetIcons.all;
   triggerBtn.addEventListener('click', () => {
     if (!busy) picking ? cancelPicking() : enterPicking();
+  });
+
+  const dimBtn = doc.createElement('button');
+  dimBtn.type = 'button';
+  dimBtn.dataset.sidebarSoloDimTrigger = '';
+  dimBtn.title = 'Затенять неактивные треды';
+  dimBtn.setAttribute('aria-label', 'Затенять неактивные треды');
+  dimBtn.innerHTML = zapIconSvg;
+  dimBtn.addEventListener('click', () => {
+    if (!busy) dispatchAction({ type: 'toggleDim', dimInactive: !state?.dimInactive });
   });
 
   const banner = doc.createElement('div');
@@ -564,6 +584,72 @@ export function mountSidebarSolo(doc: Document) {
     pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden', liveHidden);
   }
 
+  function clearDimDecorations(sidebar?: HTMLElement | null) {
+    pruneAttrSet(dimmedRows, 'data-sidebar-solo-dim');
+    pruneAttrSet(dimmedGroups, 'data-sidebar-solo-dim-group');
+    sidebar?.style.removeProperty('--bb-solo-active-color');
+  }
+
+  function renderDimInactive(sidebar: HTMLElement) {
+    if (!state?.dimInactive || picking) {
+      clearDimDecorations(sidebar);
+      return;
+    }
+
+    const color = state.activeThreadColor;
+    if (color) {
+      if (sidebar.style.getPropertyValue('--bb-solo-active-color') !== color) {
+        sidebar.style.setProperty('--bb-solo-active-color', color);
+      }
+    } else {
+      sidebar.style.removeProperty('--bb-solo-active-color');
+    }
+
+    const liveRows = new Set<HTMLElement>();
+    const activeGroupRoots = new Set<HTMLElement>();
+
+    for (const anchor of sidebar.querySelectorAll<HTMLElement>(threadAnchorSelector)) {
+      const id = anchor.dataset.sidebarThreadId;
+      if (!id) continue;
+      const row = anchor.closest<HTMLElement>(rowSelector);
+      if (!row) continue;
+      const hideTarget = row.closest<HTMLElement>('[data-index]') ?? row;
+      if (hideTarget.dataset.sidebarSoloHidden === 'true') continue;
+
+      const isActive = activeThreadIds.has(id);
+      const isCurrent = currentThreadId !== null && id === currentThreadId;
+
+      if (isActive || isCurrent) {
+        const groupRoot = row.closest<HTMLElement>(groupRootSelector);
+        if (groupRoot) activeGroupRoots.add(groupRoot);
+      }
+
+      const dimValue = isActive ? (color ? 'active-colored' : 'active') : isCurrent ? null : 'inactive';
+      if (dimValue) {
+        if (row.dataset.sidebarSoloDim !== dimValue) row.dataset.sidebarSoloDim = dimValue;
+        liveRows.add(row);
+        dimmedRows.add(row);
+      }
+    }
+
+    const liveGroups = new Set<HTMLElement>();
+    const soloSet = state.active ? new Set(liveSoloThreads()) : null;
+    for (const group of collectVisibleGroups(sidebar)) {
+      const hasIndexedActive = (threadIndex.byGroup.get(group.key) ?? []).some(
+        t => activeThreadIds.has(t.id) && (!soloSet || soloSet.has(t.id)),
+      );
+      if (activeGroupRoots.has(group.root) || hasIndexedActive) continue;
+      if (group.dotHost.dataset.sidebarSoloDimGroup !== 'inactive') {
+        group.dotHost.dataset.sidebarSoloDimGroup = 'inactive';
+      }
+      liveGroups.add(group.dotHost);
+      dimmedGroups.add(group.dotHost);
+    }
+
+    pruneAttrSet(dimmedRows, 'data-sidebar-solo-dim', liveRows);
+    pruneAttrSet(dimmedGroups, 'data-sidebar-solo-dim-group', liveGroups);
+  }
+
   function renderContextMenu(sidebar: HTMLElement) {
     for (const item of menuItems) if (!item.isConnected) menuItems.delete(item);
     if (state?.treeOwner || !activeMenu?.trigger.isConnected) return;
@@ -650,11 +736,13 @@ export function mountSidebarSolo(doc: Document) {
     const header = sidebar?.querySelector<HTMLElement>(headerSlotSelector);
     if (!sidebar || !header || !sidebar.querySelector(threadListSelector)) {
       triggerBtn.remove();
+      dimBtn.remove();
       lastBannerKey = '';
       banner.remove();
       clearPickDecorations();
       pruneMap(groupCounts);
       pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
+      clearDimDecorations(sidebar);
       return;
     }
 
@@ -662,12 +750,27 @@ export function mountSidebarSolo(doc: Document) {
     triggerBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
     triggerBtn.dataset.soloActive = active ? 'true' : 'false';
     triggerBtn.disabled = busy || !!state?.treeOwner;
-    if (triggerBtn.parentElement !== header) header.append(triggerBtn);
+
+    const collapseGroup = header.querySelector<HTMLElement>('[data-section-style-collapse]');
+    if (collapseGroup) {
+      if (triggerBtn.previousElementSibling !== collapseGroup) collapseGroup.after(triggerBtn);
+    } else if (triggerBtn.parentElement !== header) {
+      header.append(triggerBtn);
+    }
+
+    const dimOn = Boolean(state?.dimInactive);
+    dimBtn.setAttribute('aria-pressed', dimOn ? 'true' : 'false');
+    dimBtn.dataset.dimActive = dimOn ? 'true' : 'false';
+    dimBtn.disabled = busy;
+    if (state?.activeThreadColor) dimBtn.style.setProperty('--bb-solo-dim-accent', state.activeThreadColor);
+    else dimBtn.style.removeProperty('--bb-solo-dim-accent');
+    if (dimBtn.previousElementSibling !== triggerBtn) triggerBtn.after(dimBtn);
 
     renderBanner(sidebar);
     renderGroupCounts(sidebar);
     renderPickDots(sidebar);
     renderActiveFilter(sidebar);
+    renderDimInactive(sidebar);
     renderContextMenu(sidebar);
   }
 
@@ -748,7 +851,7 @@ export function mountSidebarSolo(doc: Document) {
   }
 
   function isOwnNode(node: Node): boolean {
-    if (node === banner || node === triggerBtn || banner.contains(node)) return true;
+    if (node === banner || node === triggerBtn || node === dimBtn || banner.contains(node)) return true;
     return node instanceof win.Element && (
       node.matches('[data-sidebar-solo-dot]') ||
       node.matches('[data-sidebar-solo-count]') ||
@@ -803,7 +906,13 @@ export function mountSidebarSolo(doc: Document) {
   refresh();
 
   return {
-    update(next: SoloStateView | null, index: SidebarThreadIndex = emptyIndex, isBusy = false) {
+    update(
+      next: SoloStateView | null,
+      index: SidebarThreadIndex = emptyIndex,
+      isBusy = false,
+      activeIds: ReadonlySet<string> = new Set(),
+      openThreadId: string | null = null,
+    ) {
       state = next;
       if (state?.treeOwner) {
         picking = false;
@@ -812,6 +921,8 @@ export function mountSidebarSolo(doc: Document) {
         menuItems.clear();
       }
       threadIndex = index;
+      activeThreadIds = activeIds;
+      currentThreadId = openThreadId;
       busy = isBusy;
       refresh();
     },
@@ -821,10 +932,12 @@ export function mountSidebarSolo(doc: Document) {
       doc.removeEventListener('keydown', onKeyDown, true);
       for (const name of ['pointerdown', 'click', 'contextmenu']) doc.removeEventListener(name, trackMenuTrigger, true);
       triggerBtn.remove();
+      dimBtn.remove();
       banner.remove();
       clearPickDecorations();
       pruneMap(groupCounts);
       pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
+      clearDimDecorations(doc.querySelector<HTMLElement>(sidebarSelector));
       for (const item of menuItems) item.remove();
       menuItems.clear();
     },

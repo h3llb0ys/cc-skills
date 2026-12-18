@@ -1,18 +1,22 @@
+@import "../shared-ui/color-palette.css";
+
 [data-sidebar-solo-trigger],
+[data-sidebar-solo-dim-trigger],
 [data-sidebar-solo-banner],
 [data-sidebar-solo-dot],
 [data-sidebar-solo-count],
 [data-sidebar-solo-menu],
 .bb-solo-settings {
   --bb-solo-accent: #f59e0b;
+  --bb-solo-dim-accent: #22c55e;
 }
 
-/* Sidebar header trigger button — coexists cleanly with Section Style collapse controls */
-[data-sidebar-solo-trigger] {
+/* Sidebar header trigger buttons — coexist cleanly with Section Style collapse controls */
+[data-sidebar-solo-trigger],
+[data-sidebar-solo-dim-trigger] {
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  margin-inline-start: auto;
   width: var(--bb-sidebar-control-size, 28px);
   height: var(--bb-sidebar-control-size, 28px);
   padding: 0;
@@ -25,12 +29,17 @@
   app-region: no-drag;
 }
 
-[data-testid="sidebar-header-slot"]:has([data-section-style-collapse]) [data-sidebar-solo-trigger] {
+[data-sidebar-solo-trigger] { margin-inline-start: auto; }
+[data-sidebar-solo-dim-trigger] { margin-inline-start: 4px; }
+
+[data-section-style-collapse] ~ [data-sidebar-solo-trigger] {
   margin-inline-start: 4px;
 }
 
-[data-sidebar-solo-trigger]:hover { background: var(--sidebar-accent, var(--accent)); }
-[data-sidebar-solo-trigger]:focus-visible { outline: 1px solid var(--ring); outline-offset: -2px; }
+[data-sidebar-solo-trigger]:hover,
+[data-sidebar-solo-dim-trigger]:hover { background: var(--sidebar-accent, var(--accent)); }
+[data-sidebar-solo-trigger]:focus-visible,
+[data-sidebar-solo-dim-trigger]:focus-visible { outline: 1px solid var(--ring); outline-offset: -2px; }
 
 [data-sidebar-solo-trigger][data-solo-active="true"] {
   color: var(--bb-solo-accent);
@@ -38,7 +47,14 @@
   background: color-mix(in srgb, var(--bb-solo-accent) 14%, transparent);
 }
 
-[data-sidebar-solo-trigger] svg {
+[data-sidebar-solo-dim-trigger][data-dim-active="true"] {
+  color: var(--bb-solo-dim-accent);
+  border-color: color-mix(in srgb, var(--bb-solo-dim-accent) 48%, var(--border));
+  background: color-mix(in srgb, var(--bb-solo-dim-accent) 14%, transparent);
+}
+
+[data-sidebar-solo-trigger] svg,
+[data-sidebar-solo-dim-trigger] svg {
   width: var(--bb-sidebar-control-icon-size, 16px);
   height: var(--bb-sidebar-control-icon-size, 16px);
 }
@@ -211,8 +227,26 @@
   outline: none;
 }
 
+/* Dim inactive threads mode (stacks with Solo) */
+[data-sidebar-solo-dim="inactive"] { opacity: 0.32; transition: opacity 0.14s ease; }
+[data-sidebar-solo-dim="inactive"]:hover { opacity: 0.85; }
+[data-sidebar-solo-dim-group="inactive"] { opacity: 0.45; transition: opacity 0.14s ease; }
+[data-sidebar-solo-dim-group="inactive"]:hover { opacity: 0.9; }
+[data-sidebar-solo-dim="active-colored"] .bb-thread-title { color: var(--bb-solo-active-color) !important; }
+
 /* Settings screen */
 .bb-solo-settings { font-size: 13px; display: flex; flex-direction: column; gap: 12px; }
+.bb-solo-dim-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.bb-solo-checkbox { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer; }
+.bb-solo-color-block { display: flex; flex-direction: column; gap: 6px; }
+.bb-solo-color-label { font-size: 12px; font-weight: 600; }
+.bb-solo-color-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .bb-solo-settings-hint { margin: 0; font-size: 12px; color: var(--muted-foreground); }
 .bb-solo-settings-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .bb-solo-settings-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted-foreground); }

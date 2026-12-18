@@ -51,6 +51,9 @@ const inactiveState: SoloStateView = {
   active: false,
   soloThreads: [],
   lastSoloThreads: [],
+  dimInactive: false,
+  activeThreadColor: null,
+  dimIncludeUnread: true,
   organizationMode: 'chronological',
   availableGroups: [
     { key: 'section:s1', name: 'Fraudcore', kind: 'section' },
@@ -202,4 +205,67 @@ test('task focus disables manual picking even if the picker was open when focus 
   controller.update(inactiveState, sampleIndex);
   assert.equal(trigger.disabled, false);
   controller.dispose();
+});
+
+test('dim inactive mode dims non-active threads, highlights active color, and stacks with Solo', () => {
+  const dom = createSidebarDom();
+  const doc = dom.window.document;
+  const actions: SoloActionDetail[] = [];
+  dom.window.addEventListener(soloActionEvent, event => {
+    actions.push((event as CustomEvent<SoloActionDetail>).detail);
+  });
+
+  const controller = mountSidebarSolo(doc);
+  controller.update(inactiveState, sampleIndex, false, new Set(['t1']));
+
+  const dimBtn = doc.querySelector<HTMLButtonElement>('[data-sidebar-solo-dim-trigger]')!;
+  assert.ok(dimBtn);
+  dimBtn.click();
+  assert.deepEqual(actions, [{ type: 'toggleDim', dimInactive: true }]);
+
+  // Stack Solo (t1 + t2) with Dim Inactive (only t1 active), open thread t2 stays bright without active color
+  controller.update(
+    {
+      ...inactiveState,
+      active: true,
+      soloThreads: ['t1', 't2'],
+      dimInactive: true,
+      activeThreadColor: '#22c55e',
+    },
+    sampleIndex,
+    false,
+    new Set(['t1']),
+    't2',
+  );
+
+  const sidebar = doc.querySelector<HTMLElement>('[data-testid="app-sidebar-body"]')!;
+  assert.equal(sidebar.style.getPropertyValue('--bb-solo-active-color'), '#22c55e');
+
+  const rowT1 = doc.querySelector('a[data-sidebar-thread-id="t1"]')!.closest('[data-sidebar-rename-row]')!;
+  const rowT2 = doc.querySelector('a[data-sidebar-thread-id="t2"]')!.closest('[data-sidebar-rename-row]')!;
+  const rowT3 = doc.querySelector('a[data-sidebar-thread-id="t3"]')!.closest('[data-sidebar-rename-row]')!;
+
+  assert.equal(rowT1.getAttribute('data-sidebar-solo-dim'), 'active-colored');
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-dim'), null);
+  assert.equal(rowT3.getAttribute('data-sidebar-solo-hidden'), 'true');
+  assert.equal(rowT3.getAttribute('data-sidebar-solo-dim'), null);
+
+  // Collapsed section (no thread rows in DOM) with an active thread in index stays bright; keep color set for dispose check
+  doc.querySelector('[data-sidebar-section-id="s2"] [data-sidebar-rename-row]')?.remove();
+  controller.update(
+    { ...inactiveState, dimInactive: true, activeThreadColor: '#22c55e' },
+    sampleIndex,
+    false,
+    new Set(['t3']),
+  );
+  const s2Header = doc.querySelector('[data-sidebar-section-id="s2"] .flex')!;
+  const s1Header = doc.querySelector('[data-sidebar-section-id="s1"] .flex')!;
+  assert.equal(s2Header.getAttribute('data-sidebar-solo-dim-group'), null);
+  assert.equal(s1Header.getAttribute('data-sidebar-solo-dim-group'), 'inactive');
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-dim'), 'inactive');
+
+  controller.dispose();
+  assert.equal(doc.querySelector('[data-sidebar-solo-dim-trigger]'), null);
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-dim'), null);
+  assert.equal(sidebar.style.getPropertyValue('--bb-solo-active-color'), '');
 });

@@ -10,6 +10,7 @@ export const groupKeySchema = z
   .regex(groupKeyPattern, 'Некорректный ключ группы сайдбара');
 
 export const threadIdSchema = z.string().trim().min(1).max(200);
+export const hexColorSchema = z.string().trim().regex(/^#[0-9a-fA-F]{6}$/, 'Некорректный hex-цвет');
 
 export type GroupKey = z.infer<typeof groupKeySchema>;
 
@@ -27,6 +28,12 @@ export const storedSoloStateSchema = z.object({
   soloThreads: z.array(threadIdSchema).max(2000).default([]),
   savedHiddenGroups: z.array(groupKeySchema).max(10000).nullable(),
   lastSoloThreads: z.array(threadIdSchema).max(2000).default([]),
+  dimInactive: z.boolean().default(false),
+  activeThreadColor: z
+    .unknown()
+    .transform(value => (typeof value === 'string' && hexColorSchema.safeParse(value).success ? value : null))
+    .default(null),
+  dimIncludeUnread: z.boolean().default(true),
 });
 
 export type StoredSoloState = z.infer<typeof storedSoloStateSchema>;
@@ -36,6 +43,9 @@ export const soloStateViewSchema = z.object({
   treeOwner: z.string().max(512).nullable().optional(),
   soloThreads: z.array(threadIdSchema),
   lastSoloThreads: z.array(threadIdSchema),
+  dimInactive: z.boolean(),
+  activeThreadColor: hexColorSchema.nullable(),
+  dimIncludeUnread: z.boolean(),
   organizationMode: z.string(),
   availableGroups: z.array(groupItemSchema),
   hiddenGroups: z.array(groupKeySchema),
@@ -52,6 +62,16 @@ export interface SidebarThreadLike {
   isPinned: boolean;
   isHidden: boolean;
   isArchived: boolean;
+  status?: string;
+  runtimeStatus?: string;
+  hasPendingInteraction?: boolean;
+  isUnread?: boolean;
+  activity?: {
+    workflows: number;
+    backgroundAgents: number;
+    backgroundCommands: number;
+    planMode?: number;
+  };
   host?: { id: string; name: string } | null;
 }
 
@@ -75,6 +95,9 @@ export const emptyStoredState: StoredSoloState = {
   soloThreads: [],
   savedHiddenGroups: null,
   lastSoloThreads: [],
+  dimInactive: false,
+  activeThreadColor: null,
+  dimIncludeUnread: true,
 };
 
 export function uniqueKeys(keys: readonly string[]): string[] {
@@ -100,6 +123,9 @@ export function decodeStoredState(raw: unknown): StoredSoloState {
     soloThreads: uniqueKeys(parsed.data.soloThreads),
     savedHiddenGroups: parsed.data.savedHiddenGroups ? uniqueKeys(parsed.data.savedHiddenGroups) : null,
     lastSoloThreads: uniqueKeys(parsed.data.lastSoloThreads),
+    dimInactive: parsed.data.dimInactive,
+    activeThreadColor: parsed.data.activeThreadColor,
+    dimIncludeUnread: parsed.data.dimIncludeUnread,
   };
 }
 
@@ -195,6 +221,43 @@ export type PickState = 'all' | 'partial' | 'none';
 export function pickState(selected: number, total: number): PickState {
   if (total > 0 && selected >= total) return 'all';
   return selected > 0 ? 'partial' : 'none';
+}
+
+const busyStatuses = new Set(['starting', 'active', 'stopping', 'provisioning', 'waiting-for-host']);
+
+export function isThreadActive(thread: SidebarThreadLike, includeUnread: boolean): boolean {
+  if (thread.status && busyStatuses.has(thread.status)) return true;
+  if (thread.runtimeStatus && busyStatuses.has(thread.runtimeStatus)) return true;
+  if (thread.hasPendingInteraction) return true;
+  const act = thread.activity;
+  if (act && (act.workflows > 0 || act.backgroundAgents > 0 || act.backgroundCommands > 0)) return true;
+  if (includeUnread && thread.isUnread) return true;
+  return false;
+}
+
+export function collectActiveThreadIds(
+  rawThreads: readonly SidebarThreadLike[],
+  includeUnread: boolean,
+): Set<string> {
+  const nonArchived = rawThreads.filter(t => !t.isHidden && !t.isArchived);
+  const byId = new Map(nonArchived.map(t => [t.id, t]));
+  const active = new Set<string>();
+
+  for (const thread of nonArchived) {
+    if (!isThreadActive(thread, includeUnread)) continue;
+    active.add(thread.id);
+    // Keep ancestors bright when a nested subthread is active.
+    let curr = thread.parentThreadId;
+    const guard = new Set<string>([thread.id]);
+    while (curr && !guard.has(curr)) {
+      guard.add(curr);
+      const parent = byId.get(curr);
+      if (!parent) break;
+      active.add(parent.id);
+      curr = parent.parentThreadId;
+    }
+  }
+  return active;
 }
 
 export function resolveKeepGroupsForThreads(

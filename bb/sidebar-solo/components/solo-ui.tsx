@@ -1,7 +1,9 @@
+import { ColorPalette } from '../../shared-ui/color-palette';
 import { useEffect, useMemo, useState } from 'react';
 import {
   experimental_useRpcQuery,
   experimental_useSidebarThreads,
+  useBbContext,
   useRealtime,
   useRpc,
 } from '@get-bb/plugin-sdk/app';
@@ -9,6 +11,7 @@ import { rpcContract } from '../server';
 import {
   visibleSoloThreads,
   buildSidebarThreadIndex,
+  collectActiveThreadIds,
   pickState,
   resolveKeepGroupsForThreads,
   type PickState,
@@ -20,11 +23,13 @@ import { mountSidebarSolo, soloActionEvent, type SoloActionDetail } from '../lib
 let controller: ReturnType<typeof mountSidebarSolo> | undefined;
 let latestState: SoloStateView | null = null;
 let latestIndex: SidebarThreadIndex | undefined;
+let latestActiveIds: ReadonlySet<string> = new Set();
+let latestOpenThreadId: string | null = null;
 let latestBusy = false;
 
 export function mountSoloContentScript() {
   controller = mountSidebarSolo(document);
-  controller.update(latestState, latestIndex, latestBusy);
+  controller.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId);
   return () => {
     controller?.dispose();
     controller = undefined;
@@ -37,6 +42,19 @@ function useSoloQuery() {
     void query.refetch();
   });
   return query;
+}
+
+function useSidebarIndex(organizationMode: string) {
+  const { threads, projects } = experimental_useSidebarThreads();
+  const personalProjectIds = useMemo(
+    () => new Set(projects.filter(p => p.isPersonal).map(p => p.id)),
+    [projects],
+  );
+  const threadIndex = useMemo(
+    () => buildSidebarThreadIndex(threads, organizationMode, personalProjectIds),
+    [threads, organizationMode, personalProjectIds],
+  );
+  return { threads, threadIndex };
 }
 
 function TargetGlyph({ state = 'all' }: { state?: PickState }) {
@@ -55,25 +73,25 @@ function TargetGlyph({ state = 'all' }: { state?: PickState }) {
 export function SoloOverlay() {
   const rpc = useRpc<typeof rpcContract>();
   const query = useSoloQuery();
-  const { threads, projects } = experimental_useSidebarThreads();
+  const { threadId: openThreadId } = useBbContext();
   const [busy, setBusy] = useState(false);
 
   const organizationMode = query.data?.organizationMode ?? latestState?.organizationMode ?? 'chronological';
-  const personalProjectIds = useMemo(
-    () => new Set(projects.filter(p => p.isPersonal).map(p => p.id)),
-    [projects],
-  );
-  const threadIndex = useMemo(
-    () => buildSidebarThreadIndex(threads, organizationMode, personalProjectIds),
-    [threads, organizationMode, personalProjectIds],
+  const dimIncludeUnread = query.data?.dimIncludeUnread ?? latestState?.dimIncludeUnread ?? true;
+  const { threads, threadIndex } = useSidebarIndex(organizationMode);
+  const activeThreadIds = useMemo(
+    () => collectActiveThreadIds(threads, dimIncludeUnread),
+    [threads, dimIncludeUnread],
   );
 
   useEffect(() => {
     if (!busy && query.data) latestState = query.data;
     latestIndex = threadIndex;
+    latestActiveIds = activeThreadIds;
+    latestOpenThreadId = openThreadId;
     latestBusy = busy;
-    controller?.update(latestState, latestIndex, latestBusy);
-  }, [query.data, threadIndex, busy]);
+    controller?.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId);
+  }, [query.data, threadIndex, activeThreadIds, openThreadId, busy]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -84,8 +102,10 @@ export function SoloOverlay() {
         try {
           latestState = detail.type === 'setSolo'
             ? await rpc.call('setSolo', { threadIds: detail.threadIds, keepGroups: detail.keepGroups })
-            : await rpc.call('stopSolo', null);
-          controller?.update(latestState, latestIndex, true);
+            : detail.type === 'toggleDim'
+              ? await rpc.call('setDimConfig', { dimInactive: detail.dimInactive })
+              : await rpc.call('stopSolo', null);
+          controller?.update(latestState, latestIndex, true, latestActiveIds, latestOpenThreadId);
           await query.refetch();
         } catch (err) {
           console.error('[sidebar-solo] RPC failed:', err);
@@ -105,21 +125,12 @@ export function SoloOverlay() {
 export function SoloSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const query = useSoloQuery();
-  const { threads, projects } = experimental_useSidebarThreads();
   const [selected, setSelected] = useState<string[]>([]);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = query.data;
-
-  const personalProjectIds = useMemo(
-    () => new Set(projects.filter(p => p.isPersonal).map(p => p.id)),
-    [projects],
-  );
-  const threadIndex = useMemo(
-    () => buildSidebarThreadIndex(threads, data?.organizationMode ?? 'chronological', personalProjectIds),
-    [threads, data?.organizationMode, personalProjectIds],
-  );
+  const { threadIndex } = useSidebarIndex(data?.organizationMode ?? 'chronological');
 
   useEffect(() => {
     if (!data || dirty) return;
@@ -142,12 +153,17 @@ export function SoloSettings() {
     });
   }
 
-  async function runAction(work: () => Promise<unknown>, fallbackError: string, clearSelection = false) {
+  async function runAction(
+    work: () => Promise<unknown>,
+    fallbackError: string,
+    options?: { resetDirty?: boolean; clearSelection?: boolean },
+  ) {
+    const { resetDirty = true, clearSelection = false } = options ?? {};
     setBusy(true);
     setError(null);
     try {
       await work();
-      setDirty(false);
+      if (resetDirty) setDirty(false);
       if (clearSelection) setSelected([]);
       await query.refetch();
     } catch (err) {
@@ -185,6 +201,59 @@ export function SoloSettings() {
 
   return (
     <div className="bb-solo-settings" data-bb-plugin="sidebar-solo">
+      <div className="bb-solo-dim-section">
+        <div className="bb-solo-settings-status">
+          <span className="bb-solo-settings-badge" data-active={data.dimInactive ? 'true' : 'false'}>
+            {data.dimInactive ? 'Затенение неактивных включено' : 'Затенение неактивных выключено'}
+          </span>
+          <button
+            type="button"
+            className="bb-solo-btn"
+            disabled={busy}
+            onClick={() =>
+              void runAction(
+                () => rpc.call('setDimConfig', { dimInactive: !data.dimInactive }),
+                'Не удалось переключить затенение',
+                { resetDirty: false },
+              )}
+          >
+            {data.dimInactive ? 'Выключить' : 'Включить'}
+          </button>
+        </div>
+
+        <label className="bb-solo-checkbox">
+          <input
+            type="checkbox"
+            checked={data.dimIncludeUnread}
+            disabled={busy}
+            onChange={event =>
+              void runAction(
+                () => rpc.call('setDimConfig', { dimIncludeUnread: event.target.checked }),
+                'Не удалось сохранить настройку непрочитанных',
+                { resetDirty: false },
+              )}
+          />
+          <span>Считать непрочитанные треды активными</span>
+        </label>
+
+        <div className="bb-solo-color-block">
+          <div className="bb-solo-color-label">Цвет текста активных тредов</div>
+          <fieldset className="bb-solo-color-fieldset" disabled={busy}>
+            <ColorPalette
+              color={data.activeThreadColor}
+              commitCustomColor
+              resetLabel="По умолчанию"
+              onChange={color =>
+                void runAction(
+                  () => rpc.call('setDimConfig', { activeThreadColor: color }),
+                  'Не удалось сохранить цвет активных тредов',
+                  { resetDirty: false },
+                )}
+            />
+          </fieldset>
+        </div>
+      </div>
+
       <p className="bb-solo-settings-hint">
         Выбирайте секции целиком или отдельные треды. Пустые секции скрываются через нативный hiddenGroups, чужие
         треды в частично выбранных секциях сворачиваются. Pinned всегда остаётся видимым.
@@ -215,7 +284,12 @@ export function SoloSettings() {
               type="button"
               className="bb-solo-btn"
               disabled={busy}
-              onClick={() => void runAction(() => rpc.call('stopSolo', null), 'Не удалось выключить Solo', true)}
+              onClick={() =>
+                void runAction(
+                  () => rpc.call('stopSolo', null),
+                  'Не удалось выключить Solo',
+                  { clearSelection: true },
+                )}
             >
               Stop Soloing
             </button>

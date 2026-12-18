@@ -9,4 +9,5 @@ Sidebar Solo adds GitKraken-style focus mode for sections/projects and individua
 - Or open a section or thread menu and choose **Solo** / **Убрать из Solo** / **Stop Soloing**.
 - Active Solo shows a `Soloing N/M` thread counter banner above the list and `selected/total` counts on each section, with **Настроить** and **Stop Soloing**.
 - Groups with zero selected threads hide via `thread-list`'s `hiddenGroups` (restored from snapshot on **Stop Soloing**); non-selected rows inside partially selected groups collapse to `0px`. `Pinned` remains visible.
-- Settings → Plugins → Sidebar Solo also lets you toggle sections/threads, stop Solo, or resume the last Solo selection.
+- Click `⚡` in the sidebar header to dim inactive threads while keeping active (running/pending/optional unread) threads bright and optionally colored with a single text color picked via the shared color palette in Settings. Stacks on top of Solo.
+- Settings → Plugins → Sidebar Solo also lets you toggle sections/threads, stop Solo, resume the last Solo selection, toggle dim-inactive and unread handling, and pick the active thread text color.
