@@ -344,7 +344,7 @@ function Board({
     }
     if (!thread && tasks.length === 1) {
       const row = tasks[0];
-      const author = row.last?.step === "done" && row.last.author;
+      const author = (row.run ?? row.last)?.author;
       if (author && !row.conflict && row.ids.includes(author) &&
           row.related.some(t => t.id === author && !t.isArchived && !t.isHidden)) thread = author;
     }

@@ -50,7 +50,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   useSidebarSplitLayout: () => null,
   experimental_useRpcMutation: () => ({}),
   experimental_useRpcKeyedQuery: ({ method }: { method: string }) =>
-    method === "worktreeContexts" ? { data: contexts } : {},
+    method === "worktreeContexts" ? { data: contexts } : { refetch: async () => {} },
   experimental_ThreadActionsMenu: () => null,
   UrlLink: () => null,
   useRpc: () => ({ call }),
@@ -1110,13 +1110,17 @@ it("detects concurrent changes during reset even without prior edits", () => {
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
 
-it("closes from the row menu via the linked completed author when the board has no active chat", async () => {
+it.each([
+  { step: "done" },
+  { step: "4", paused: true, error: "HTTP 409: Thread is already active" },
+  { step: "4", paused: false },
+])("allows manual Companion closure via the linked author with run %j", async (state) => {
   chat = null;
   workKeys = ["DEV-1"];
   threads = [{ ...author, displayTitle: "DEV-1 · Author" }];
   const task = run();
   task.request.key = "DEV-1";
-  rows = [{ ...task, step: "done", author: author.id }];
+  rows = [{ ...task, ...state, author: author.id }];
   send.mockResolvedValue({ delivery: "sent" });
   render(<Board subPath="" />);
   const row = within(screen.getByLabelText("Выбрать DEV-1").closest("article")!);

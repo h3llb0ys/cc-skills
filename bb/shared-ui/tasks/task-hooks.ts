@@ -134,8 +134,7 @@ export function useLive(includeUnbound = false, feed?: Feed) {
     }
     const blocked = temporary
       ? "Закрытие доступно после регистрации в Work"
-      : (run ? "Сначала заверши запуск" : "") ||
-        task.problem ||
+      : task.problem ||
         (data?.tasks.some(t => t.parent === task.id) ? "Сначала закрой подзадачи" : "");
     // Attention follows descendants. A launch must start from a bound, available thread.
     const launchThread =
@@ -266,6 +265,7 @@ export function useBoard(feed?: Feed) {
     const ready =
       known &&
       !row.blocked &&
+      !row.run &&
       !row.last?.continuable &&
       !row.live.reason &&
       !row.live.running &&
