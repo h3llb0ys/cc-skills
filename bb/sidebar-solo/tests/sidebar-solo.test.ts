@@ -54,6 +54,8 @@ const inactiveState: SoloStateView = {
   dimInactive: false,
   activeThreadColor: null,
   dimIncludeUnread: true,
+  dimIncludeSubthreads: true,
+  hideCompleted: false,
   organizationMode: 'chronological',
   availableGroups: [
     { key: 'section:s1', name: 'Fraudcore', kind: 'section' },
@@ -268,4 +270,41 @@ test('dim inactive mode dims non-active threads, highlights active color, and st
   assert.equal(doc.querySelector('[data-sidebar-solo-dim-trigger]'), null);
   assert.equal(rowT2.getAttribute('data-sidebar-solo-dim'), null);
   assert.equal(sidebar.style.getPropertyValue('--bb-solo-active-color'), '');
+});
+
+test('hideCompleted button toggles mode and hides completed threads (with subthreads) alongside Solo', () => {
+  const dom = createSidebarDom();
+  const doc = dom.window.document;
+  const actions: SoloActionDetail[] = [];
+  dom.window.addEventListener(soloActionEvent, event => {
+    actions.push((event as CustomEvent<SoloActionDetail>).detail);
+  });
+
+  const controller = mountSidebarSolo(doc);
+  controller.update(inactiveState, sampleIndex);
+
+  const hideBtn = doc.querySelector<HTMLButtonElement>('[data-sidebar-solo-hide-completed-trigger]')!;
+  assert.ok(hideBtn);
+  hideBtn.click();
+  assert.deepEqual(actions, [{ type: 'toggleHideCompleted', hideCompleted: true }]);
+
+  controller.update(
+    { ...inactiveState, hideCompleted: true },
+    sampleIndex,
+    false,
+    new Set(),
+    null,
+    new Set(['t1', 't2']),
+  );
+
+  const rowT1 = doc.querySelector('a[data-sidebar-thread-id="t1"]')!.closest('[data-sidebar-rename-row]')!;
+  const rowT2 = doc.querySelector('a[data-sidebar-thread-id="t2"]')!.closest('[data-sidebar-rename-row]')!;
+  const rowT3 = doc.querySelector('a[data-sidebar-thread-id="t3"]')!.closest('[data-sidebar-rename-row]')!;
+  assert.equal(rowT1.getAttribute('data-sidebar-solo-hidden'), 'true');
+  assert.equal(rowT2.getAttribute('data-sidebar-solo-hidden'), 'true');
+  assert.equal(rowT3.getAttribute('data-sidebar-solo-hidden'), null);
+
+  controller.dispose();
+  assert.equal(doc.querySelector('[data-sidebar-solo-hide-completed-trigger]'), null);
+  assert.equal(rowT1.getAttribute('data-sidebar-solo-hidden'), null);
 });

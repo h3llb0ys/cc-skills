@@ -13,7 +13,8 @@ export const soloActionEvent = 'sidebar-solo:action';
 export type SoloActionDetail =
   | { type: 'setSolo'; threadIds: string[]; keepGroups: string[] }
   | { type: 'stopSolo' }
-  | { type: 'toggleDim'; dimInactive: boolean };
+  | { type: 'toggleDim'; dimInactive: boolean }
+  | { type: 'toggleHideCompleted'; hideCompleted: boolean };
 
 const sidebarSelector = '[data-testid="app-sidebar-body"]';
 const topRowSelector = '[data-testid="app-sidebar-top-reserve-row"]';
@@ -40,6 +41,12 @@ const zapIconSvg =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
   'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
   '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>';
+
+const hideCompletedIconSvg =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<circle cx="12" cy="12" r="9"></circle>' +
+  '<path d="m9 12 2 2 4-4"></path></svg>';
 
 const emptyIndex: SidebarThreadIndex = {
   totalThreads: 0,
@@ -188,6 +195,7 @@ export function mountSidebarSolo(doc: Document) {
   let state: SoloStateView | null = null;
   let threadIndex: SidebarThreadIndex = emptyIndex;
   let activeThreadIds: ReadonlySet<string> = new Set();
+  let completedThreadIds: ReadonlySet<string> = new Set();
   let currentThreadId: string | null = null;
   let picking = false;
   let picked = new Set<string>();
@@ -225,6 +233,16 @@ export function mountSidebarSolo(doc: Document) {
   dimBtn.innerHTML = zapIconSvg;
   dimBtn.addEventListener('click', () => {
     if (!busy) dispatchAction({ type: 'toggleDim', dimInactive: !state?.dimInactive });
+  });
+
+  const hideCompletedBtn = doc.createElement('button');
+  hideCompletedBtn.type = 'button';
+  hideCompletedBtn.dataset.sidebarSoloHideCompletedTrigger = '';
+  hideCompletedBtn.title = 'Скрывать завершённые задачи и смерженные MR';
+  hideCompletedBtn.setAttribute('aria-label', 'Скрывать завершённые задачи и смерженные MR');
+  hideCompletedBtn.innerHTML = hideCompletedIconSvg;
+  hideCompletedBtn.addEventListener('click', () => {
+    if (!busy) dispatchAction({ type: 'toggleHideCompleted', hideCompleted: !state?.hideCompleted });
   });
 
   const banner = doc.createElement('div');
@@ -563,16 +581,21 @@ export function mountSidebarSolo(doc: Document) {
 
   function renderActiveFilter(sidebar: HTMLElement) {
     const soloIds = liveSoloThreads();
-    if (!state?.active || picking || soloIds.length === 0) {
+    const filterBySolo = Boolean(state?.active) && !picking && soloIds.length > 0;
+    const filterByCompleted = Boolean(state?.hideCompleted) && !picking && completedThreadIds.size > 0;
+
+    if (!filterBySolo && !filterByCompleted) {
       pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden');
       return;
     }
 
-    const visibleSolo = expandVisibleSoloThreads(soloIds, threadIndex);
+    const visibleSolo = filterBySolo ? expandVisibleSoloThreads(soloIds, threadIndex) : null;
     const liveHidden = new Set<HTMLElement>();
 
     for (const item of collectVisibleThreads(sidebar, threadIndex)) {
-      if (!visibleSolo.has(item.id)) {
+      const hiddenBySolo = visibleSolo !== null && !visibleSolo.has(item.id);
+      const hiddenByCompleted = filterByCompleted && completedThreadIds.has(item.id);
+      if (hiddenBySolo || hiddenByCompleted) {
         if (item.hideTarget.dataset.sidebarSoloHidden !== 'true') {
           item.hideTarget.dataset.sidebarSoloHidden = 'true';
         }
@@ -634,9 +657,13 @@ export function mountSidebarSolo(doc: Document) {
 
     const liveGroups = new Set<HTMLElement>();
     const soloSet = state.active ? new Set(liveSoloThreads()) : null;
+    const hideCompletedOn = Boolean(state.hideCompleted);
     for (const group of collectVisibleGroups(sidebar)) {
       const hasIndexedActive = (threadIndex.byGroup.get(group.key) ?? []).some(
-        t => activeThreadIds.has(t.id) && (!soloSet || soloSet.has(t.id)),
+        t =>
+          activeThreadIds.has(t.id) &&
+          (!soloSet || soloSet.has(t.id)) &&
+          (!hideCompletedOn || !completedThreadIds.has(t.id)),
       );
       if (activeGroupRoots.has(group.root) || hasIndexedActive) continue;
       if (group.dotHost.dataset.sidebarSoloDimGroup !== 'inactive') {
@@ -737,6 +764,7 @@ export function mountSidebarSolo(doc: Document) {
     if (!sidebar || !header || !sidebar.querySelector(threadListSelector)) {
       triggerBtn.remove();
       dimBtn.remove();
+      hideCompletedBtn.remove();
       lastBannerKey = '';
       banner.remove();
       clearPickDecorations();
@@ -765,6 +793,12 @@ export function mountSidebarSolo(doc: Document) {
     if (state?.activeThreadColor) dimBtn.style.setProperty('--bb-solo-dim-accent', state.activeThreadColor);
     else dimBtn.style.removeProperty('--bb-solo-dim-accent');
     if (dimBtn.previousElementSibling !== triggerBtn) triggerBtn.after(dimBtn);
+
+    const hideCompletedOn = Boolean(state?.hideCompleted);
+    hideCompletedBtn.setAttribute('aria-pressed', hideCompletedOn ? 'true' : 'false');
+    hideCompletedBtn.dataset.hideCompletedActive = hideCompletedOn ? 'true' : 'false';
+    hideCompletedBtn.disabled = busy;
+    if (hideCompletedBtn.previousElementSibling !== dimBtn) dimBtn.after(hideCompletedBtn);
 
     renderBanner(sidebar);
     renderGroupCounts(sidebar);
@@ -851,7 +885,7 @@ export function mountSidebarSolo(doc: Document) {
   }
 
   function isOwnNode(node: Node): boolean {
-    if (node === banner || node === triggerBtn || node === dimBtn || banner.contains(node)) return true;
+    if (node === banner || node === triggerBtn || node === dimBtn || node === hideCompletedBtn || banner.contains(node)) return true;
     return node instanceof win.Element && (
       node.matches('[data-sidebar-solo-dot]') ||
       node.matches('[data-sidebar-solo-count]') ||
@@ -912,6 +946,7 @@ export function mountSidebarSolo(doc: Document) {
       isBusy = false,
       activeIds: ReadonlySet<string> = new Set(),
       openThreadId: string | null = null,
+      completedIds: ReadonlySet<string> = new Set(),
     ) {
       state = next;
       if (state?.treeOwner) {
@@ -923,6 +958,7 @@ export function mountSidebarSolo(doc: Document) {
       threadIndex = index;
       activeThreadIds = activeIds;
       currentThreadId = openThreadId;
+      completedThreadIds = completedIds;
       busy = isBusy;
       refresh();
     },
@@ -933,6 +969,7 @@ export function mountSidebarSolo(doc: Document) {
       for (const name of ['pointerdown', 'click', 'contextmenu']) doc.removeEventListener(name, trackMenuTrigger, true);
       triggerBtn.remove();
       dimBtn.remove();
+      hideCompletedBtn.remove();
       banner.remove();
       clearPickDecorations();
       pruneMap(groupCounts);

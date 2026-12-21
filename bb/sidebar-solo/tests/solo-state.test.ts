@@ -122,6 +122,20 @@ test('collectActiveThreadIds marks running, pending, activity, unread (optional)
   assert.deepEqual([...collectActiveThreadIds(threads, false)].sort(), ['bg', 'c', 'p', 'pend', 'prov']);
 });
 
+test('collectActiveThreadIds highlights descendants of active threads only when includeSubthreads is true', async () => {
+  const { collectActiveThreadIds } = await import('../lib/solo-state');
+  const threads: SidebarThreadLike[] = [
+    { id: 'root', displayTitle: 'Active Root', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'active' },
+    { id: 'child', displayTitle: 'Idle Child', projectId: 'p1', sectionId: 's1', parentThreadId: 'root', isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+    { id: 'grand', displayTitle: 'Idle Grandchild', projectId: 'p1', sectionId: 's1', parentThreadId: 'child', isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+    { id: 'p2', displayTitle: 'Idle Parent', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+    { id: 'c1', displayTitle: 'Active Child', projectId: 'p1', sectionId: 's1', parentThreadId: 'p2', isPinned: false, isHidden: false, isArchived: false, status: 'active' },
+    { id: 'c2', displayTitle: 'Idle Sibling', projectId: 'p1', sectionId: 's1', parentThreadId: 'p2', isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+  ];
+  assert.deepEqual([...collectActiveThreadIds(threads, false, true)].sort(), ['c1', 'child', 'grand', 'p2', 'root']);
+  assert.deepEqual([...collectActiveThreadIds(threads, false, false)].sort(), ['c1', 'p2', 'root']);
+});
+
 test('decodeStoredState falls back invalid activeThreadColor to null without losing Solo snapshot', () => {
   const decoded = decodeStoredState({
     active: true,
@@ -137,6 +151,44 @@ test('decodeStoredState falls back invalid activeThreadColor to null without los
   assert.equal(decoded.activeThreadColor, null);
   assert.equal(decoded.dimInactive, true);
   assert.equal(decoded.dimIncludeUnread, false);
+});
+
+test('collectCompletedRootIds matches done/completed Jira OR merged GitLab MR', async () => {
+  const { collectCompletedRootIds } = await import('../lib/solo-state');
+  const jira = {
+    t_jira_done: [{ workflowStatus: { category: 'done' } }],
+    t_jira_completed: [{ workflowStatus: { category: 'completed' } }],
+    t_jira_mixed: [{ workflowStatus: { category: 'done' } }, { workflowStatus: { category: 'indeterminate' } }],
+    t_or_mr: [{ workflowStatus: { category: 'indeterminate' } }],
+  };
+  const mr = {
+    t_mr_merged: { links: [{ state: 'merged' }] },
+    t_mr_mixed: { links: [{ state: 'merged' }, { state: 'opened' }] },
+    t_or_mr: { links: [{ state: 'merged' }] },
+  };
+  const ids = ['t_jira_done', 't_jira_completed', 't_jira_mixed', 't_mr_merged', 't_mr_mixed', 't_or_mr', 't_plain'];
+  assert.deepEqual(
+    collectCompletedRootIds(ids, jira, mr).sort(),
+    ['t_jira_completed', 't_jira_done', 't_mr_merged', 't_or_mr'],
+  );
+});
+
+test('isJiraTaskCompleted rejects partial cache when expectedCount exceeds resolved issues', async () => {
+  const { isJiraTaskCompleted } = await import('../lib/solo-state');
+  assert.equal(isJiraTaskCompleted([{ workflowStatus: { category: 'done' } }], 2), false);
+  assert.equal(isJiraTaskCompleted([{ workflowStatus: { category: 'done' } }], 1), true);
+  assert.equal(isJiraTaskCompleted([], 0), false);
+});
+
+test('excluding hidden completed child prevents idle parent from staying active in Dim mode', async () => {
+  const { collectActiveThreadIds } = await import('../lib/solo-state');
+  const threads: SidebarThreadLike[] = [
+    { id: 'parent', displayTitle: 'Idle Parent', projectId: 'p1', sectionId: 's1', parentThreadId: null, isPinned: false, isHidden: false, isArchived: false, status: 'idle' },
+    { id: 'child', displayTitle: 'Unread Merged Child', projectId: 'p1', sectionId: 's1', parentThreadId: 'parent', isPinned: false, isHidden: false, isArchived: false, status: 'idle', isUnread: true },
+  ];
+  const hiddenCompleted = new Set(['child']);
+  const visible = threads.filter(t => !hiddenCompleted.has(t.id));
+  assert.deepEqual([...collectActiveThreadIds(visible, true, true)], []);
 });
 
 test('task focus counts children and only switches with a matching owner in the same scope', () => {

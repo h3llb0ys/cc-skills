@@ -10,6 +10,7 @@ import {
 import { rpcContract } from '../server';
 import {
   visibleSoloThreads,
+  withDescendants,
   buildSidebarThreadIndex,
   collectActiveThreadIds,
   pickState,
@@ -25,11 +26,12 @@ let latestState: SoloStateView | null = null;
 let latestIndex: SidebarThreadIndex | undefined;
 let latestActiveIds: ReadonlySet<string> = new Set();
 let latestOpenThreadId: string | null = null;
+let latestCompletedIds: ReadonlySet<string> = new Set();
 let latestBusy = false;
 
 export function mountSoloContentScript() {
   controller = mountSidebarSolo(document);
-  controller.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId);
+  controller.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId, latestCompletedIds);
   return () => {
     controller?.dispose();
     controller = undefined;
@@ -78,20 +80,74 @@ export function SoloOverlay() {
 
   const organizationMode = query.data?.organizationMode ?? latestState?.organizationMode ?? 'chronological';
   const dimIncludeUnread = query.data?.dimIncludeUnread ?? latestState?.dimIncludeUnread ?? true;
+  const dimIncludeSubthreads = query.data?.dimIncludeSubthreads ?? latestState?.dimIncludeSubthreads ?? true;
+  const hideCompleted = query.data?.hideCompleted ?? latestState?.hideCompleted ?? false;
   const { threads, threadIndex } = useSidebarIndex(organizationMode);
-  const activeThreadIds = useMemo(
-    () => collectActiveThreadIds(threads, dimIncludeUnread),
-    [threads, dimIncludeUnread],
+  const [completedRoots, setCompletedRoots] = useState<string[]>([]);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const threadIdsKey = useMemo(
+    () => threadIndex.threads.map(t => t.id).sort().join(','),
+    [threadIndex],
   );
+
+  useEffect(() => {
+    if (!hideCompleted) return;
+    const bump = () => setRefreshTick(n => n + 1);
+    window.addEventListener('focus', bump);
+    const timer = window.setInterval(bump, 60_000);
+    return () => {
+      window.removeEventListener('focus', bump);
+      window.clearInterval(timer);
+    };
+  }, [hideCompleted]);
+
+  useEffect(() => {
+    if (!hideCompleted || !threadIdsKey) {
+      setCompletedRoots([]);
+      return;
+    }
+    let cancelled = false;
+    const allIds = threadIdsKey.split(',');
+    const batches: string[][] = [];
+    for (let i = 0; i < allIds.length; i += 500) batches.push(allIds.slice(i, i + 500));
+
+    void Promise.all(batches.map(threadIds => rpc.call('completedThreads', { threadIds })))
+      .then(results => {
+        if (!cancelled) setCompletedRoots([...new Set(results.flat())]);
+      })
+      .catch(err => {
+        console.error('[sidebar-solo] completedThreads RPC failed:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, hideCompleted, threadIdsKey, refreshTick]);
+
+  const completedThreadIds = useMemo(
+    () => (hideCompleted && completedRoots.length > 0
+      ? new Set(withDescendants(completedRoots, threadIndex.parentOfThread))
+      : new Set<string>()),
+    [hideCompleted, completedRoots, threadIndex.parentOfThread],
+  );
+
+  const activeThreadIds = useMemo(() => {
+    const visibleForDim =
+      hideCompleted && completedThreadIds.size > 0
+        ? threads.filter(t => !completedThreadIds.has(t.id))
+        : threads;
+    return collectActiveThreadIds(visibleForDim, dimIncludeUnread, dimIncludeSubthreads);
+  }, [threads, hideCompleted, completedThreadIds, dimIncludeUnread, dimIncludeSubthreads]);
 
   useEffect(() => {
     if (!busy && query.data) latestState = query.data;
     latestIndex = threadIndex;
     latestActiveIds = activeThreadIds;
     latestOpenThreadId = openThreadId;
+    latestCompletedIds = completedThreadIds;
     latestBusy = busy;
-    controller?.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId);
-  }, [query.data, threadIndex, activeThreadIds, openThreadId, busy]);
+    controller?.update(latestState, latestIndex, latestBusy, latestActiveIds, latestOpenThreadId, latestCompletedIds);
+  }, [query.data, threadIndex, activeThreadIds, openThreadId, completedThreadIds, busy]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -104,8 +160,10 @@ export function SoloOverlay() {
             ? await rpc.call('setSolo', { threadIds: detail.threadIds, keepGroups: detail.keepGroups })
             : detail.type === 'toggleDim'
               ? await rpc.call('setDimConfig', { dimInactive: detail.dimInactive })
-              : await rpc.call('stopSolo', null);
-          controller?.update(latestState, latestIndex, true, latestActiveIds, latestOpenThreadId);
+              : detail.type === 'toggleHideCompleted'
+                ? await rpc.call('setDimConfig', { hideCompleted: detail.hideCompleted })
+                : await rpc.call('stopSolo', null);
+          controller?.update(latestState, latestIndex, true, latestActiveIds, latestOpenThreadId, latestCompletedIds);
           await query.refetch();
         } catch (err) {
           console.error('[sidebar-solo] RPC failed:', err);
@@ -234,6 +292,36 @@ export function SoloSettings() {
               )}
           />
           <span>Считать непрочитанные треды активными</span>
+        </label>
+
+        <label className="bb-solo-checkbox">
+          <input
+            type="checkbox"
+            checked={data.dimIncludeSubthreads}
+            disabled={busy}
+            onChange={event =>
+              void runAction(
+                () => rpc.call('setDimConfig', { dimIncludeSubthreads: event.target.checked }),
+                'Не удалось сохранить настройку сабтредов',
+                { resetDirty: false },
+              )}
+          />
+          <span>Подсвечивать сабтреды активных тредов</span>
+        </label>
+
+        <label className="bb-solo-checkbox">
+          <input
+            type="checkbox"
+            checked={data.hideCompleted}
+            disabled={busy}
+            onChange={event =>
+              void runAction(
+                () => rpc.call('setDimConfig', { hideCompleted: event.target.checked }),
+                'Не удалось сохранить скрытие завершённых',
+                { resetDirty: false },
+              )}
+          />
+          <span>Скрывать завершённые задачи (Jira) и смерженные MR (GitLab)</span>
         </label>
 
         <div className="bb-solo-color-block">

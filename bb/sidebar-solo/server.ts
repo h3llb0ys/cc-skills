@@ -2,18 +2,22 @@ import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import {
   canReplaceSolo,
+  collectCompletedRootIds,
   computeRestoredHiddenGroups,
   computeSoloHiddenGroups,
   decodeStoredState,
   emptyStoredState,
   groupKeySchema,
   hexColorSchema,
+  isJiraTaskCompleted,
   isLegacySoloState,
   resolveBaselineHiddenGroups,
   soloStateViewSchema,
   threadIdSchema,
   uniqueKeys,
+  type GitlabMrLinkLike,
   type GroupItem,
+  type JiraIssueStatusLike,
   type SoloStateView,
   type StoredSoloState,
 } from './lib/solo-state';
@@ -21,6 +25,32 @@ import {
 export const soloStateTag = 'solo-state';
 const storageKey = 'solo-state';
 const threadListPluginId = 'thread-list';
+const jiraPluginId = 'jira-thread-links';
+const gitlabMrPluginId = 'gitlab-mr';
+
+const jiraSidebarLinksSchema = z.record(
+  z.string(),
+  z.array(z.object({ workflowStatus: z.object({ category: z.string().optional() }).optional() })),
+);
+
+const jiraBindingsListSchema = z.record(
+  z.string(),
+  z.object({
+    keys: z.array(z.string()).default([]),
+    issues: z.array(z.object({ workflowStatus: z.object({ category: z.string().optional() }).optional() })).default([]),
+  }),
+);
+
+const gitlabMrSnapshotSchema = z.record(
+  z.string(),
+  z.object({ links: z.array(z.object({ state: z.string() })).default([]) }),
+);
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const pages: T[][] = [];
+  for (let i = 0; i < items.length; i += size) pages.push(items.slice(i, i + size));
+  return pages;
+}
 
 const threadListPrefsSchema = z.object({
   preferences: z.object({
@@ -48,8 +78,14 @@ export const rpcContract = defineRpcContract({
       dimInactive: z.boolean().optional(),
       activeThreadColor: hexColorSchema.nullable().optional(),
       dimIncludeUnread: z.boolean().optional(),
+      dimIncludeSubthreads: z.boolean().optional(),
+      hideCompleted: z.boolean().optional(),
     }),
     output: soloStateViewSchema,
+  },
+  completedThreads: {
+    input: z.object({ threadIds: z.array(threadIdSchema).max(500) }),
+    output: z.array(threadIdSchema),
   },
 });
 
@@ -132,6 +168,8 @@ export default function plugin(bb: BbPluginApi) {
       dimInactive: stored.dimInactive,
       activeThreadColor: stored.activeThreadColor,
       dimIncludeUnread: stored.dimIncludeUnread,
+      dimIncludeSubthreads: stored.dimIncludeSubthreads,
+      hideCompleted: stored.hideCompleted,
       organizationMode: resolvedPrefs.organizationMode,
       availableGroups,
       hiddenGroups: resolvedPrefs.hiddenGroups,
@@ -213,10 +251,81 @@ export default function plugin(bb: BbPluginApi) {
         dimInactive: input.dimInactive ?? stored.dimInactive,
         activeThreadColor: input.activeThreadColor !== undefined ? input.activeThreadColor : stored.activeThreadColor,
         dimIncludeUnread: input.dimIncludeUnread ?? stored.dimIncludeUnread,
+        dimIncludeSubthreads: input.dimIncludeSubthreads ?? stored.dimIncludeSubthreads,
+        hideCompleted: input.hideCompleted ?? stored.hideCompleted,
       };
       await bb.storage.kv.set(storageKey, nextStored);
       notifyChanged();
       return buildView(nextStored);
     }),
+
+    completedThreads: async input => {
+      const ids = uniqueKeys(input.threadIds);
+      if (ids.length === 0) return [];
+
+      const jiraByThread: Record<string, JiraIssueStatusLike[]> = {};
+      const mrByThread: Record<string, { links: GitlabMrLinkLike[] }> = {};
+
+      const jiraIds = ids.filter(id => /^thr_[a-z0-9]+(?:_[a-z0-9]+)*$/.test(id));
+      const mrIds = ids.filter(id => /^thr_[a-zA-Z0-9_-]+$/.test(id));
+
+      await Promise.all([
+        (async () => {
+          for (const batch of chunk(jiraIds, 200)) {
+            try {
+              const res = await bb.sdk.plugins.callRpc({
+                pluginId: jiraPluginId,
+                method: 'sidebarLinks',
+                input: { threadIds: batch, refreshStatuses: false },
+                outputSchema: jiraSidebarLinksSchema,
+              });
+              Object.assign(jiraByThread, res);
+            } catch {
+              // jira-thread-links may be disabled or unavailable.
+              break;
+            }
+          }
+          // Verify binding completeness via `list` only for Jira candidates so partial caches never hide active tasks.
+          const jiraCandidates = Object.keys(jiraByThread).filter(id => isJiraTaskCompleted(jiraByThread[id]));
+          for (const batch of chunk(jiraCandidates, 200)) {
+            try {
+              const details = await bb.sdk.plugins.callRpc({
+                pluginId: jiraPluginId,
+                method: 'list',
+                input: { threadIds: batch },
+                outputSchema: jiraBindingsListSchema,
+              });
+              for (const id of batch) {
+                const view = details[id];
+                if (!view || !isJiraTaskCompleted(view.issues, view.keys.length)) {
+                  delete jiraByThread[id];
+                }
+              }
+            } catch {
+              for (const id of batch) delete jiraByThread[id];
+              break;
+            }
+          }
+        })(),
+        (async () => {
+          for (const batch of chunk(mrIds, 200)) {
+            try {
+              const res = await bb.sdk.plugins.callRpc({
+                pluginId: gitlabMrPluginId,
+                method: 'snapshot',
+                input: { keys: batch },
+                outputSchema: gitlabMrSnapshotSchema,
+              });
+              Object.assign(mrByThread, res);
+            } catch {
+              // gitlab-mr may be disabled or unavailable.
+              break;
+            }
+          }
+        })(),
+      ]);
+
+      return collectCompletedRootIds(ids, jiraByThread, mrByThread);
+    },
   });
 }

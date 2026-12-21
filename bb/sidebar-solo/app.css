@@ -2,6 +2,7 @@
 
 [data-sidebar-solo-trigger],
 [data-sidebar-solo-dim-trigger],
+[data-sidebar-solo-hide-completed-trigger],
 [data-sidebar-solo-banner],
 [data-sidebar-solo-dot],
 [data-sidebar-solo-count],
@@ -9,11 +10,13 @@
 .bb-solo-settings {
   --bb-solo-accent: #f59e0b;
   --bb-solo-dim-accent: #22c55e;
+  --bb-solo-hide-accent: #38bdf8;
 }
 
 /* Sidebar header trigger buttons — coexist cleanly with Section Style collapse controls */
 [data-sidebar-solo-trigger],
-[data-sidebar-solo-dim-trigger] {
+[data-sidebar-solo-dim-trigger],
+[data-sidebar-solo-hide-completed-trigger] {
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -30,16 +33,19 @@
 }
 
 [data-sidebar-solo-trigger] { margin-inline-start: auto; }
-[data-sidebar-solo-dim-trigger] { margin-inline-start: 4px; }
+[data-sidebar-solo-dim-trigger],
+[data-sidebar-solo-hide-completed-trigger] { margin-inline-start: 4px; }
 
 [data-section-style-collapse] ~ [data-sidebar-solo-trigger] {
   margin-inline-start: 4px;
 }
 
 [data-sidebar-solo-trigger]:hover,
-[data-sidebar-solo-dim-trigger]:hover { background: var(--sidebar-accent, var(--accent)); }
+[data-sidebar-solo-dim-trigger]:hover,
+[data-sidebar-solo-hide-completed-trigger]:hover { background: var(--sidebar-accent, var(--accent)); }
 [data-sidebar-solo-trigger]:focus-visible,
-[data-sidebar-solo-dim-trigger]:focus-visible { outline: 1px solid var(--ring); outline-offset: -2px; }
+[data-sidebar-solo-dim-trigger]:focus-visible,
+[data-sidebar-solo-hide-completed-trigger]:focus-visible { outline: 1px solid var(--ring); outline-offset: -2px; }
 
 [data-sidebar-solo-trigger][data-solo-active="true"] {
   color: var(--bb-solo-accent);
@@ -53,8 +59,15 @@
   background: color-mix(in srgb, var(--bb-solo-dim-accent) 14%, transparent);
 }
 
+[data-sidebar-solo-hide-completed-trigger][data-hide-completed-active="true"] {
+  color: var(--bb-solo-hide-accent);
+  border-color: color-mix(in srgb, var(--bb-solo-hide-accent) 48%, var(--border));
+  background: color-mix(in srgb, var(--bb-solo-hide-accent) 14%, transparent);
+}
+
 [data-sidebar-solo-trigger] svg,
-[data-sidebar-solo-dim-trigger] svg {
+[data-sidebar-solo-dim-trigger] svg,
+[data-sidebar-solo-hide-completed-trigger] svg {
   width: var(--bb-sidebar-control-icon-size, 16px);
   height: var(--bb-sidebar-control-icon-size, 16px);
 }

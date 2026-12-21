@@ -34,6 +34,8 @@ export const storedSoloStateSchema = z.object({
     .transform(value => (typeof value === 'string' && hexColorSchema.safeParse(value).success ? value : null))
     .default(null),
   dimIncludeUnread: z.boolean().default(true),
+  dimIncludeSubthreads: z.boolean().default(true),
+  hideCompleted: z.boolean().default(false),
 });
 
 export type StoredSoloState = z.infer<typeof storedSoloStateSchema>;
@@ -46,6 +48,8 @@ export const soloStateViewSchema = z.object({
   dimInactive: z.boolean(),
   activeThreadColor: hexColorSchema.nullable(),
   dimIncludeUnread: z.boolean(),
+  dimIncludeSubthreads: z.boolean(),
+  hideCompleted: z.boolean(),
   organizationMode: z.string(),
   availableGroups: z.array(groupItemSchema),
   hiddenGroups: z.array(groupKeySchema),
@@ -98,6 +102,8 @@ export const emptyStoredState: StoredSoloState = {
   dimInactive: false,
   activeThreadColor: null,
   dimIncludeUnread: true,
+  dimIncludeSubthreads: true,
+  hideCompleted: false,
 };
 
 export function uniqueKeys(keys: readonly string[]): string[] {
@@ -126,6 +132,8 @@ export function decodeStoredState(raw: unknown): StoredSoloState {
     dimInactive: parsed.data.dimInactive,
     activeThreadColor: parsed.data.activeThreadColor,
     dimIncludeUnread: parsed.data.dimIncludeUnread,
+    dimIncludeSubthreads: parsed.data.dimIncludeSubthreads,
+    hideCompleted: parsed.data.hideCompleted,
   };
 }
 
@@ -238,13 +246,16 @@ export function isThreadActive(thread: SidebarThreadLike, includeUnread: boolean
 export function collectActiveThreadIds(
   rawThreads: readonly SidebarThreadLike[],
   includeUnread: boolean,
+  includeSubthreads = true,
 ): Set<string> {
   const nonArchived = rawThreads.filter(t => !t.isHidden && !t.isArchived);
   const byId = new Map(nonArchived.map(t => [t.id, t]));
+  const directlyActive: string[] = [];
   const active = new Set<string>();
 
   for (const thread of nonArchived) {
     if (!isThreadActive(thread, includeUnread)) continue;
+    directlyActive.push(thread.id);
     active.add(thread.id);
     // Keep ancestors bright when a nested subthread is active.
     let curr = thread.parentThreadId;
@@ -255,6 +266,13 @@ export function collectActiveThreadIds(
       if (!parent) break;
       active.add(parent.id);
       curr = parent.parentThreadId;
+    }
+  }
+
+  if (includeSubthreads && directlyActive.length > 0) {
+    const parents = new Map(nonArchived.map(t => [t.id, t.parentThreadId]));
+    for (const id of withDescendants(directlyActive, parents)) {
+      active.add(id);
     }
   }
   return active;
@@ -298,4 +316,44 @@ export function canReplaceSolo(state: StoredSoloState, owner?: string, previous?
   if (!state.active && state.savedHiddenGroups === null) return true;
   if ((state.treeOwner ?? null) === (owner ?? null)) return true;
   return Boolean(previous && owner && previous.includes('/') && owner.startsWith(previous.split('/')[0] + '/'));
+}
+
+export interface JiraIssueStatusLike {
+  workflowStatus?: { category?: string };
+}
+
+export interface GitlabMrLinkLike {
+  state: string;
+}
+
+const completedJiraCategories = new Set(['done', 'completed']);
+
+export function isJiraTaskCompleted(
+  issues?: readonly JiraIssueStatusLike[],
+  expectedCount?: number,
+): boolean {
+  if (!issues || issues.length === 0) return false;
+  if (expectedCount !== undefined && (expectedCount <= 0 || issues.length !== expectedCount)) return false;
+  return issues.every(issue => {
+    const category = issue.workflowStatus?.category;
+    return Boolean(category && completedJiraCategories.has(category));
+  });
+}
+
+export function isGitlabMrMerged(links?: readonly GitlabMrLinkLike[]): boolean {
+  return Boolean(links && links.length > 0 && links.every(link => link.state === 'merged'));
+}
+
+export function collectCompletedRootIds(
+  threadIds: readonly string[],
+  jiraByThread: Readonly<Record<string, readonly JiraIssueStatusLike[]>>,
+  mrByThread: Readonly<Record<string, { links?: readonly GitlabMrLinkLike[] }>>,
+): string[] {
+  const result: string[] = [];
+  for (const id of threadIds) {
+    if (isJiraTaskCompleted(jiraByThread[id]) || isGitlabMrMerged(mrByThread[id]?.links)) {
+      result.push(id);
+    }
+  }
+  return uniqueKeys(result);
 }
