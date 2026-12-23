@@ -1,10 +1,18 @@
 import { experimental_usePluginId, useSdk } from "@get-bb/plugin-sdk/app";
 import { useEffect, useMemo, useState } from "react";
 
-import { filePreviewResultSchema } from "../contract";
+import { filePreviewResultSchema, type FilePreviewResult } from "../contract";
 import type { fileExcerpt } from "../file-link";
 import { usePreviewPosition, type Anchor } from "../hooks/hover";
 import { highlightExcerpt } from "../syntax";
+
+const statusNotice: Record<Exclude<FilePreviewResult["status"], "ok">, string> = {
+  binary: "Preview is available for text files.",
+  "too-large": "This file is too large to preview.",
+  "out-of-range": "The linked line is outside the file.",
+  empty: "The file is empty.",
+  unavailable: "File preview unavailable.",
+};
 
 export function FileLinkPreview({ anchor, lineNumbers, syntaxHighlighting, dismiss }: {
   anchor: Extract<Anchor, { kind: "link" }>;
@@ -34,12 +42,7 @@ export function FileLinkPreview({ anchor, lineNumbers, syntaxHighlighting, dismi
           signal,
         });
         if (signal.aborted) return;
-        if (response.status === "ok") setResult(response.lines);
-        else if (response.status === "binary") setResult("Preview is available for text files.");
-        else if (response.status === "too-large") setResult("This file is too large to preview.");
-        else if (response.status === "out-of-range") setResult("The linked line is outside the file.");
-        else if (response.status === "empty") setResult("The file is empty.");
-        else setResult("File preview unavailable.");
+        setResult(response.status === "ok" ? response.lines : statusNotice[response.status]);
       } catch {
         if (!signal.aborted) setResult("File preview unavailable.");
       }

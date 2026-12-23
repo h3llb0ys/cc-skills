@@ -5,7 +5,7 @@ description: Configure and troubleshoot Git diff previews in BB's changed-files 
 
 # Diff Preview
 
-The Diff Preview plugin shows the Git patch for a file in the native **Changed files** list above the composer. Hover or focus the row to open the preview, and use Escape to dismiss it. Clicking the row uses BB's usual file action.
+The Diff Preview plugin shows the Git patch for a file in the native **Changed files** list above the composer and on file-change activity rows (`Edited`, `Created`, `Deleted`, `Renamed`) in the chat timeline. Hover or focus the row to open the preview, and use Escape to dismiss it. Clicking the row uses BB's usual file action.
 
 Use **Settings → Installed plugins → Diff Preview** to configure it. The settings also work through the BB CLI:
 

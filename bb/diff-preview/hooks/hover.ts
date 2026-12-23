@@ -5,9 +5,18 @@ import { parseFileLink, type FileLink } from "../file-link";
 
 const listId = "thread-prompt-banner-git-body";
 const rowSelector = `#${listId} button[aria-label^="Open "]`;
+const timelineRowSelector = "[data-timeline-row-id]";
 const previewSelector = "[data-diff-preview]";
 const splitPaneSelector = "[data-split-pane-id]";
 const closeDelay = 240;
+const timelineEditPrefix = new RegExp(
+  "^(?:Edited|Created|Deleted|Renamed|Editing|Creating|Deleting|Renaming|" +
+  "Waiting for approval to edit|Permission denied:|" +
+  "Failed to (?:create|delete|rename|edit)|" +
+  "Interrupted while (?:creating|deleting|renaming|editing))\\s+",
+  "u",
+);
+const timelineEditSuffix = /(?:\s+\+\d+)?(?:\s+-\d+)?(?:\s+\((?:error|interrupted)\))?$/u;
 
 export interface SplitPane {
   paneId: string;
@@ -43,7 +52,8 @@ export function createPresenceTracker() {
 export type Anchor =
   | {
       kind: "git";
-      row: HTMLButtonElement;
+      placement: "list" | "inline";
+      row: HTMLElement;
       list: HTMLElement;
       path: string;
       threadId: string;
@@ -51,7 +61,7 @@ export type Anchor =
     }
   | {
       kind: "link";
-      row: HTMLAnchorElement;
+      row: HTMLElement;
       list: HTMLElement;
       link: FileLink;
       href: string;
@@ -60,6 +70,29 @@ export type Anchor =
 
 function element(target: EventTarget | null) {
   return target instanceof Element ? target : null;
+}
+
+function isAbsolutePath(path: string) {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(path);
+}
+
+export function parseTimelineFileChange(title: string, label: string): string | null {
+  if (!timelineEditPrefix.test(title)) return null;
+  const body = title.replace(timelineEditPrefix, "").replace(timelineEditSuffix, "").trim();
+  const path = (body.includes(" -> ") ? body.slice(body.lastIndexOf(" -> ") + 4) : body).trim();
+  if (!path || path.endsWith("/") || /[\u0000-\u001f]/u.test(path)) return null;
+  const trimmedLabel = label.trim();
+  const expected = (trimmedLabel.includes(" -> ")
+    ? trimmedLabel.slice(trimmedLabel.lastIndexOf(" -> ") + 4)
+    : trimmedLabel).trim();
+  if (!expected) return null;
+  const matchesLabel = path === expected || path.endsWith(`/${expected}`) || path.endsWith(`\\${expected}`);
+  return matchesLabel ? path : null;
+}
+
+function timelineThreadId(row: Element | null) {
+  const rowId = row?.getAttribute("data-timeline-row-id");
+  return rowId && !rowId.includes(":child:") ? /^(thr_[a-z0-9_]+):/u.exec(rowId)?.[1] ?? null : null;
 }
 
 export function resolveGitThread(
@@ -89,26 +122,44 @@ export function findAnchor(target: EventTarget | null, context: AnchorContext): 
   const path = row?.getAttribute("aria-label")?.slice("Open ".length);
   if (row && list && path) {
     const resolved = resolveGitThread(row, context.panes, context.fallbackThreadId);
-    return resolved ? { kind: "git", row, list, path, ...resolved } : null;
+    return resolved ? { kind: "git", placement: "list", row, list, path, ...resolved } : null;
   }
 
   const linkRow = source?.closest<HTMLAnchorElement>('a[href^="file:///"]');
-  const timelineRow = linkRow?.closest<HTMLElement>("[data-timeline-row-id]");
-  const rowId = timelineRow?.getAttribute("data-timeline-row-id");
-  const threadId = rowId && !rowId.includes(":child:")
-    ? /^(thr_[a-z0-9_]+):/u.exec(rowId)?.[1]
-    : undefined;
-  const href = linkRow?.getAttribute("href");
-  const link = href ? parseFileLink(href) : null;
-  return linkRow && timelineRow && threadId && href && link
-    ? { kind: "link", row: linkRow, list: timelineRow, link, href, threadId }
-    : null;
+  if (linkRow) {
+    const timelineRow = linkRow.closest<HTMLElement>(timelineRowSelector);
+    const threadId = timelineThreadId(timelineRow);
+    const href = linkRow.getAttribute("href");
+    const link = href ? parseFileLink(href) : null;
+    return timelineRow && threadId && href && link
+      ? { kind: "link", row: linkRow, list: timelineRow, link, href, threadId }
+      : null;
+  }
+
+  const editRow = source?.closest<HTMLElement>('span[role="link"]');
+  const timelineRow = editRow?.closest<HTMLElement>(timelineRowSelector);
+  const title = editRow?.parentElement?.getAttribute("title");
+  const threadId = timelineThreadId(timelineRow ?? null);
+  const editPath = title && editRow ? parseTimelineFileChange(title, editRow.textContent ?? "") : null;
+  if (!editRow || !timelineRow || !threadId || !editPath) return null;
+  if (isAbsolutePath(editPath)) {
+    return {
+      kind: "link",
+      row: editRow,
+      list: timelineRow,
+      link: { path: editPath, start: null, end: null },
+      href: `timeline:${editPath}`,
+      threadId,
+    };
+  }
+  return { kind: "git", placement: "inline", row: editRow, list: timelineRow, path: editPath, threadId, paneId: null };
 }
 
 function sameAnchor(first: Anchor | null, second: Anchor) {
   if (!first || first.row !== second.row) return false;
   if (first.kind === "git") {
     return second.kind === "git" &&
+      first.placement === second.placement &&
       first.path === second.path &&
       first.threadId === second.threadId &&
       first.paneId === second.paneId;
@@ -165,12 +216,13 @@ export function previewPosition(
 export function linkPreviewPosition(
   row: DOMRectReadOnly,
   viewport: { width: number; height: number },
+  maxWidth = 560,
 ): CSSProperties | null {
   const margin = 8;
   const gap = 4;
   if (row.width <= 0 || row.height <= 0 || row.bottom <= 0 || row.top >= viewport.height ||
       row.right <= 0 || row.left >= viewport.width) return null;
-  const width = Math.min(560, viewport.width - 2 * margin);
+  const width = Math.min(maxWidth, viewport.width - 2 * margin);
   if (width <= 0) return null;
   const left = Math.max(margin, Math.min(row.left, viewport.width - margin - width));
   const aboveSpace = row.top - gap - margin;
@@ -240,11 +292,7 @@ export function useHoveredFile(
       const anchor = targetAnchor(event.target);
       if (!anchor) return;
       cancelClose();
-      if (sameAnchor(active, anchor)) {
-        presence.enter(kind);
-        return;
-      }
-      if (sameAnchor(pending, anchor)) {
+      if (sameAnchor(active, anchor) || sameAnchor(pending, anchor)) {
         presence.enter(kind);
         return;
       }
@@ -312,17 +360,18 @@ export function usePreviewPosition(anchor: Anchor, overlay: boolean, dismiss: ()
   useEffect(() => {
     const update = () => {
       const row = anchor.row.getBoundingClientRect();
-      const scrollArea = anchor.kind === "git" ? anchor.row.closest("ul")?.getBoundingClientRect() : null;
+      const isListGit = anchor.kind === "git" && anchor.placement === "list";
+      const scrollArea = isListGit ? anchor.row.closest("ul")?.getBoundingClientRect() : null;
       if (!isCurrentAnchor(anchor) ||
           (scrollArea && (row.bottom <= scrollArea.top || row.top >= scrollArea.bottom))) {
         dismiss();
         return;
       }
       const viewport = { width: window.innerWidth, height: window.innerHeight };
-      const next = anchor.kind === "git"
+      const next = isListGit
         ? previewPosition(row, anchor.list.getBoundingClientRect(), viewport, overlay)
-        : linkPreviewPosition(row, viewport);
-      if (!next && anchor.kind === "link") {
+        : linkPreviewPosition(row, viewport, anchor.kind === "git" ? 720 : 560);
+      if (!next && !isListGit) {
         dismiss();
         return;
       }
@@ -340,7 +389,7 @@ export function usePreviewPosition(anchor: Anchor, overlay: boolean, dismiss: ()
       mutation.observe(node, {
         childList: true,
         attributes: true,
-        attributeFilter: ["aria-label", "aria-hidden", "data-split-pane-id", "data-timeline-row-id", "hidden", "href", "inert"],
+        attributeFilter: ["aria-label", "aria-hidden", "data-split-pane-id", "data-timeline-row-id", "hidden", "href", "inert", "title"],
       });
     }
     return () => {

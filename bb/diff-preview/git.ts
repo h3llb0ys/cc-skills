@@ -69,6 +69,14 @@ export function selectTarget(workspace: z.infer<typeof workspaceSchema>): GitTar
   return { type: "branch_committed", mergeBaseBranch: workspace.mergeBase.mergeBaseBranch };
 }
 
+export function selectFallbackTarget(
+  workspace: z.infer<typeof workspaceSchema>,
+  primary: GitTarget,
+): GitTarget | null {
+  if (primary.type !== "uncommitted" || !workspace.mergeBase || workspace.mergeBase.fileCount === 0) return null;
+  return { type: "branch_committed", mergeBaseBranch: workspace.mergeBase.mergeBaseBranch };
+}
+
 export function patchKey(environmentId: string, target: GitTarget, path: string, revision: string) {
   return JSON.stringify([environmentId, target, false, path, revision]);
 }

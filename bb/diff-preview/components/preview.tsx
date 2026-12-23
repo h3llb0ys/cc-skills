@@ -6,7 +6,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { useEffect, useState } from "react";
 
-import { gitPluginId, gitRpc, patchKey, selectTarget, type GitTarget } from "../git";
+import { gitPluginId, gitRpc, patchKey, selectFallbackTarget, selectTarget, type GitTarget } from "../git";
 import { usePreviewPosition, type Anchor } from "../hooks/hover";
 
 const loading = "Loading diff…";
@@ -19,9 +19,16 @@ function Notice({ children }: { children: string }) {
   return <div className="bb-diff-preview-notice" role="status">{children}</div>;
 }
 
-function FileDiff({ environmentId, target, path, lineNumbers }: {
+function FileDiff({
+  environmentId,
+  target,
+  fallbackTarget,
+  path,
+  lineNumbers,
+}: {
   environmentId: string;
   target: GitTarget;
+  fallbackTarget?: GitTarget | null;
   path: string;
   lineNumbers: boolean;
 }) {
@@ -46,7 +53,11 @@ function FileDiff({ environmentId, target, path, lineNumbers }: {
 
   if (files.error) return <Notice>{unavailable}</Notice>;
   if (!files.data) return <Notice>{loading}</Notice>;
-  if (!file) return <Notice>{unavailable}</Notice>;
+  if (!file) {
+    return fallbackTarget
+      ? <FileDiff environmentId={environmentId} target={fallbackTarget} path={path} lineNumbers={lineNumbers} />
+      : <Notice>{unavailable}</Notice>;
+  }
   if (file.binary) return <Notice>Binary file.</Notice>;
   if (file.loadMode !== "auto") return <Notice>{tooLarge}</Notice>;
 
@@ -60,10 +71,11 @@ function FileDiff({ environmentId, target, path, lineNumbers }: {
   return <Diff path={path} patch={patch.patch} view="unified" overflow="scroll" showLineNumbers={lineNumbers} />;
 }
 
-function WorkspaceDiff({ environmentId, path, lineNumbers }: {
+function WorkspaceDiff({ environmentId, path, lineNumbers, allowFallback }: {
   environmentId: string;
   path: string;
   lineNumbers: boolean;
+  allowFallback: boolean;
 }) {
   const status = useKeyedQuery({
     pluginId: gitPluginId,
@@ -76,7 +88,18 @@ function WorkspaceDiff({ environmentId, path, lineNumbers }: {
   if (!result) return <Notice>{status.error ? unavailable : loading}</Notice>;
   const target = result.outcome === "available" ? selectTarget(result.workspace) : null;
   if (!target) return <Notice>{unavailable}</Notice>;
-  return <FileDiff environmentId={environmentId} target={target} path={path} lineNumbers={lineNumbers} />;
+  const fallbackTarget = allowFallback && result.outcome === "available"
+    ? selectFallbackTarget(result.workspace, target)
+    : null;
+  return (
+    <FileDiff
+      environmentId={environmentId}
+      target={target}
+      fallbackTarget={fallbackTarget}
+      path={path}
+      lineNumbers={lineNumbers}
+    />
+  );
 }
 
 export function Preview({ threadId, anchor, overlay, lineNumbers, dismiss }: {
@@ -120,7 +143,14 @@ export function Preview({ threadId, anchor, overlay, lineNumbers, dismiss }: {
       <header className="bb-diff-preview-path" title={anchor.path}>{anchor.path}</header>
       <div className="bb-diff-preview-content">
         {environmentId
-          ? <WorkspaceDiff environmentId={environmentId} path={anchor.path} lineNumbers={lineNumbers} />
+          ? (
+            <WorkspaceDiff
+              environmentId={environmentId}
+              path={anchor.path}
+              lineNumbers={lineNumbers}
+              allowFallback={anchor.placement === "inline"}
+            />
+          )
           : <Notice>{environmentId === undefined ? loading : unavailable}</Notice>}
       </div>
     </section>
