@@ -19,7 +19,7 @@ function ChildEditor({ subPath }: { subPath: string }) {
   }
 
   const environmentId = thread.environmentId;
-  return <main style={{ maxWidth: 800, margin: "2rem auto", padding: "0 1rem" }}>
+  return <main style={{ width: "100%", maxWidth: 800, minWidth: 0, boxSizing: "border-box", margin: "2rem auto", padding: "0 1rem" }}>
     <p>Parent · <ThreadTitle threadId={thread.id} /></p>
     <NewThreadComposer key={thread.id} draftKey={"subthreads:" + thread.id}
       defaultProjectId={thread.projectId} defaultEnvironment={{ type: "reuse", environmentId }}
