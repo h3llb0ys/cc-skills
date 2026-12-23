@@ -42,6 +42,7 @@ async function harness(providerId = "claude") {
     tasks_preview(input: {scope: string; id: string; file: string}): Promise<unknown>;
     tasks_context(input: null): Promise<{ project: string; root: string }>;
     tasks_get(input: null): Promise<BoardData>;
+    tasks_closed(input: {scope: string; keys: string[]}): Promise<string[]>;
     tasks_action(args: BoardAction): Promise<void>;
     tasks_close(args: CloseRequest): Promise<void>;
     board_action(args: { threadId: string; action: z.infer<typeof action> }): Promise<Board>;
@@ -831,6 +832,22 @@ test("archived bindings survive lookup and missing Jira is distinguished from an
   h.thread.archivedAt = 123;
   assert.equal((await h.tasks()).threads[0].isArchived, true);
   assert.equal(await h.operations.tasks_jira({ scope, ids: [h.thread.id] }), null);
+});
+
+test("closed runs require an unambiguous closed document and no active registration", async t => {
+  const { h, index, file } = await taskFixture(t);
+  const scope = (await h.tasks()).scope;
+  writeFileSync(file, "# A\nЗакрыта в Companion: 2026-12-18\n");
+  assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A"] }), []);
+  writeFileSync(index, "## api\n");
+  assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A", "B"] }), ["A"]);
+  writeFileSync(file, "# A\nЗакрыта в Companion по прямому указанию пользователя: 2026-12-22. MR влит.\n");
+  assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A"] }), ["A"]);
+  const other = join(h.config.companionRoot, "Work", "other", "A");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, "TASK.md"), "# A\n");
+  assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A"] }), []);
+  await assert.rejects(h.operations.tasks_closed({ scope: "old", keys: ["A"] }));
 });
 
 test("host preview resolves an existing task file only inside the current scope", async t => {

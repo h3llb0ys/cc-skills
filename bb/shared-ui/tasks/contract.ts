@@ -41,6 +41,11 @@ export const contract = {
     output: jiraLinks.nullable(),
     tags: () => [taskTag, scopeTag],
   },
+  tasks_closed: {
+    input: z.object({ scope: z.string(), keys: z.array(z.string().max(100)).max(500) }),
+    output: z.array(z.string()),
+    tags: () => [taskTag, scopeTag],
+  },
   tasks_get: { input: z.null(), output: data, tags: () => [taskTag, scopeTag] },
   tasks_action: { input: change, output: z.null() },
   tasks_close: { input: closeRequest, output: z.null() },

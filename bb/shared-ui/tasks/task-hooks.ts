@@ -87,13 +87,23 @@ export function useLive(includeUnbound = false, feed?: Feed) {
     });
     return { task, ...links, detached };
   });
+  const runs = feed?.runs ?? pipeline.data ?? [];
+  const candidateKeys = [...new Set(runs.filter(r => r.project === data?.project).map(r => r.request.key).filter(key => key.length <= 100))].sort().slice(0, 500);
+  const closed = useQuery({
+    ...work,
+    method: "tasks_closed",
+    input: { scope: data?.scope ?? "", keys: candidateKeys },
+    enabled: !!data && !!candidateKeys.length,
+  });
+  const closedKeys = new Set((closed.data ?? []).map(key => key.toLowerCase()));
   const inferred = unite(
     workRows,
     data,
-    feed ?? {
-      workOnly: true,
-      pins: [],
-      runs: pipeline.error ? [] : (pipeline.data ?? []),
+    {
+      ...(feed ?? { workOnly: true, pins: [] }),
+      runs: (feed ? feed.runs : pipeline.error ? [] : (pipeline.data ?? [])).filter(
+        r => r.project !== data?.project || !closedKeys.has(r.request.key.toLowerCase()),
+      ),
     },
     threads,
     sidebar.projects,

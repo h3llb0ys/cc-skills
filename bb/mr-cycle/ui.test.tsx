@@ -39,6 +39,7 @@ const author = {
 let threads: (typeof author & { host?: {id:string}; environment: {id:string; path?:string}; parentThreadId?: string; hasPendingInteraction?: boolean; queuedWork?: string })[] = [author];
 let chat: string | null = "thr_active";
 let workKeys: string[] = [];
+let closedKeys: string[] = [];
 const send = vi.fn();
 const rereadWork = vi.fn();
 const sdk = {
@@ -61,7 +62,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_Icon: () => null,
   experimental_useRpcQuery: ({ method }: { method: string }) => ({
     data:
-      method === "rerunDraft" && rows[0] ? rerunDraft(rows[0]) : method === "tasks_get" && workKeys.length
+      method === "tasks_closed" ? closedKeys : method === "rerunDraft" && rows[0] ? rerunDraft(rows[0]) : method === "tasks_get" && workKeys.length
         ? {
             project: "proj", scope: "scope", root: "/companion", bindings: {}, threads: [],
             results: [], closing: [], projects: ["api"],
@@ -102,6 +103,7 @@ afterEach(() => {
   rereadWork.mockClear();
   chat = "thr_active";
   workKeys = [];
+  closedKeys = [];
   toPluginPanel.mockClear();
   toThread.mockClear();
   rows = [];
@@ -1108,6 +1110,21 @@ it("detects concurrent changes during reset even without prior edits", () => {
   view.rerender(<Settings />);
   screen.getByText(/Отменить свои правки/);
   expect((screen.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("hides confirmed closed runs while preserving other runs", () => {
+  workKeys = ["DEV-1"];
+  closedKeys = ["DEV-2"];
+  const base = run();
+  rows = [
+    { ...base, id: "closed", project: "proj", request: { ...base.request, key: "DEV-2", goal: "Closed task" } },
+    { ...base, id: "standalone", project: "proj", request: { ...base.request, key: "DEV-3", goal: "Standalone task" } },
+    { ...base, id: "other", project: "other", request: { ...base.request, key: "DEV-2", goal: "Other project" } },
+  ];
+  render(<Board subPath="" />);
+  expect(screen.queryByText("Closed task")).toBeNull();
+  screen.getByText("Standalone task");
+  screen.getByText("Other project");
 });
 
 it.each([

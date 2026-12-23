@@ -1,6 +1,7 @@
 import { readJiraLinks } from "../shared-ui/tasks/jira";
 import { jiraDetail, jiraKey, matchesJira, type JiraIssue } from "../shared-ui/tasks/task-integrations";
 import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { mainHead } from "./task-history";
 import { firstMessage } from "../shared-ui/tasks/task-draft";
@@ -521,6 +522,28 @@ export function taskService(
     tasks_context: async () => {
       const { project, root } = await context();
       return { project, root };
+    },
+    tasks_closed: async ({ scope, keys }: { scope: string; keys: string[] }) => {
+      const c = await context(scope);
+      const [names, active] = await Promise.all([projects(c.root), readTasks(c.root, c.scope)]);
+      const activeKeys = new Set(active.map(t => t.key.toLowerCase()));
+      const closed: string[] = [];
+      for (const key of new Set(keys)) {
+        if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(key) || activeKeys.has(key.toLowerCase())) continue;
+        const matches = [];
+        for (const name of names) {
+          const dir = join(c.root, "Work", name, key);
+          const exists = await lstat(dir).then(() => true).catch(error => {
+            if (error.code === "ENOENT") return false;
+            throw error;
+          });
+          if (exists) matches.push(await document(c.root, name + "/" + key));
+        }
+        if (matches.length === 1 && (closedMarker.test(matches[0].body) ||
+          /^Закрыта в Companion по прямому указанию пользователя: \d{4}-\d\d-\d\d(?:[.][^\r\n]*)?[ \t]*\r?$/m.test(matches[0].body))) closed.push(key);
+      }
+      await context(scope);
+      return closed;
     },
     tasks_get: () => locked(get),
     tasks_action: (input: BoardAction) => locked(() => edit(input)),
