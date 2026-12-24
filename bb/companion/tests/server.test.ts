@@ -841,6 +841,11 @@ test("closed runs require an unambiguous closed document and no active registrat
   assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A"] }), []);
   writeFileSync(index, "## api\n");
   assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A", "B"] }), ["A"]);
+  const ambiguous = join(h.config.companionRoot, "Work", "api", "C");
+  mkdirSync(ambiguous, { recursive: true });
+  writeFileSync(join(ambiguous, "README.md"), "# docs");
+  writeFileSync(join(ambiguous, "NOTES.md"), "# notes");
+  assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["C", "A"] }), ["A"]);
   writeFileSync(file, "# A\nЗакрыта в Companion по прямому указанию пользователя: 2026-12-22. MR влит.\n");
   assert.deepEqual(await h.operations.tasks_closed({ scope, keys: ["A"] }), ["A"]);
   const other = join(h.config.companionRoot, "Work", "other", "A");

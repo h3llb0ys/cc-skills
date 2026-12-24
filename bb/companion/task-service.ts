@@ -537,9 +537,9 @@ export function taskService(
             if (error.code === "ENOENT") return false;
             throw error;
           });
-          if (exists) matches.push(await document(c.root, name + "/" + key));
+          if (exists) matches.push(await document(c.root, name + "/" + key).catch(() => null));
         }
-        if (matches.length === 1 && (closedMarker.test(matches[0].body) ||
+        if (matches.length === 1 && matches[0] && (closedMarker.test(matches[0].body) ||
           /^Закрыта в Companion по прямому указанию пользователя: \d{4}-\d\d-\d\d(?:[.][^\r\n]*)?[ \t]*\r?$/m.test(matches[0].body))) closed.push(key);
       }
       await context(scope);
