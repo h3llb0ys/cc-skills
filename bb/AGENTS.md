@@ -62,6 +62,7 @@
 | `bb/mr-cycle` | `mr-cycle` | `mr-cycle/` | `mr-cycle/v1.0.0` |
 | `bb/open-in-workspace` | `open-in-workspace` | `open-in-workspace/` | `open-in-workspace/v1.0.0` |
 | `bb/provider-limits` | `provider-limits` | `provider-limits/` | `provider-limits/v1.0.0` |
+| `bb/research` | `research` | `research/` | `research/v1.0.0` |
 | `bb/section-style` | `section-style` | `section-style/` | `section-style/v1.0.0` |
 | `bb/sidebar-solo` | `sidebar-solo` | `sidebar-solo/` | `sidebar-solo/v1.0.0` |
 | `bb/subthreads` | `subthreads` | `subthreads/` | `subthreads/v1.0.0` |
