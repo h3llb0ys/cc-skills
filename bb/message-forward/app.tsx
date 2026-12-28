@@ -18,6 +18,9 @@ import {
   type RetryState,
 } from "./forward";
 import { ThreadPicker } from "../shared-ui/thread-picker";
+import { ColorPalette } from "../shared-ui/color-palette";
+import "../shared-ui/color-palette.css";
+import { menuColor, menuCss } from "./menu";
 import "./app.css";
 
 const actionTitle = "Переслать в чат…";
@@ -79,7 +82,30 @@ function DeliveryWatcher({
   return null;
 }
 
+const colorKey = "message-forward.selection-color";
+
+function subscribeColor(refresh: () => void) {
+  window.addEventListener("storage", refresh);
+  window.addEventListener(colorKey, refresh);
+  return () => {
+    window.removeEventListener("storage", refresh);
+    window.removeEventListener(colorKey, refresh);
+  };
+}
+
+function useMenuColor() {
+  return useSyncExternalStore(subscribeColor, () => menuColor(localStorage.getItem(colorKey)));
+}
+
+function MenuSettings() {
+  return <ColorPalette color={useMenuColor()} resetLabel="Фон BB" onChange={color => {
+    localStorage.setItem(colorKey, color ?? "");
+    window.dispatchEvent(new Event(colorKey));
+  }} />;
+}
+
 function MessageForward() {
+  const color = useMenuColor();
   const requestState = useSyncExternalStore(subscribe, () => sourceState);
   const navigate = useBbNavigate();
   const [destination, setDestination] = useState<Destination | null>(null);
@@ -146,6 +172,7 @@ function MessageForward() {
 
   return (
     <>
+      {color && <style>{menuCss(color)}</style>}
       {destination && <DeliveryWatcher destination={destination} onClear={clearDestination} />}
       {picker}
     </>
@@ -210,6 +237,12 @@ function ForwardThreadPicker({ request, retry, busy, onChoose }: {
 }
 
 export default definePluginApp(app => {
+  app.slots.settingsSection({
+    id: "selection-color",
+    title: "Фон меню выделенного текста",
+    description: "Цвет меню действий при выделении текста в чате на этом устройстве.",
+    component: MenuSettings,
+  });
   app.slots.messageAction({
     id: "forward-message",
     title: actionTitle,
