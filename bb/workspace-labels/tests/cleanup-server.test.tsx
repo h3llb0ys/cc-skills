@@ -292,21 +292,22 @@ test('protects another thread checkout from native group storage deletion', asyn
   assert.deepEqual(steps, []);
 });
 
-test('confirms and archives a group with a managed checkout through BB', async t => {
-  const { approval, enablePeer, environment, rpc, thread, steps } = fixture(t);
+test('archives a group and removes its shared managed worktree and branch once', async t => {
+  const { approval, enablePeer, environment, rpc, thread, steps, faults } = fixture(t);
   environment.managed = true;
+  faults.checkPathsInUse = true;
   const child = enablePeer();
   child.title = 'Дочерняя задача';
   child.parentThreadId = thread.id;
   const preview = await rpc.prepare({ threadId: thread.id, action: 'archive' });
   assert.equal(preview.group?.relatedTitles.length, 1);
-  assert.equal(preview.group?.managedWorkspace, true);
+  assert.equal(preview.group?.worktrees.length, 1);
   assert.equal(preview.inspection, null);
   const input = await approval('archive');
   await assert.rejects(async () => rpc.execute(input), /подтверждение архивации/i);
   assert.deepEqual(steps, []);
   assert.equal((await rpc.execute({ ...input, confirmArchive: true })).state, 'done');
-  assert.deepEqual(steps, ['archiveAll']);
+  assert.deepEqual(steps, ['removeCheckout', 'archiveAll', 'removeBranch']);
 });
 
 test('confirms and removes a shared external checkout when archiving its group', async t => {
@@ -580,15 +581,17 @@ test('rechecks running work and the confirmation before removing a historical wo
   assert.deepEqual(steps, []);
 });
 
-test('keeps the branch if BB cannot close the thread after worktree removal', async () => {
-  const { approval, rpc, steps, faults } = fixture();
-  const input = await approval('archive');
-  faults.close = true;
-  const result = await rpc.execute(input);
-  assert.equal(result.state, 'failed');
-  assert.deepEqual(steps, ['removeCheckout', 'archive']);
-  assert.match(result.message, /ветка сохранена/);
-});
+for (const action of ['archive', 'delete'] as const) {
+  test(`keeps the branch if BB rejects ${action} after worktree removal`, async t => {
+    const { approval, rpc, steps, faults } = fixture(t);
+    const input = await approval(action);
+    faults.close = true;
+    const result = await rpc.execute(input);
+    assert.equal(result.state, 'failed');
+    assert.deepEqual(steps, ['removeCheckout', action]);
+    assert.match(result.message, /ветка сохранена/);
+  });
+}
 
 test('rejects a confirmation if the thread was archived since the preview', async () => {
   const { approval, rpc, steps, thread } = fixture();

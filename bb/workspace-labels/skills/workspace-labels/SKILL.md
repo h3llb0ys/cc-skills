@@ -26,6 +26,8 @@ for live branches. A worktree's folder and current branch are in the tooltip.
 Jira bindings remain managed by Jira Thread Links, independently of this layout;
 never infer task ownership from a shared worktree or change bindings for a label.
 
-The thread-row Customize actions menu can pin Archive and clean up or Delete and
-clean up. Cleanup covers a linked Git worktree and its local branch. Confirming
-dirty files, unmerged commits, and permanent thread deletion is per operation.
+The thread-row Customize actions menu offers one cleanup action. The
+`threadCleanupAction` setting applies to the thread and its subthreads.
+`archive` (default) retains history, while `delete` permanently removes it.
+Both modes clean verified worktrees and local branches after confirmation.
+The individual worktree widget action preserves the thread and its history.

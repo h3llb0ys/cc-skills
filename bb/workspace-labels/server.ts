@@ -33,6 +33,12 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
   bb.settings.define({
+    threadCleanupAction: {
+      type: 'select', label: 'Тред и сабтреды при очистке worktree',
+      options: ['archive', 'delete'],
+      experimental_optionLabels: { archive: 'Архивировать', delete: 'Удалить вместе с историей' },
+      default: 'archive',
+    },
     showWorktreeWidget: {
       type: 'boolean', label: 'Показывать Worktrees в правой панели', default: true,
     },

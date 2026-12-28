@@ -1,16 +1,16 @@
 import type { PluginThreadActionRegistration } from '@get-bb/plugin-sdk';
 import * as Dialog from '@radix-ui/react-dialog';
-import {
-  experimental_THREAD_ACTION_GROUPS,
-  useRpc,
-} from '@get-bb/plugin-sdk/app';
+import { experimental_THREAD_ACTION_GROUPS, useRpc, useSettings } from '@get-bb/plugin-sdk/app';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
-import { cleanupRpc, type CleanupRequestInput, type Preview } from './contract';
+import { cleanupRpc, type CleanupAction, type CleanupRequestInput as Request, type Preview } from './contract';
 
-const cleanupLabel = 'Архивировать и очистить';
+const cleanupLabels = {
+  archive: 'Архивировать и очистить',
+  delete: 'Удалить и очистить',
+  worktree: 'Архивировать worktree',
+};
 const cleanupIcon = 'workspace-labels/archive-cleanup';
-type Request = CleanupRequestInput & { action: 'delete' | 'worktree' };
 let request: Request | null = null;
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -22,14 +22,17 @@ function setRequest(next: Request | null) {
   for (const listener of listeners) listener();
 }
 
-export const cleanupAction: PluginThreadActionRegistration<undefined> = {
+export const cleanupAction: PluginThreadActionRegistration<CleanupAction> = {
   id: 'archive-and-cleanup',
-  title: cleanupLabel,
+  title: 'Очистить worktree и завершить тред',
   icon: cleanupIcon,
   group: experimental_THREAD_ACTION_GROUPS.lifecycle,
-  item({ thread }) {
-    return { label: cleanupLabel, icon: cleanupIcon, run: () => {
-      if (!request) setRequest({ threadId: thread.id, action: 'delete' });
+  useData() {
+    return useSettings().values?.threadCleanupAction === 'delete' ? 'delete' : 'archive';
+  },
+  item({ thread, data: action }) {
+    return { label: cleanupLabels[action], icon: cleanupIcon, run: () => {
+      if (!request) setRequest({ threadId: thread.id, action });
     } };
   },
 };
@@ -57,6 +60,10 @@ function CleanupSample({ items, total }: { items: string[]; total: number }) {
   );
 }
 
+function worktrees({ group, inspection }: Preview) {
+  return group?.worktrees ?? (inspection ? [inspection] : []);
+}
+
 function CleanupRequest({ current }: { current: Request }) {
   const { call } = useRpc<typeof cleanupRpc>();
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -65,22 +72,23 @@ function CleanupRequest({ current }: { current: Request }) {
   const deleting = current.action === 'delete';
   const standalone = current.action === 'worktree';
 
+  const actionLabel = cleanupLabels[current.action];
+
   async function execute(plan: Preview) {
-    const toastId = toast.loading(standalone ? 'Очистка worktree…' : 'Удаление треда и очистка…');
+    const toastId = toast.loading('Выполняется очистка…');
+    const items = worktrees(plan);
     setBusy(true);
     try {
       const result = await call('execute', {
         ...current,
         token: plan.token,
-        discardFiles: Boolean(plan.inspection?.fileCount || plan.group?.worktrees.some(item => item.fileCount)),
-        discardCommits: Boolean(plan.inspection?.unmergedCount || plan.group?.worktrees.some(item => item.unmergedCount)),
+        discardFiles: items.some(item => item.fileCount > 0),
+        discardCommits: items.some(item => item.unmergedCount > 0),
         confirmDelete: deleting,
+        confirmArchive: current.action === 'archive',
       });
-      if (result.state === 'done') {
-        toast.success(result.message, { id: toastId });
-      } else {
-        toast.error(result.message, { id: toastId });
-      }
+      const notify = result.state === 'done' ? toast.success : toast.error;
+      notify(result.message, { id: toastId });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error), { id: toastId });
     } finally {
@@ -92,7 +100,7 @@ function CleanupRequest({ current }: { current: Request }) {
     let cancelled = false;
     void call('prepare', current).then(plan => {
       if (cancelled) return;
-      if (!deleting && !plan.group && !plan.nativeLifecycle && !plan.inspection?.fileCount && !plan.inspection?.unmergedCount) {
+      if (standalone && !plan.inspection?.fileCount && !plan.inspection?.unmergedCount) {
         void execute(plan);
       } else {
         setPreview(plan);
@@ -103,13 +111,13 @@ function CleanupRequest({ current }: { current: Request }) {
       setRequest(null);
     });
     return () => { cancelled = true; };
-  }, [current, call, deleting]);
+  }, [current, call, standalone]);
 
   if (!preview) return null;
   const { inspection, nativeLifecycle, group } = preview;
-  const destructive = Boolean(inspection?.fileCount || inspection?.unmergedCount ||
-    group?.worktrees.some(item => item.fileCount || item.unmergedCount));
-  const actionLabel = deleting ? cleanupLabel : 'Архивировать worktree';
+  const items = worktrees(preview);
+  const history = group ? 'История треда и сабтредов' : 'История треда';
+  const confirmLabel = deleting && group ? 'Удалить тред и сабтреды' : actionLabel;
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !busy) setRequest(null); }}>
       <Dialog.Portal>
@@ -121,61 +129,44 @@ function CleanupRequest({ current }: { current: Request }) {
           <Dialog.Title>{actionLabel}</Dialog.Title>
           <Dialog.Description>
             {preview.title}{inspection && ` · ${inspection.branch ?? inspection.head.slice(0, 8)}`}
-            {deleting && (
+            {!standalone && (
               <span className="workspace-cleanup-consequence">
-                {group ? 'История треда и сабтредов будет удалена без возможности восстановления.'
-                  : 'История треда будет удалена без возможности восстановления.'}
+                {history} {deleting ? 'будет удалена без возможности восстановления.' : 'сохранится в архиве.'}
               </span>
             )}
           </Dialog.Description>
-          {preview.path && <p className="workspace-cleanup-path">{preview.path}</p>}
+          {preview.path && !inspection && <p className="workspace-cleanup-path">{preview.path}</p>}
           {group && (
             <>
               <p>Связанные треды ({group.relatedTitles.length})</p>
               <CleanupSample items={group.relatedTitles} total={group.relatedTitles.length} />
-              {group.managedWorkspace && <p>BB также может удалить управляемые окружения вместе с локальными файлами.</p>}
-              {group.worktrees.map(item => (
-                <div key={item.path + item.gitDir + item.worktreeId}>
-                  <p className="workspace-cleanup-path">{item.path}{item.branch && ` · ${item.branch}`}</p>
-                  {item.fileCount > 0 && (
-                    <>
-                      <p>Незакоммиченные и игнорируемые файлы ({item.fileCount})</p>
-                      <CleanupSample items={item.files} total={item.fileCount} />
-                    </>
-                  )}
-                  {item.unmergedCount > 0 && (
-                    <>
-                      <p>Невлитые коммиты ({item.unmergedCount})</p>
-                      <CleanupSample items={item.commits} total={item.unmergedCount} />
-                    </>
-                  )}
-                </div>
-              ))}
             </>
           )}
-          {nativeLifecycle && <p>BB может удалить управляемые окружения вместе с локальными файлами.</p>}
-          {standalone && <p>Будут удалены worktree и его локальная ветка.</p>}
-          {inspection && inspection.fileCount > 0 && (
-            <>
-              <p>Будут удалены незакоммиченные и игнорируемые файлы ({inspection.fileCount}).</p>
-              <CleanupSample items={inspection.files} total={inspection.fileCount} />
-            </>
-          )}
-          {inspection && inspection.unmergedCount > 0 && (
-            <>
-              <p>{inspection.branch
-                ? `В ветке есть невлитые коммиты (${inspection.unmergedCount}). Ветка будет удалена.`
-                : `В worktree есть невлитые коммиты (${inspection.unmergedCount}). Они могут стать недоступны.`}</p>
-              <CleanupSample items={inspection.commits} total={inspection.unmergedCount} />
-            </>
-          )}
+          {(nativeLifecycle || group?.managedWorkspace) && <p>BB может удалить управляемые окружения вместе с локальными файлами.</p>}
+          {items.length > 0 && <p>Worktree и связанные локальные ветки будут удалены.</p>}
+          {items.map(item => (
+            <div key={item.gitDir + item.worktreeId}>
+              <p className="workspace-cleanup-path">{item.path}{group && item.branch && ` · ${item.branch}`}</p>
+              {item.fileCount > 0 && (
+                <>
+                  <p>Будут удалены незакоммиченные и игнорируемые файлы ({item.fileCount}).</p>
+                  <CleanupSample items={item.files} total={item.fileCount} />
+                </>
+              )}
+              {item.unmergedCount > 0 && (
+                <>
+                  <p>Невлитые коммиты ({item.unmergedCount}) могут стать недоступны.</p>
+                  <CleanupSample items={item.commits} total={item.unmergedCount} />
+                </>
+              )}
+            </div>
+          ))}
           <footer>
             <button type="button" ref={cancelButton} disabled={busy} onClick={() => setRequest(null)}>Отмена</button>
             <button type="button" className="workspace-cleanup-danger"
               disabled={busy}
               onClick={() => void execute(preview)}>
-              {deleting ? (group ? 'Удалить тред и сабтреды' : 'Удалить тред')
-                : destructive ? 'Удалить принудительно' : actionLabel}
+              {standalone ? 'Удалить принудительно' : confirmLabel}
             </button>
           </footer>
         </Dialog.Content>

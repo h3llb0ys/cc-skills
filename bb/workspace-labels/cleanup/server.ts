@@ -203,7 +203,6 @@ export function registerCleanup(bb: BbPluginApi) {
 
   async function verifyWorktreeUnused(
     hostId: string, path: string, threadId: string | undefined, linked: boolean, closingGroup: string[] = [],
-    deleting = false,
   ) {
     const [environments, threads, pluginInventory] = await Promise.all([
       listAll((offset, limit) => bb.sdk.environments.list({ hostId, offset, limit })),
@@ -225,7 +224,7 @@ export function registerCleanup(bb: BbPluginApi) {
       const environment = environmentsById.get(environmentId) ?? await bb.sdk.environments.get({ environmentId });
       environmentsById.set(environmentId, environment);
       if (environment.status === 'destroyed' || !environment.path) continue;
-      (idleGroupIds.has(id) && (!environment.managed || (deleting && !linked))
+      (idleGroupIds.has(id) && (!environment.managed || !linked)
         ? idleGroupPaths : pathsInUse).add(environment.path);
     }
     const otherBindings = await linkedWorktrees(threads.filter(thread => threadId
@@ -305,13 +304,11 @@ export function registerCleanup(bb: BbPluginApi) {
     const binding = environment?.isWorktree ? undefined
       : readBinding((await bb.sdk.threads.getPluginMetadata({ threadId })).worktree);
     const linked = binding !== undefined;
-    const nativeCleanup = environment?.managed && environment.status !== 'destroyed' &&
-      (!environment.isWorktree || (action === 'archive' && closingGroup.length > 0));
+    const nativeCleanup = environment?.managed && environment.status !== 'destroyed' && !environment.isWorktree;
     const nativeLifecycle = nativeCleanup ? { relatedThreadCount: 0 } : null;
     const common = { environmentId, environmentHostId: environment?.hostId, title: thread.title ?? threadId, archivedAt: thread.archivedAt,
       linked, binding, nativeLifecycle, usesNativeWorktree: Boolean(environment?.isWorktree) };
-    if (!binding && (!environment?.isWorktree || (environment.status === 'destroyed' && !environment.path) ||
-        (action === 'archive' && nativeCleanup))) {
+    if (!binding && (!environment?.isWorktree || (environment.status === 'destroyed' && !environment.path))) {
       const pendingBranch = await resolvePendingBranch(history.getPendingBranchByThread(threadId));
       if (pendingBranch) {
         return {
@@ -361,7 +358,7 @@ export function registerCleanup(bb: BbPluginApi) {
     if (!defaultBranch || (binding && history.isRemoved(binding)) || environment.status !== 'ready') {
       throw new Error('У треда нет доступного Git worktree для очистки.');
     }
-    await verifyWorktreeUnused(hostId, path, threadId, linked, closingGroup, action === 'delete');
+    await verifyWorktreeUnused(hostId, path, threadId, linked, closingGroup);
     const target = {
       path, defaultBranch, expected: binding && {
         gitDir: binding.gitDir, worktreeId: binding.worktreeId, branch: binding.branch,
@@ -648,7 +645,7 @@ export function registerCleanup(bb: BbPluginApi) {
           if (plan.binding) history.linked(id, plan.title, scopes, plan.binding);
           else pendingKey = await rememberNative({ id, title: plan.title, environmentId: plan.environmentId }, scopes) ?? pendingKey;
           await verifyGroup();
-          await verifyWorktreeUnused(hostId, target.path, id, plan.linked, ids, deleting);
+          await verifyWorktreeUnused(hostId, target.path, id, plan.linked, ids);
           await removeThreadCheckout(id, hostId, target, inspection, pendingKey, input.discardFiles);
           removed++;
           if (plan.checkoutKey) removedCheckoutKeys.add(plan.checkoutKey);
