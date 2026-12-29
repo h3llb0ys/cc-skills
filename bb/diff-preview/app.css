@@ -53,8 +53,13 @@
 }
 
 .bb-file-preview-line[data-highlighted] {
-  background: var(--accent);
-  color: var(--accent-foreground);
+  background: color-mix(in oklch, var(--file-accent, var(--brand, #60a5fa)) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--file-accent, var(--brand, #60a5fa));
+}
+
+.bb-file-preview-line[data-highlighted] .bb-file-preview-number {
+  color: var(--file-accent, var(--brand, #60a5fa));
+  font-weight: 600;
 }
 
 .bb-file-preview-number {
