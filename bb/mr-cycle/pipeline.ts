@@ -335,6 +335,7 @@ export const runSchema = z.object({
   afterAnswer: z.enum(["finish", "resume"]).optional(),
   links: z.array(z.string()),
   resumed: z.boolean(),
+  waitingForThread: z.literal(true).optional(),
   nextRole: role.optional(),
 });
 export type Run = z.infer<typeof runSchema>;

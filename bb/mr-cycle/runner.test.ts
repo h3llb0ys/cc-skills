@@ -972,6 +972,49 @@ it("waits for a fresh final report after a product question and preserves a coor
   expect((await h.next()).step).toBe("done");
 });
 
+it("clears reviewer context again if another turn won the race to review a document", async () => {
+  const h = harness();
+  await h.engine.launch(launchSchema.parse({
+    key: "X", goal: "API", mode: "task", criteria: ["API"], authorThread: author, reviewerThread: reviewer,
+  }), parent);
+  await h.next({ workspace: "/work", baseline: "main" });
+  await h.next();
+  h.send.mockRejectedValueOnce(new Error("HTTP 409: Thread is already active"));
+  expect((await h.next({ artifact: "/work/spec" })).waitingForThread).toBe(true);
+  await h.idle(reviewer);
+  expect(h.clearContext).toHaveBeenCalledTimes(2);
+  expect((await h.state()).pending?.actor).toBe(reviewer);
+});
+
+it("recovers a reported turn when idle is lost without redispatching the next turn", async () => {
+  const h = harness();
+  const r = await h.start();
+  await h.submit(r);
+  h.lookupErrors.set(author, 503);
+  await h.engine.retryWaiting();
+  expect((await h.state()).paused).toBe(false);
+  h.lookupErrors.clear();
+  await h.engine.retryWaiting();
+  expect(h.send).toHaveBeenCalledOnce();
+  h.working.clear();
+  await h.engine.retryWaiting();
+  await h.engine.retryWaiting();
+  expect(h.send).toHaveBeenCalledTimes(2);
+  expect((await h.state()).step).not.toBe(r.step);
+});
+
+it("waits if the reviewer becomes busy during context reset", async () => {
+  const h = harness();
+  await h.startQueued();
+  h.clearContext.mockRejectedValueOnce(new Error("HTTP 409: Thread is already active"));
+  for (let i = 0; i < 7; i++) await h.next();
+  expect(await h.state()).toMatchObject({ waitingForThread: true, paused: false });
+  await h.idle(reviewer);
+  expect(h.clearContext).toHaveBeenCalledTimes(2);
+  expect((await h.state()).pending?.actor).toBe(reviewer);
+  expect(h.send.mock.calls.filter(([msg]) => msg.threadId === reviewer)).toHaveLength(1);
+});
+
 it("does not reserve the review slot if clearing context fails before delivery", async () => {
   const h = harness();
   await h.startQueued();
@@ -1028,6 +1071,57 @@ it("releases a failed review slot without automatically accepting a saved verdic
 });
 
 const draft = { state: "waiting", waitingOn: { kind: "plugin", pluginId: "drafts", reason: "Draft" } };
+
+it("retries a rejected start once after reload even with concurrent idle and fallback checks", async () => {
+  const h = harness();
+  h.working.add(author);
+  h.queued.set(author, [draft]);
+  const r = await h.start();
+  expect(card(r).waitingForThread).toBe(true);
+  await h.engine.command({ id: r.id, action: "override", role: { model: "once" } });
+  h.send.mockRejectedValueOnce(new Error("HTTP 409: Thread is already active"));
+  await h.idle(author);
+  const waiting = await h.state();
+  expect(waiting).toMatchObject({ waitingForThread: true, paused: false, nextRole: { model: "once" } });
+  expect(waiting.pending).toBeUndefined();
+  expect(waiting.error).toBeUndefined();
+  h.reload();
+  h.working.add(author);
+  await h.engine.recover();
+  expect(h.send).toHaveBeenCalledOnce();
+  h.working.clear();
+  await Promise.all([h.engine.retryWaiting(), h.engine.idle(author), h.engine.retryWaiting()]);
+  expect(h.send).toHaveBeenCalledTimes(2);
+  expect(h.send.mock.calls[1][0]).toMatchObject({ threadId: author, model: "once" });
+  const sent = await h.state();
+  expect(sent.waitingForThread).toBeUndefined();
+  expect(sent.nextRole).toBeUndefined();
+  expect(sent.pending?.actor).toBe(author);
+  expect((await h.next()).step).not.toBe(r.step);
+  expect(h.send).toHaveBeenCalledTimes(3);
+  expect(h.queued.get(author)).toEqual([draft]);
+});
+
+it.each(["pause", "finish"] as const)("respects %s while waiting for an active thread", async (action) => {
+  const h = harness();
+  h.send.mockRejectedValueOnce(Object.assign(new Error("Thread is already active"), { status: 409 }));
+  const r = await h.start();
+  expect(r.waitingForThread).toBe(true);
+  await h.engine.command({ id: r.id, action });
+  await h.engine.retryWaiting();
+  await h.idle(author);
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it.each(["HTTP 409: Other conflict", "lost acknowledgement"])("never retries uncertain delivery or other errors (%s)", async (message) => {
+  const h = harness();
+  h.send.mockRejectedValueOnce(new Error(message));
+  const r = await h.start();
+  expect(r).toMatchObject({ paused: true, error: message, pending: { actor: author } });
+  await h.engine.retryWaiting();
+  await h.idle(author);
+  expect(h.send).toHaveBeenCalledOnce();
+});
 
 it("delivers successive steps once while Drafts keeps an unsent message", async () => {
   const h = harness();

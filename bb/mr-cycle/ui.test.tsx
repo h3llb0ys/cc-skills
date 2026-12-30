@@ -113,6 +113,18 @@ afterEach(() => {
   pins = [];
   threads = [author];
 });
+it("shows thread contention without asking the user to intervene", () => {
+  const data = run();
+  data.waitingForThread = true;
+  const view = render(<TaskGroup runs={[card(data)]} />);
+  expect(screen.getByText("Ожидает освобождения треда")).toBeTruthy();
+  expect(screen.getByText("Этап 1/12")).toBeTruthy();
+  expect(screen.queryByText(/Ждут тебя/)).toBeNull();
+  delete data.waitingForThread;
+  view.rerender(<TaskGroup runs={[card(data)]} />);
+  expect(screen.queryByText("Ожидает освобождения треда")).toBeNull();
+});
+
 it("shows the nested path and global progress in the compact and expanded card", () => {
   const data = run();
   data.recipe!.stages[0].trail = "Разработка 4/7 › Ревью 2/3";

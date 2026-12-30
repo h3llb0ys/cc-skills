@@ -158,6 +158,22 @@ export function runner(bb: BbPluginApi) {
     }
   }
 
+  async function waitForThread(r: Run) {
+    if (r.waitingForThread) return;
+    r.waitingForThread = true;
+    await persist(r);
+  }
+
+  // Only a definite rejection is safe to retry. Keep pending on ambiguous transport errors.
+  const busy = Symbol("busy");
+  function onBusyThread(error: unknown): typeof busy {
+    const status = error instanceof Error && "status" in error ? error.status : undefined;
+    const message = errorText(error);
+    if (status === 409 && message === "Thread is already active") return busy;
+    if ((status == null || status === 409) && message === "HTTP 409: Thread is already active") return busy;
+    throw error;
+  }
+
   async function dispatch(r: Run) {
     const review = r.kind === "review";
     const role = review
@@ -181,11 +197,11 @@ export function runner(bb: BbPluginApi) {
     const actor = target?.id;
     if (target) {
       // BB may already be idle while an earlier turn is still missing its receipt.
-      if (active().some((x) => x.pending?.actor === target.id)) return;
+      if (active().some((x) => x.pending?.actor === target.id)) return waitForThread(r);
       if (target.status === "error" && !r.resumed)
         throw Error("Ошибка треда. Проверьте состояние и повторите этап.");
-      if (target.status !== "idle" && target.status !== "error") return;
-      if (target.queuedMessageCount && !(await onlyDrafts(target.id, target.queuedMessageCount))) return;
+      if (target.status !== "idle" && target.status !== "error") return waitForThread(r);
+      if (target.queuedMessageCount && !(await onlyDrafts(target.id, target.queuedMessageCount))) return waitForThread(r);
       if (config.providerId && target.providerId !== config.providerId)
         throw Error("У треда другой провайдер. Выберите совместимый тред.");
       if (review) {
@@ -205,7 +221,8 @@ export function runner(bb: BbPluginApi) {
     if (!actor && !environmentId) throw Error("Нет рабочего окружения для дочернего треда.");
     const files = await assignmentFiles(r, target?.environmentId ?? environmentId);
     if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
-      const reset = await threads.clearContext({ threadId: actor });
+      const reset = await threads.clearContext({ threadId: actor }).catch(onBusyThread);
+      if (reset === busy) return waitForThread(r);
       // Older SDK versions returned only { ok: true }.
       if (!reset.ok || ("progress" in reset && reset.progress !== "complete"))
         throw Error("Очистка контекста ещё не завершена. Проверьте тред перед продолжением.");
@@ -215,12 +232,14 @@ export function runner(bb: BbPluginApi) {
     const token = randomUUID();
     r.pending = { token, actor, startedAt: Date.now(), ...files };
     if (op(r.step) === "setup" && r.profile.companion) r.pending.registerWork = true;
+    const nextRole = r.nextRole;
     r.nextRole = undefined;
+    delete r.waitingForThread;
     await persist(r);
     const { message, text } = prompt(r);
     const execution = jsonData({ model: config.model, reasoningLevel: config.reasoningLevel });
     if (actor) {
-      await threads.send({
+      const sent = await threads.send({
         threadId: actor,
         mode: "start",
         ...execution,
@@ -229,8 +248,13 @@ export function runner(bb: BbPluginApi) {
           ...(message ? [{ type: "text" as const, mentions: [], text: message }] : []),
           { type: "text", visibility: "agent-only", mentions: [], text },
         ],
-      });
-      return;
+      }).catch(onBusyThread);
+      if (sent !== busy) return;
+      r.pending = undefined;
+      r.nextRole = nextRole;
+      // The competing turn may have populated the context after our reset.
+      if (review) await kv.delete("review-task:" + actor);
+      return waitForThread(r);
     }
     const child = await threads.spawn({
       projectId: r.project,
@@ -305,6 +329,7 @@ export function runner(bb: BbPluginApi) {
 
   async function interrupt(r: Run, message: string, unavailable = false) {
     r.paused = true;
+    delete r.waitingForThread;
     r.error = message;
     if (unavailable) r.pending = undefined;
     await persist(r);
@@ -320,8 +345,10 @@ export function runner(bb: BbPluginApi) {
   }
 
   // Re-read the actor for late idle events and for turns which ended while BB was offline.
-  async function reconcile(id?: string, signal?: AbortSignal) {
-    for (const r of active()) {
+  async function reconcile({ id, signal, periodic }: { id?: string; signal?: AbortSignal; periodic?: boolean }) {
+    const list = active().filter(r => !periodic || r.waitingForThread || (r.pending?.report && !r.error));
+    if (!list.length) return;
+    for (const r of list) {
       if (signal?.aborted) return;
       const pending = r.pending;
       if (!pending || (id && pending.actor !== id)) continue;
@@ -333,6 +360,7 @@ export function runner(bb: BbPluginApi) {
       try {
         status = await actorStatus(r, pending.actor);
       } catch (error) {
+        if (periodic) continue;
         await interrupt(r, errorText(error));
         continue;
       }
@@ -690,6 +718,7 @@ export function runner(bb: BbPluginApi) {
       if (input.forRole) r.profile[input.forRole] = withRole(r.profile[input.forRole], input.role);
       else r.nextRole = input.role;
     }
+    if (r.paused) delete r.waitingForThread;
     if (reopening && isActive(r)) await kv.delete(hiddenKey(r.coordinator));
     await persist(r);
     if (action === "transfer" && !r.paused)
@@ -718,8 +747,9 @@ export function runner(bb: BbPluginApi) {
     report: (id: string, result: Report) => serial(() => report(id, result)),
     command: (input: Command, caller?: string) =>
       serial(async () => structuredClone(await change(input, caller))),
-    idle: (id: string) => serial(() => reconcile(id)),
-    recover: (signal?: AbortSignal) => serial(() => reconcile(undefined, signal)),
+    idle: (id: string) => serial(() => reconcile({ id })),
+    retryWaiting: (signal?: AbortSignal) => serial(() => reconcile({ signal, periodic: true })),
+    recover: (signal?: AbortSignal) => serial(() => reconcile({ signal })),
     fail: (id: string, reason = FAILED_TURN, unavailable = false) =>
       serial(async () => {
         const r = active().find((x) => x.pending?.actor === id);

@@ -110,6 +110,7 @@ export function TaskCard({
     setView(expanded ? "detail" : "");
   });
   const done = !isActive(r);
+  const busyThread = !done && !r.paused && r.waitingForThread;
   const signal = pipelineStatus(r);
   const label = status(r, signal);
   const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
@@ -152,7 +153,7 @@ export function TaskCard({
             >
               <i
                 className="pc-dot"
-                data-state={done ? "done" : r.paused || signal.reason ? "attention" : "active"}
+                data-state={done ? "done" : r.paused || busyThread || signal.reason ? "attention" : "active"}
               />
               <strong>{r.request.key}</strong>
               {(!path || label !== stepLabel(r, r.step)) && <span className="pc-label">{label}</span>}
@@ -214,6 +215,7 @@ export function TaskCard({
           </Button>
         )}
       </div>
+      {busyThread && <div role="status" className="pc-sub">Ожидает освобождения треда</div>}
       {(error || ((!assist || view) && (r.error || r.warning))) && (
         <div role="status" className="pc-error">
           {error || r.error || r.warning}

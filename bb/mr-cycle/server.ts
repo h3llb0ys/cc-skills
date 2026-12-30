@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
@@ -180,7 +180,16 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.service("recover", {
     async start(signal) {
       await engine.recover(signal);
-      if (!signal.aborted) await once(signal, "abort");
+      // An idle event can be lost, and removing a queued message need not emit one.
+      while (!signal.aborted) {
+        try {
+          await sleep(15_000, undefined, { signal });
+        } catch (error) {
+          if (signal.aborted) return;
+          throw error;
+        }
+        await engine.retryWaiting(signal);
+      }
     },
   });
   bb.events.on("thread.idle", ({ thread }) => engine.idle(thread.id));
