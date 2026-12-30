@@ -125,6 +125,21 @@ it("shows thread contention without asking the user to intervene", () => {
   expect(screen.queryByText("Ожидает освобождения треда")).toBeNull();
 });
 
+it("offers a guarded recheck only after five minutes of waiting", async () => {
+  const data = run();
+  data.waitingForThread = true;
+  data.wait = { since: Date.now() - 290000, reason: "Автор · тред занят" };
+  const view = render(<TaskCard run={card(data)} />);
+  expect(screen.getByText(data.wait.reason)).toBeTruthy();
+  expect(screen.queryByText("Повторить")).toBeNull();
+  data.wait.since -= 11000;
+  view.rerender(<TaskCard run={card(data)} />);
+  fireEvent.click(screen.getByText("Повторить"));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("change", {
+    id: data.id, action: "recheck", expected: data.updated,
+  }));
+});
+
 it("shows the nested path and global progress in the compact and expanded card", () => {
   const data = run();
   data.recipe!.stages[0].trail = "Разработка 4/7 › Ревью 2/3";

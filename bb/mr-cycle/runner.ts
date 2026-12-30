@@ -146,20 +146,35 @@ export function runner(bb: BbPluginApi) {
     return { document, skillFile: skill.filePath };
   }
 
-  async function onlyDrafts(threadId: string, count: number) {
+  async function queueBlocker(threadId: string, count: number) {
     try {
       const rows = await threads.queuedMessages.list({ threadId });
-      return rows.length === count && rows.every(({ state, waitingOn }) =>
-        state === "waiting" && waitingOn?.kind === "plugin" && waitingOn.pluginId === "drafts"
-      );
+      if (rows.length !== count) return "Счётчик сообщений расходится с очередью";
+      const now = Date.now();
+      for (const { state, waitingOn, sendAt } of rows) {
+        if (state === "waiting" && waitingOn?.kind === "plugin") {
+          if (waitingOn.pluginId === "drafts") continue;
+          return "Сообщение удерживает плагин " + waitingOn.pluginId;
+        }
+        if (state === "scheduled" && waitingOn?.kind === "time" && sendAt != null && sendAt > now) continue;
+        if (state === "scheduled") return "Ожидает отправки сообщения по расписанию";
+        if (state === "claimed") return "BB отправляет сообщение из очереди";
+        return "В очереди есть сообщение перед этапом";
+      }
     } catch {
-      // Keep waiting on older SDKs or a transient queue read failure.
-      return false;
+      return "Не удалось прочитать очередь сообщений";
     }
   }
 
-  async function waitForThread(r: Run) {
-    if (r.waitingForThread) return;
+  function clearWait(r: Run) {
+    delete r.waitingForThread;
+    delete r.wait;
+  }
+
+  async function waitForThread(r: Run, reason: string) {
+    if (r.waitingForThread && r.wait?.reason === reason) return;
+    const since = r.wait?.since ?? (r.waitingForThread ? r.updated : Date.now());
+    r.wait = { since, reason };
     r.waitingForThread = true;
     await persist(r);
   }
@@ -174,7 +189,7 @@ export function runner(bb: BbPluginApi) {
     throw error;
   }
 
-  async function dispatch(r: Run) {
+  async function dispatch(r: Run, manual: boolean) {
     const review = r.kind === "review";
     const role = review
       ? "reviewer"
@@ -187,7 +202,8 @@ export function runner(bb: BbPluginApi) {
     const key = reviewerKey(r.project, config.providerId);
     if (review && !target && r.request.reviewerThread !== "new") {
       // Do not create a second shared reviewer while its first spawn is unconfirmed.
-      if (active().some((x) => x.project === r.project && missingParticipant(x) === "reviewer")) return;
+      if (active().some((x) => x.project === r.project && missingParticipant(x) === "reviewer"))
+        return waitForThread(r, "BB ещё не подтвердил создание треда ревьюера");
       const saved = await kv.get<string>(key);
       if (saved && !nonReviewer(saved)) {
         const t = await lookup(saved);
@@ -196,12 +212,20 @@ export function runner(bb: BbPluginApi) {
     }
     const actor = target?.id;
     if (target) {
-      // BB may already be idle while an earlier turn is still missing its receipt.
-      if (active().some((x) => x.pending?.actor === target.id)) return waitForThread(r);
+      const name = { author: "Автор", reviewer: "Ревьюер", coordinator: "Координатор" }[role];
+      // BB can be idle before an earlier assignment has a receipt.
+      const owner = active().find(x => x.pending?.actor === target.id);
+      if (owner) return waitForThread(r, name + " занят задачей " + owner.request.key);
       if (target.status === "error" && !r.resumed)
         throw Error("Ошибка треда. Проверьте состояние и повторите этап.");
-      if (target.status !== "idle" && target.status !== "error") return waitForThread(r);
-      if (target.queuedMessageCount && !(await onlyDrafts(target.id, target.queuedMessageCount))) return waitForThread(r);
+      const occupied = target.status !== "idle" && target.status !== "error";
+      // Re-read the queue before resuming even if BB now reports zero messages.
+      const prolonged = r.wait && Date.now() - r.wait.since >= 120_000;
+      if (manual || prolonged || (!occupied && (r.waitingForThread || target.queuedMessageCount))) {
+        const blocker = await queueBlocker(target.id, target.queuedMessageCount ?? 0);
+        if (blocker) return waitForThread(r, name + " · " + blocker);
+      }
+      if (occupied) return waitForThread(r, name + " · тред занят");
       if (config.providerId && target.providerId !== config.providerId)
         throw Error("У треда другой провайдер. Выберите совместимый тред.");
       if (review) {
@@ -222,7 +246,7 @@ export function runner(bb: BbPluginApi) {
     const files = await assignmentFiles(r, target?.environmentId ?? environmentId);
     if (review && actor && (isReviewStage(r) || (await kv.get("review-task:" + actor)) !== r.id)) {
       const reset = await threads.clearContext({ threadId: actor }).catch(onBusyThread);
-      if (reset === busy) return waitForThread(r);
+      if (reset === busy) return waitForThread(r, "Тред ревьюера занят перед очисткой контекста");
       // Older SDK versions returned only { ok: true }.
       if (!reset.ok || ("progress" in reset && reset.progress !== "complete"))
         throw Error("Очистка контекста ещё не завершена. Проверьте тред перед продолжением.");
@@ -234,7 +258,8 @@ export function runner(bb: BbPluginApi) {
     if (op(r.step) === "setup" && r.profile.companion) r.pending.registerWork = true;
     const nextRole = r.nextRole;
     r.nextRole = undefined;
-    delete r.waitingForThread;
+    const previousWait = r.wait;
+    clearWait(r);
     await persist(r);
     const { message, text } = prompt(r);
     const execution = jsonData({ model: config.model, reasoningLevel: config.reasoningLevel });
@@ -254,7 +279,8 @@ export function runner(bb: BbPluginApi) {
       r.nextRole = nextRole;
       // The competing turn may have populated the context after our reset.
       if (review) await kv.delete("review-task:" + actor);
-      return waitForThread(r);
+      r.wait = previousWait;
+      return waitForThread(r, "BB отклонил отправку · тред занят");
     }
     const child = await threads.spawn({
       projectId: r.project,
@@ -279,13 +305,14 @@ export function runner(bb: BbPluginApi) {
     await kv.set(key, actor);
   }
 
-  async function pump() {
+  async function pump(manual?: Run) {
     const list = active().sort(reviewOrder);
     for (const r of list) {
-      if (r.paused || r.pending || pendingDecision(r)) continue;
-      if (r.kind === "review" && list.some((x) => x.kind === "review" && x.pending && !x.error)) continue;
+      if ((manual && manual !== r) || r.paused || r.pending || pendingDecision(r)) continue;
       try {
-        await dispatch(r);
+        const owner = r.kind === "review" && list.find(x => x.kind === "review" && x.pending && !x.error);
+        if (owner) await waitForThread(r, "Ревьюер занят задачей " + owner.request.key);
+        else await dispatch(r, !!manual);
       } catch (error) {
         await interrupt(r, errorText(error));
       }
@@ -329,7 +356,7 @@ export function runner(bb: BbPluginApi) {
 
   async function interrupt(r: Run, message: string, unavailable = false) {
     r.paused = true;
-    delete r.waitingForThread;
+    clearWait(r);
     r.error = message;
     if (unavailable) r.pending = undefined;
     await persist(r);
@@ -678,6 +705,11 @@ export function runner(bb: BbPluginApi) {
     if (authorOnly && (r.heldBy === "coordinator" || !["pause", "resume", "retry"].includes(input.action)))
       throw Error("Действие доступно координатору.");
     const { value, action } = input;
+    if (action === "recheck") {
+      if (!r.waitingForThread || input.expected !== r.updated) throw Error("Состояние ожидания изменилось.");
+      await pump(r);
+      return r;
+    }
     if (action === "assist") return assist(r);
     const reopening = r.step === "done";
     if (action !== "override") r.assistance = undefined;
@@ -718,7 +750,7 @@ export function runner(bb: BbPluginApi) {
       if (input.forRole) r.profile[input.forRole] = withRole(r.profile[input.forRole], input.role);
       else r.nextRole = input.role;
     }
-    if (r.paused) delete r.waitingForThread;
+    if (r.paused) clearWait(r);
     if (reopening && isActive(r)) await kv.delete(hiddenKey(r.coordinator));
     await persist(r);
     if (action === "transfer" && !r.paused)

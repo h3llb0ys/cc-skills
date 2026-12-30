@@ -336,6 +336,7 @@ export const runSchema = z.object({
   links: z.array(z.string()),
   resumed: z.boolean(),
   waitingForThread: z.literal(true).optional(),
+  wait: z.object({ since: z.number(), reason: z.string() }).optional(),
   nextRole: role.optional(),
 });
 export type Run = z.infer<typeof runSchema>;
@@ -479,6 +480,7 @@ export const commandSchema = z.object({
     "continue",
     "assist",
     "retry",
+    "recheck",
     "approve",
     "answer",
     "transfer",

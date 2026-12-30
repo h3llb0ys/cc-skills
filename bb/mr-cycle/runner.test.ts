@@ -1123,6 +1123,78 @@ it.each(["HTTP 409: Other conflict", "lost acknowledgement"])("never retries unc
   expect(h.send).toHaveBeenCalledOnce();
 });
 
+it("inspects after two minutes, keeps the wait across reload and never double-sends on recheck", async () => {
+  const h = harness();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(10000);
+  try {
+    h.working.add(author);
+    const r = await h.start();
+    expect(r.wait).toMatchObject({ since: 10000, reason: "Автор · тред занят" });
+    h.reload();
+    clock.mockReturnValue(129999);
+    await h.engine.retryWaiting();
+    expect(h.listQueue).not.toHaveBeenCalled();
+    clock.mockReturnValue(130000);
+    await h.engine.retryWaiting();
+    expect(h.listQueue).toHaveBeenCalledOnce();
+    expect((await h.state()).updated).toBe(r.updated);
+    h.working.clear();
+    h.queued.set(author, [{ state: "waiting", waitingOn: { kind: "plugin", pluginId: "other" } }]);
+    await h.engine.retryWaiting();
+    const waiting = await h.state();
+    expect(waiting.wait?.since).toBe(10000);
+    expect(waiting.wait?.reason).toContain("other");
+    const cmd = { id: r.id, action: "recheck", expected: waiting.updated } as const;
+    h.queued.clear();
+    const sent = await h.engine.command(cmd);
+    expect(sent.wait).toBeUndefined();
+    await expect(h.engine.command(cmd)).rejects.toThrow("изменилось");
+    await h.engine.retryWaiting();
+    expect(h.send).toHaveBeenCalledOnce();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("keeps checking a conflicting empty counter until the actual queue is clear", async () => {
+  const h = harness();
+  h.working.add(author);
+  const r = await h.start();
+  h.working.clear();
+  h.listQueue.mockResolvedValue([{ state: "queued" }]);
+  await h.engine.command({ id: r.id, action: "recheck", expected: r.updated });
+  await h.engine.retryWaiting();
+  expect(h.send).not.toHaveBeenCalled();
+  h.listQueue.mockResolvedValue([]);
+  await h.engine.retryWaiting();
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it("runs past future scheduled messages but waits once a message is due", async () => {
+  const h = harness();
+  const now = vi.spyOn(Date, "now").mockReturnValue(10000);
+  try {
+    const scheduled = (sendAt: number) => ({ state: "scheduled", waitingOn: { kind: "time" }, sendAt });
+    h.queued.set(author, [scheduled(20000), scheduled(30000)]);
+    await h.start();
+    expect(h.send).toHaveBeenCalledOnce();
+    h.queued.set(author, [draft, scheduled(20000), scheduled(30000)]);
+    await h.next();
+    expect(h.send).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(20000);
+    expect((await h.next()).waitingForThread).toBe(true);
+    now.mockReturnValue(20001);
+    await h.engine.retryWaiting();
+    expect(h.send).toHaveBeenCalledTimes(2);
+    h.queued.set(author, [draft, scheduled(30000)]);
+    await h.engine.retryWaiting();
+    expect(h.send).toHaveBeenCalledTimes(3);
+    expect(h.queued.get(author)).toEqual([draft, scheduled(30000)]);
+  } finally {
+    now.mockRestore();
+  }
+});
+
 it("delivers successive steps once while Drafts keeps an unsent message", async () => {
   const h = harness();
   await h.start();

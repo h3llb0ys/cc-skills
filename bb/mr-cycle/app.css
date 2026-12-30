@@ -253,6 +253,18 @@
   white-space: pre-line;
   padding: 4px 0;
 }
+.pc-wait {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 7px;
+  font-variant-numeric: tabular-nums;
+}
+.pc-wait button {
+  margin-left: auto;
+  text-decoration: underline;
+}
 .pc-error,
 .pc [role="alert"] {
   padding: 7px 12px;

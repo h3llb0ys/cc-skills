@@ -39,17 +39,38 @@ function duration(ms: number) {
   const hours = Math.floor(minutes / 60);
   return [hours && hours + " ч", minutes && (minutes % 60) + " мин", !hours && (seconds % 60) + " с"]
     .filter(Boolean)
-    .join(" ");
+    .join(" ") || "0 с";
 }
 
-function Timing({ run }: { run: Card }) {
+function useClock(live: boolean) {
   const [now, tick] = useState(Date.now);
-  const live = isActive(run) && run.startedAt !== undefined;
   useEffect(() => {
     if (!live) return;
     const timer = setInterval(() => tick(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [live]);
+  return now;
+}
+
+function ThreadWait({ run, busy, retry }: { run: Card; busy: boolean; retry: () => void }) {
+  const now = useClock(true);
+  const elapsed = now - (run.wait?.since ?? run.updated);
+  const overdue = elapsed >= 300_000;
+  return (
+    <div className={overdue ? "pc-wait pc-error" : "pc-wait pc-sub"}>
+      <span role="status">{run.wait?.reason ?? "Ожидает освобождения треда"}</span>
+      <span>{duration(elapsed)}</span>
+      {overdue && (
+        <Button disabled={busy} onClick={retry} title="Проверить тред и очередь ещё раз">
+          {busy ? "Проверяю…" : "Повторить"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function Timing({ run }: { run: Card }) {
+  const now = useClock(isActive(run) && run.startedAt !== undefined);
   if (run.startedAt === undefined) return null;
   return (
     <div
@@ -107,7 +128,7 @@ export function TaskCard({
     submit: act,
   } = useRunCommand(r, (input) => {
     if (input.action === "answer" && r.issue) drafts?.delete(r.id + "#" + r.issue.question);
-    setView(expanded ? "detail" : "");
+    if (input.action !== "recheck") setView(expanded ? "detail" : "");
   });
   const done = !isActive(r);
   const busyThread = !done && !r.paused && r.waitingForThread;
@@ -215,7 +236,9 @@ export function TaskCard({
           </Button>
         )}
       </div>
-      {busyThread && <div role="status" className="pc-sub">Ожидает освобождения треда</div>}
+      {busyThread && (
+        <ThreadWait run={r} busy={busy} retry={() => void act({ action: "recheck", expected: r.updated })} />
+      )}
       {(error || ((!assist || view) && (r.error || r.warning))) && (
         <div role="status" className="pc-error">
           {error || r.error || r.warning}
