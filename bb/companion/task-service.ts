@@ -1,10 +1,10 @@
-import { readJiraLinks } from "../shared-ui/tasks/jira";
-import { jiraDetail, jiraKey, matchesJira, type JiraIssue } from "../shared-ui/tasks/task-integrations";
+import { readJiraLinks } from "./jira";
+import { jiraDetail, jiraKey, matchesJira, type JiraIssue } from "./board/jira";
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { assignment, available, verifyClose, type Job } from "./task-close";
 import { mainHead } from "./task-history";
-import { firstMessage } from "../shared-ui/tasks/task-draft";
+import { firstMessage } from "./board/task-draft";
 import { registrationPrompt, validateAdd, type Registration } from "./task-add";
 import { isAbsolute, join } from "node:path";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext } from "@get-bb/plugin-sdk";
@@ -17,7 +17,7 @@ import {
   type BoardData,
   type CloseRequest,
   type TaskInput,
-} from "../shared-ui/tasks/task-contract";
+} from "./board/task-contract";
 import { closedMarker, digest, document, projects, readTasks } from "./tasks";
 
 type Settings = { project?: string; companionRoot: string };

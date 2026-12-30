@@ -6,8 +6,9 @@ import {
   experimental_useRpcKeyedQuery as useKeys,
   experimental_useSidebarThreads as useThreads,
 } from "@get-bb/plugin-sdk/app";
-import { work } from "./contract";
-import { sources, matchesJira, jiraKey } from "./task-integrations";
+import { work } from "../../companion/board/contract";
+import { sources } from "./task-integrations";
+import { matchesJira, jiraKey } from "../../companion/board/jira";
 import {
   activity,
   indexThreads,

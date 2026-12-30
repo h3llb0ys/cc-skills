@@ -1,4 +1,4 @@
-import { contract as tasks, scopeTag } from "../shared-ui/tasks/contract";
+import { contract as tasks, scopeTag } from "./board/contract";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 

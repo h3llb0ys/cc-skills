@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { jiraLinks } from "./task-integrations";
+import { jiraLinks } from "./board/jira";
 
 // sidebarLinks accepts at most 200 IDs. Only a visible board asks Jira to refresh its cache.
 export async function readJiraLinks(

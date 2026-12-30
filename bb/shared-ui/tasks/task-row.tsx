@@ -34,7 +34,7 @@ import { PanelWidth } from "./preferences";
 import { ToolButton } from "./tool-button";
 import { pipelineStatus } from "./pipeline-status";
 import { mrUrl, type Badge } from "./task-board-model";
-import { hasWork } from "./task-contract";
+import { hasWork } from "../../companion/board/task-contract";
 import type { BoardModel, Row, Thread } from "./task-hooks";
 
 const documentIcons: Record<string, LucideIcon> = {

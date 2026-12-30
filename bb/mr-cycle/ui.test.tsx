@@ -1094,7 +1094,7 @@ it("loads only matching Companion criteria and keeps manual edits when Work refr
     root: "/companion",
     tasks: [task],
     bindings: { [task.id]: [author.id] },
-  } as unknown as import("../shared-ui/tasks/task-contract").BoardData;
+  } as unknown as import("../companion/board/task-contract").BoardData;
   const form = () => (
     <Launch profile={profile} threadId="thr_a" work={work} done={vi.fn()} cancel={vi.fn()} />
   );

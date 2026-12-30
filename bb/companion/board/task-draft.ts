@@ -1,4 +1,4 @@
-import { canonicalUrl, jiraKey } from "./task-integrations";
+import { canonicalUrl, jiraKey } from "./jira";
 
 export function draftTask(raw: string, instance?: string) {
   const title = raw.trim();

@@ -1,4 +1,4 @@
-import type { AddRequest, Task } from "../shared-ui/tasks/task-contract";
+import type { AddRequest, Task } from "./board/task-contract";
 export function validateAdd(rows: Task[], input: Pick<AddRequest, "project" | "key" | "parent" | "version">) {
   const { project, key, parent, version } = input;
   const task = rows.find(t => t.id === project + "/" + key);

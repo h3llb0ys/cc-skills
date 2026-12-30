@@ -1,4 +1,4 @@
-import { jiraLinks, issue } from "./task-integrations";
+import { jiraLinks, issue } from "./jira";
 import { addRequest, change, closeRequest, data, taskTag } from "./task-contract";
 import { z } from "zod";
 

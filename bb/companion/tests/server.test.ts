@@ -7,10 +7,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { BbPluginApi, PluginCliContext, PluginCliRegistration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { AddRequest, BoardData, BoardAction, CloseRequest } from "../../shared-ui/tasks/task-contract";
 import plugin from "../server";
-import { addRequest } from "../../shared-ui/tasks/task-contract";
-import { draftTask } from "../../shared-ui/tasks/task-draft";
+import { addRequest, type AddRequest, type BoardData, type BoardAction, type CloseRequest } from "../board/task-contract";
+import { draftTask } from "../board/task-draft";
 import { action, board, ruleStatus, ruleTag, scopeTag, tag } from "../contract";
 import { type Event } from "../model";
 

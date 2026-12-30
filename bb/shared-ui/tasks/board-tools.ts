@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { Feed } from "./board-feed";
 import type { Row } from "./task-hooks";
-import type { BoardData } from "./task-contract";
+import type { BoardData } from "../../companion/board/task-contract";
 
 // The previous standalone Pipeline used the same route with a different title.
 export const boardPanel = { id: "pipeline", title: "Задачи" } as const;

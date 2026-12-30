@@ -1,4 +1,4 @@
-import type { BoardData, Task } from "./task-contract";
+import type { BoardData, Task } from "../../companion/board/task-contract";
 import type { PipelineRun } from "./task-integrations";
 import { taskKey, pipelineId, type LiveThread } from "./task-board-model";
 

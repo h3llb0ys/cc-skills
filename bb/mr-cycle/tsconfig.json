@@ -4,6 +4,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "paths": { "zod": ["./node_modules/zod"] },
     "jsx": "react-jsx",
     "lib": [
       "ES2022",

@@ -2,9 +2,9 @@ import { ChevronDown, FolderGit2, GitBranch, MessageSquare, Search, X } from "lu
 import { useEffect, useMemo, useState } from "react";
 import { experimental_useRpcQuery as useQuery, experimental_useRpcMutation as useMutation } from "@get-bb/plugin-sdk/app";
 import { ThreadPicker } from "../thread-picker";
-import { work } from "./contract";
-import { draftTask, firstMessage } from "./task-draft";
-import { segment, type AddRequest, type BoardData } from "./task-contract";
+import { work } from "../../companion/board/contract";
+import { draftTask, firstMessage } from "../../companion/board/task-draft";
+import { segment, type AddRequest, type BoardData } from "../../companion/board/task-contract";
 import type { PickerThread } from "../thread-tree";
 import type { BoardModel } from "./task-hooks";
 import { canExecute } from "./task-board-model";

@@ -1,6 +1,7 @@
 import { pipelineStatus } from "./pipeline-status";
-import { canonicalUrl, jiraKey, type JiraIssue, type MR, type PipelineRun } from "./task-integrations";
-import { hasWork, type Task } from "./task-contract";
+import type { MR, PipelineRun } from "./task-integrations";
+import { canonicalUrl, jiraKey, type JiraIssue } from "../../companion/board/jira";
+import { hasWork, type Task } from "../../companion/board/task-contract";
 
 export type LiveThread = {
   id: string;

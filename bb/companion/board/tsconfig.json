@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "paths": {
+      "zod": ["../node_modules/zod", "../../mr-cycle/node_modules/zod"]
+    }
+  }
+}

@@ -23,14 +23,14 @@ import {
   useSdk,
   useSidebarSplitLayout,
 } from "@get-bb/plugin-sdk/app";
-import { work } from "./contract";
+import { work } from "../../companion/board/contract";
 import { sources } from "./task-integrations";
 import { useBoard, useLive, type BoardModel, type Row } from "./task-hooks";
 import { rowAt } from "./board-feed";
 import { useTaskSolo } from "./use-solo";
 import { useFavorites } from "./preferences";
 import { pinnedKey, taskSections } from "./task-board-model";
-import type { BoardData } from "./task-contract";
+import type { BoardData } from "../../companion/board/task-contract";
 import { ToolButton } from "./tool-button";
 import { boardPanel, type BoardTools } from "./board-tools";
 import { TaskRow, type Detail } from "./task-row";
