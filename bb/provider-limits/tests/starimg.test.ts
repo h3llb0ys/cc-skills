@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { registerLimits } from "../server";
-import { optionsSchema, visibleRows, type Snapshot } from "../model";
+import { optionsSchema, publicOptions, visibleRows, type Snapshot } from "../model";
 
 test("Starimg is independent of OpenCode and clears its balance when the secret changes", async (t) => {
   const { bb, harness } = createFakePluginHost({
@@ -90,4 +90,62 @@ test("secret storage failures stay local to Starimg", async () => {
   assert.deepEqual(await read(new AbortController().signal), {
     id: "starimg", status: "error", plan: null, windows: [],
   });
+});
+
+test("keeps the existing key, isolates balances and removes a key without exposing secrets", async t => {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: { providers: { list: async () => [] }, system: { usageLimits: async () => ({}) } },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  registerLimits(bb, async () => null);
+  const call = (method: string, input: unknown = null) => harness.behavior.callRpc(method, input);
+  await harness.behavior.setSettings({ starimgAccessKey: "[broken" });
+  assert.deepEqual(await call("options"), optionsSchema.parse({}));
+  await harness.behavior.setSettings({ starimgAccessKey: "legacy-secret" });
+  const initial = publicOptions.parse(await call("options"));
+  assert.ok(initial.starimgKeys);
+  assert.equal(initial.starimgKeys[0].name, "Neon");
+  assert.ok(!JSON.stringify(initial).includes("legacy-secret"));
+  const keys = [initial.starimgKeys[0], {
+    id: "starimg:12345678-1234-4000-8000-123456789012", name: "GPT",
+    color: "#ec4899", enabled: true, accessCode: "second-secret",
+  }];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (init.body) {
+      const code = (init.body as URLSearchParams).get("access_code");
+      if (code === "expired") return denied();
+      return new Response(null, { headers: { "Set-Cookie": "session=" + code } });
+    }
+    if (!url.endsWith("/telemetry")) return loginForm();
+    const cookie = new Headers(init.headers).get("cookie");
+    const used = cookie === "session=legacy-secret" ? 11 : cookie === "session=second-secret" ? 88 : null;
+    return Response.json({ ok: true, balance: { ok: true, token_limit: 100, used_tokens: used } });
+  });
+  await call("save", { ...initial, keyEdits: keys });
+  const snapshot = async () => (await call("snapshot") as Snapshot).rows;
+  assert.deepEqual((await snapshot()).map(r => r.windows[0].usedPercent), [11, 88]);
+  const saved = publicOptions.parse(await call("options"));
+  assert.ok(saved.starimgKeys);
+  assert.ok(!JSON.stringify([saved, await snapshot(), await bb.storage.kv.get("options")]).includes("-secret"));
+  const [first, second] = saved.starimgKeys;
+  await assert.rejects(call("save", { ...initial, keyEdits: [first] }));
+  assert.deepEqual(await call("options"), saved);
+  await assert.rejects(call("save", { ...saved, keyEdits: [first, { ...second, accessCode: "legacy-secret" }] }));
+  assert.deepEqual(await call("options"), saved);
+  await call("save", { ...saved, keyEdits: [{ ...first, enabled: false }, { ...second, name: "Blue" }] });
+  const single = await snapshot();
+  assert.deepEqual(single.map(r => r.id), [second.id]);
+  assert.equal(single[0].account?.name, "Blue");
+  assert.equal(single[0].account?.color, "#ec4899");
+  await call("save", { ...publicOptions.parse(await call("options")), keyEdits: [first, { ...second, accessCode: "expired" }] });
+  const mixed = await snapshot();
+  assert.deepEqual(mixed.map(r => r.status), ["ok", "unauthenticated"]);
+  assert.deepEqual(visibleRows(mixed, saved).map(r => r.id), ["starimg"]);
+  await call("save", { ...publicOptions.parse(await call("options")), keyEdits: [first] });
+  assert.deepEqual((await snapshot()).map(r => r.id), ["starimg"]);
+  const reloaded = await harness.lifecycle.reload(host => registerLimits(host, async () => null));
+  t.after(() => reloaded.harness.lifecycle.dispose());
+  const restored = publicOptions.parse(await reloaded.harness.behavior.callRpc("options", null));
+  assert.deepEqual(restored.starimgKeys, [first]);
 });

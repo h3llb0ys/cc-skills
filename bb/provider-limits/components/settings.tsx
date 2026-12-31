@@ -1,25 +1,27 @@
+import { StarimgKeys } from "./starimg-keys";
 import { useState } from "react";
 import { experimental_useProviders } from "@get-bb/plugin-sdk/app";
-import { optionsSchema, statusText, type Options } from "../model";
+import { optionsSchema, statusText, type Options, type KeyEdit } from "../model";
 import { useLimits } from "../hooks/use-limits";
 
 export function Settings() {
   const { options, snapshot, error, save, loaded } = useLimits();
   const { providers } = experimental_useProviders();
+  const [changes, setChanges] = useState<{ keyEdits: KeyEdit[]; keyRevision?: string }>();
   const [edits, setEdits] = useState<Options>();
   const [refreshDraft, setRefreshDraft] = useState<string>();
   const draft = edits ?? options;
   const refreshInput = refreshDraft ?? String(draft.refreshSeconds / 60);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const conflict = changes && changes.keyRevision !== options.keyRevision && !busy;
   function edit(patch: Partial<Options>) {
     setEdits({ ...draft, ...patch });
     setMessage("");
   }
   const ids = [
     ...new Set([
-      ...snapshot.rows.map((r) => r.id),
-      ...(draft.providers.starimg ? ["starimg"] : []),
+      ...snapshot.rows.filter(r => !r.account).map(r => r.id),
       ...(draft.providers["acp-grok"] ? ["acp-grok"] : []),
       ...providers.filter((p) => p.available).map((p) => p.id),
     ]),
@@ -30,7 +32,7 @@ export function Settings() {
       data-bb-plugin="provider-limits"
       onSubmit={async (e) => {
         e.preventDefault();
-        if (!loaded || busy) return;
+        if (!loaded || busy || conflict) return;
         setBusy(true);
         try {
           const minutes = Number(refreshInput);
@@ -38,7 +40,8 @@ export function Settings() {
             refreshInput.trim() === "" || !Number.isFinite(minutes)
               ? { ...draft, refreshSeconds: Number.NaN }
               : { ...draft, refreshSeconds: Math.round(minutes * 60) };
-          await save(optionsSchema.parse(next));
+          await save(optionsSchema.parse(next), changes);
+          setChanges(undefined);
           setEdits(undefined);
           setRefreshDraft(undefined);
           setMessage("Сохранено");
@@ -108,7 +111,7 @@ export function Settings() {
           return (
             <fieldset key={id}>
               <legend>
-                {id === "starimg" ? "Starimg" : providers.find((p) => p.id === id)?.displayName ?? id}
+                {providers.find((p) => p.id === id)?.displayName ?? id}
               </legend>
               <label>
                 <input
@@ -165,7 +168,18 @@ export function Settings() {
             </fieldset>
           );
         })}
-        <button type="submit" disabled={busy}>
+        {options.starimgKeys ? <StarimgKeys keys={changes?.keyEdits ?? options.starimgKeys} existing={options.starimgKeys}
+          rows={snapshot.rows} enabled={draft.providers.starimg?.enabled !== false}
+          toggle={enabled => edit({ providers: { ...draft.providers, starimg: { enabled, windows: null } } })}
+          change={keyEdits => {
+            setChanges({ keyEdits, keyRevision: changes?.keyRevision ?? options.keyRevision });
+            setMessage("");
+          }} /> : loaded && <p role="alert">Не удалось загрузить ключи Starimg.</p>}
+        {conflict && <div role="alert">
+          Список ключей изменился в другом окне. Ваши правки ключей не сохранены.{" "}
+          <button type="button" onClick={() => setChanges(undefined)}>Загрузить актуальный список</button>
+        </div>}
+        <button type="submit" disabled={busy || conflict}>
           {busy ? "Сохранение…" : "Сохранить"}
         </button>
       </fieldset>

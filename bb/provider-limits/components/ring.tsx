@@ -16,8 +16,7 @@ export function Ring({
 }) {
   const { providers } = experimental_useProviders();
   const provider = providers.find((p) => p.id === row.id);
-  const isStarimg = row.id === "starimg";
-  const name = isStarimg ? "Starimg" : provider?.displayName ?? row.id;
+  const name = row.account ? `${row.account.name} · Starimg` : provider?.displayName ?? row.id;
   const now = Date.now();
   const windows = selectedWindows(row, options).map((window) => ({
     ...window,
@@ -27,8 +26,11 @@ export function Ring({
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const stale = Boolean(error) || row.status === "error" ||
     windows.some(({ value }) => value === null);
+  const percent = (value: number) => value.toLocaleString("ru-RU", {
+    maximumFractionDigits: row.account ? 2 : 0,
+  });
   const summary = windows.map(({ label, value }) =>
-    `${label}: ${value === null ? "ожидаем обновления" : `${Math.round(value)}% осталось`}`,
+    `${label}: ${value === null ? "ожидаем обновления" : `${percent(value)}% осталось`}`,
   );
   if (row.status !== "ok") summary.push(statusText[row.status]);
   const lastUpdate = row.observedAt ?? updatedAt;
@@ -90,11 +92,11 @@ export function Ring({
               </g>
             );
           })}
-          {isStarimg && (
-            <path fill="currentColor" d="M24 14l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" />
+          {row.account && (
+            <path fill={row.account.color} d="M24 14l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" />
           )}
         </svg>
-        {!isStarimg && (
+        {!row.account && (
           <ProviderIcon providerKind="agent" provider={provider ?? { id: row.id }} className="pl-provider-icon" />
         )}
         {(stale || row.status !== "ok") && (
@@ -125,7 +127,7 @@ export function Ring({
                 <span>
                   {w.value === null
                     ? "Ожидаем обновления после сброса"
-                    : `Осталось ${Math.round(w.value)}% · использовано ${Math.round(w.usedPercent)}%`}
+                    : `Осталось ${percent(w.value)}% · использовано ${percent(w.usedPercent)}%`}
                 </span>
                 <span className="pl-muted">
                   {w.tokens

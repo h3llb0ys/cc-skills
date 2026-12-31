@@ -51,6 +51,12 @@ export function Rail() {
   const { options, snapshot, error } = useLimits();
   const [overflow, setOverflow] = useState(false);
   const warning = error || snapshot.error;
+  const rows = visibleRows(snapshot.rows, options);
+  const primary = rows.filter(row => !row.account);
+  const other = rows.filter(row => row.account);
+  const ring = (row: typeof rows[number]) => (
+    <Ring key={row.id} row={row} options={options} updatedAt={snapshot.updatedAt} error={warning} />
+  );
   return (
     <div className="pl-rail" data-bb-plugin="provider-limits">
       <div className="pl-nav">
@@ -99,15 +105,12 @@ export function Rail() {
         )}
       </div>
       <div className="pl-rings" aria-label="Лимиты провайдеров">
-        {visibleRows(snapshot.rows, options).map((row) => (
-          <Ring
-            key={row.id}
-            row={row}
-            options={options}
-            updatedAt={snapshot.updatedAt}
-            error={warning}
-          />
-        ))}
+        {primary.map(ring)}
+        {other.length > 0 && (
+          <div className="pl-other" role="group" aria-label="Другие провайдеры">
+            {other.map(ring)}
+          </div>
+        )}
         {warning && (
           <span className="pl-status" title={warning}>
             !

@@ -1,3 +1,5 @@
+@import "../shared-ui/color-palette.css";
+
 .pl-rail {
   height: 100%;
   min-height: 0;
@@ -9,6 +11,7 @@
   width: 100%;
 }
 .pl-nav,
+.pl-other,
 .pl-rings,
 .pl-overflow {
   display: flex;
@@ -158,7 +161,7 @@
   flex-direction: column;
   gap: 10px;
 }
-.pl-settings button {
+.pl-settings :where(button:not(.cc-color-palette-swatch)) {
   align-self: flex-start;
   border: 1px solid #8886;
   border-radius: 6px;
@@ -180,3 +183,31 @@
   min-width: 0;
   gap: 14px;
 }
+.pl-ring + .pl-other::before {
+  content: "";
+  width: 70%;
+  border-top: 1px solid var(--border, #8886);
+  margin: 3px 0;
+}
+.pl-other { flex-shrink: 0; }
+.pl-settings .pl-keys { min-width: 0; }
+.pl-key {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.3fr) auto auto;
+  gap: 7px;
+  align-items: center;
+}
+.pl-key input:not([type="checkbox"]) {
+  min-width: 0;
+  background: transparent;
+  color: inherit;
+  border: 1px solid #8886;
+  border-radius: 6px;
+  padding: 6px;
+}
+.pl-settings .pl-key button {
+  padding: 2px 6px;
+  font-size: 19px;
+  cursor: pointer;
+}
+.pl-keys .cc-color-palette { margin: 10px 0; }

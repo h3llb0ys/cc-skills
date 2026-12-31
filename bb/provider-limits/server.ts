@@ -1,12 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { starimgSession } from "./starimg";
+import { readKeys, updateKeys, starimgAccounts } from "./starimg-keys";
 import { readCursorUsage } from "./cursor";
 import { antigravityProviderId, readAntigravityUsage } from "./antigravity";
-import { optionsSchema, rowSchema, snapshotSchema, type Snapshot } from "./model";
+import { keySchema, publicOptions, saveSchema, optionsSchema, rowSchema, snapshotSchema, type Snapshot } from "./model";
 export const rpcContract = defineRpcContract({
-  options: { input: z.null(), output: optionsSchema },
-  save: { input: optionsSchema, output: z.null() },
+  options: { input: z.null(), output: publicOptions },
+  save: { input: saveSchema, output: z.null() },
   snapshot: { input: z.null(), output: snapshotSchema },
 });
 export default function plugin(bb: BbPluginApi) {
@@ -20,13 +21,17 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
   bb.onDispose(() => lifecycle.abort());
   let flight: Promise<Snapshot> | undefined;
   const settings = bb.settings.define({
-    starimgAccessKey: { type: "string", label: "Starimg — ключ доступа", secret: true },
+    starimgAccessKey: { type: "string", label: "Starimg — хранилище ключей", secret: true,
+      description: "Управляйте ключами ниже в разделе «Другие провайдеры». Замена этого поля заменит весь список." },
   });
   const getKey = async () => (await settings.get()).starimgAccessKey;
-  let readStarimg = starimgSession(getKey);
+  let keyRevision = randomUUID();
+  let savingKeys = false;
+  let readStarimg = starimgAccounts(getKey);
   settings.onChange(() => {
-    readStarimg = starimgSession(getKey);
-    cache.rows = cache.rows.filter(row => row.id !== "starimg");
+    keyRevision = randomUUID();
+    readStarimg = starimgAccounts(getKey);
+    cache.rows = cache.rows.filter(row => !row.account);
     lastAttempt = null;
     bb.realtime.publish("options-changed", {});
   });
@@ -76,15 +81,17 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
           !Object.hasOwn(usage, "acp-cursor") &&
           config.providers["acp-grok"]?.enabled !== false;
         const session = readStarimg;
-        const [balance, cursor, gemini] = await Promise.all([
-          config.providers.starimg?.enabled === false ? null : session(signal),
+        const [balances, cursor, gemini] = await Promise.all([
+          config.providers.starimg?.enabled === false ? [] : session(signal).catch(() => []),
           needsCursor ? readCursor(signal) : null,
           Object.hasOwn(usage, antigravityProviderId)
             ? null : readAntigravityUsage(bb.sdk.providers, signal),
         ]);
         if (cursor) rows[grok < 0 ? rows.length : grok] = cursor;
         if (gemini) rows.push(gemini);
-        if (balance && session === readStarimg) rows.push(balance);
+        if (session === readStarimg) {
+          for (const balance of balances) if (balance) rows.push(balance);
+        }
         cache = {
           rows: rows.map((row) => {
             if (row.status !== "error") return row;
@@ -115,8 +122,27 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     return flight;
   }
   bb.rpc.register(rpcContract, {
-    options,
-    save: async (input) => {
+    options: async () => {
+      const config = await options();
+      try {
+        const keys = readKeys(await getKey());
+        return { ...config, keyRevision, starimgKeys: keys.map(key => keySchema.parse(key)) };
+      } catch {
+        return config;
+      }
+    },
+    save: async ({ keyEdits, keyRevision: expected, ...input }) => {
+      if (keyEdits) {
+        if (savingKeys) throw new Error("Список ключей Starimg уже сохраняется");
+        savingKeys = true;
+        try {
+          const value = await getKey();
+          if (expected !== keyRevision) throw new Error("Список ключей Starimg изменился");
+          await settings.experimental_set({ starimgAccessKey: updateKeys(value, keyEdits) });
+        } finally {
+          savingKeys = false;
+        }
+      }
       const previous = await options();
       await bb.storage.kv.set("options", input);
       if (["acp-grok", "starimg"].some(id =>

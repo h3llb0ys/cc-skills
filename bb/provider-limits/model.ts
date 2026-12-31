@@ -1,4 +1,12 @@
 import { z } from "zod";
+export const keySchema = z.object({
+  id: z.string().regex(/^starimg(?::[a-f0-9-]{36})?$/),
+  name: z.string().trim().min(1).max(48),
+  color: z.string().regex(/^#[0-9a-f]{6}$/i),
+  enabled: z.boolean(),
+});
+export const keyEditSchema = keySchema.extend({ accessCode: z.string().max(512).optional() });
+export type KeyEdit = z.infer<typeof keyEditSchema>;
 export const optionsSchema = z.object({
   refreshSeconds: z.number().int().min(30).max(86400).default(1800),
   iconSize: z.number().int().min(28).max(44).default(36),
@@ -13,7 +21,15 @@ export const optionsSchema = z.object({
     )
     .default({}),
 });
-export type Options = z.infer<typeof optionsSchema>;
+export const publicOptions = optionsSchema.extend({
+  starimgKeys: z.array(keySchema).optional(),
+  keyRevision: z.string().optional(),
+});
+export const saveSchema = optionsSchema.extend({
+  keyEdits: z.array(keyEditSchema).optional(),
+  keyRevision: z.string().optional(),
+});
+export type Options = z.infer<typeof publicOptions>;
 export const windowSchema = z.object({
   label: z.string(),
   tokens: z.object({ total: z.int().positive(), used: z.int().nonnegative() }).optional(),
@@ -22,6 +38,7 @@ export const windowSchema = z.object({
 });
 export type UsageWindow = z.infer<typeof windowSchema>;
 export const rowSchema = z.object({
+  account: keySchema.optional(),
   id: z.string(),
   status: z.enum([
     "ok",
@@ -72,6 +89,7 @@ export function selectedWindows(row: Row, options: Options) {
 }
 export function visibleRows(rows: Row[], options: Options) {
   return rows.filter((row) => {
+    if (row.account && options.providers.starimg?.enabled === false) return false;
     if (options.providers[row.id]?.enabled === false || row.status === "not_installed")
       return false;
     return row.status === "ok"

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useRpc, useRealtime, useRealtimeConnectionState } from "@get-bb/plugin-sdk/app";
 import { type rpcContract } from "../server";
-import { optionsSchema, type Options, type Snapshot } from "../model";
+import { optionsSchema, type KeyEdit, type Options, type Snapshot } from "../model";
 
-const defaultOptions = optionsSchema.parse({});
+const defaultOptions: Options = optionsSchema.parse({});
 
 export function useLimits() {
   const rpc = useRpc<typeof rpcContract>();
@@ -58,9 +58,9 @@ export function useLimits() {
       clearTimeout(timer);
     };
   }, [rpc, connection, revision]);
-  async function save(value: Options) {
-    await rpc.call("save", value);
-    setOptions(value);
+  async function save(value: Options, changes?: { keyEdits: KeyEdit[]; keyRevision?: string }) {
+    await rpc.call("save", { ...value, ...changes });
+    setOptions(await rpc.call("options", null));
   }
   return {
     options: savedOptions ?? defaultOptions,
