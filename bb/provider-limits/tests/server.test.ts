@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { registerLimits } from "../server";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { optionsSchema, visibleRows, type Snapshot } from "../model";
+import { optionsSchema, visibleRows, type Snapshot, type Options } from "../model";
 const plugin = (bb: BbPluginApi) => registerLimits(bb, async () => null);
 
 test("coalesces parallel requests, respects cache and strips account details", async () => {
@@ -350,4 +350,63 @@ test("uses Cursor only when Grok is missing and enabled", async () => {
       await harness.lifecycle.dispose();
     }
   }
+});
+
+test("refreshes only due providers, isolates retries and keeps observation times", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const calls: (string | undefined)[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: {
+      providers: { list: async () => [] },
+      system: { usageLimits: async args => {
+        calls.push(args?.providerId);
+        if (calls.length === 2) throw new Error("offline");
+        const ok = { status: "ok", accountEmail: null, planLabel: null,
+          windows: [{ label: "Week", usedPercent: calls.length, resetsAt: null }] };
+        // Ignore the filter like an older host: non-due rows must still stay intact.
+        return { codex: ok, claude: ok };
+      } },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  plugin(bb);
+  const snapshot = async () => await harness.behavior.callRpc("snapshot", null) as Snapshot;
+  const provider = { enabled: true, windows: null };
+  const save = (refreshSeconds: number) => harness.behavior.callRpc("save", {
+    refreshSeconds: 3600, providers: { codex: { ...provider, refreshSeconds }, claude: provider },
+  });
+  await assert.rejects(save(29));
+  await save(300);
+  const initial = await snapshot();
+  now += 299_000;
+  await snapshot();
+  assert.deepEqual(calls, [undefined]);
+  now += 1000;
+  const partial = await snapshot();
+  assert.equal(partial.error, null);
+  assert.deepEqual(partial.rows.map(r => r.status), ["error", "ok"]);
+  now += 60_000;
+  const recovered = await snapshot();
+  assert.deepEqual(calls, [undefined, "codex", "codex"]);
+  assert.deepEqual(recovered.rows.map(r => r.windows[0].usedPercent), [3, 1]);
+  assert.equal(recovered.rows[1].observedAt, initial.updatedAt);
+  await save(30);
+  now += 30_000;
+  await Promise.all([snapshot(), snapshot()]);
+  assert.deepEqual(calls, [undefined, "codex", "codex", "codex"]);
+});
+
+test("a stale settings window cannot overwrite a saved interval", async t => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "provider-limits" });
+  t.after(() => harness.lifecycle.dispose());
+  plugin(bb);
+  const options = async () => await harness.behavior.callRpc("options", null) as Options;
+  const first = await options();
+  const second = await options();
+  const codex = { enabled: true, windows: null, refreshSeconds: 300 };
+  await harness.behavior.callRpc("save", { ...first, providers: { codex } });
+  await assert.rejects(harness.behavior.callRpc("save", { ...second, iconSize: 44 }));
+  assert.deepEqual((await options()).providers.codex, codex);
 });

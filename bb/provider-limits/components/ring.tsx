@@ -87,7 +87,7 @@ export function Ring({
             }}
           >
             {row.account ? (
-              <StarimgBalance account={row.account} row={row} />
+              <StarimgBalance row={row} />
             ) : (
               <>
                 <strong>{name}</strong>

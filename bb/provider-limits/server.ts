@@ -1,3 +1,4 @@
+import { intervalFor, refreshDue } from "./refresh";
 import { starimgStore } from "./starimg-store";
 import { randomUUID } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -5,7 +6,16 @@ import { z } from "zod";
 import { readKeys, updateKeys, starimgAccounts } from "./starimg-keys";
 import { readCursorUsage } from "./cursor";
 import { antigravityProviderId, readAntigravityUsage } from "./antigravity";
-import { keySchema, publicOptions, saveSchema, optionsSchema, rowSchema, snapshotSchema, type Snapshot } from "./model";
+import {
+  keySchema,
+  publicOptions,
+  saveSchema,
+  optionsSchema,
+  rowSchema,
+  snapshotSchema,
+  type Row,
+  type Snapshot,
+} from "./model";
 export const rpcContract = defineRpcContract({
   options: { input: z.null(), output: publicOptions },
   save: { input: saveSchema, output: z.null() },
@@ -17,20 +27,25 @@ export default function plugin(bb: BbPluginApi) {
 
 export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsage) {
   let cache: Snapshot = { rows: [], updatedAt: null, error: null };
-  let lastAttempt: number | null = null;
+  const attempts = new Map<string, number>();
+  const failures = new Set<string>();
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flight: Promise<Snapshot> | undefined;
-  let keyRevision = randomUUID();
+  // Keep the existing RPC token, but guard the entire settings draft.
+  let revision = randomUUID();
   let saving = false;
   const store = starimgStore(bb, () => {
-    keyRevision = randomUUID();
-    readStarimg = starimgAccounts(store.get);
-    cache.rows = cache.rows.filter(row => !row.account);
-    lastAttempt = null;
+    revision = randomUUID();
+    resetStarimg();
     if (!saving) bb.realtime.publish("options-changed", {});
   });
   let readStarimg = starimgAccounts(store.get);
+  function resetStarimg() {
+    readStarimg = starimgAccounts(store.get);
+    cache.rows = cache.rows.filter(row => !row.account);
+    attempts.delete("starimg");
+  }
   const options = async () => {
     const raw = await bb.storage.kv.get("options");
     const parsed = optionsSchema.safeParse(raw ?? {});
@@ -38,117 +53,153 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     bb.log.warn("Invalid stored provider-limits options; falling back to defaults.");
     return optionsSchema.parse({});
   };
-  async function snapshot(): Promise<Snapshot> {
-    if (flight) return flight;
+  async function refresh(): Promise<Snapshot> {
+    const session = readStarimg;
     const config = await options();
-    if (flight) return flight;
     const now = Date.now();
-    const expired = cache.rows.flatMap(row =>
-      row.windows.map(w => Date.parse(w.resetsAt ?? "")).filter(reset => reset <= now),
-    );
-    const retryMs =
-      cache.error ||
-      cache.rows.some((row) => row.status === "error") ||
-      expired.length > 0
-        ? Math.min(config.refreshSeconds * 1000, 60_000)
-        : config.refreshSeconds * 1000;
-    const resetDue = expired.some(reset => reset > (lastAttempt ?? 0));
-    if (lastAttempt !== null && now - lastAttempt < retryMs && !resetDue)
-      return cache;
-    lastAttempt = now;
-    flight = (async () => {
-      try {
-        const signal = AbortSignal.any([
-          lifecycle.signal,
-          AbortSignal.timeout(25_000),
-        ]);
-        const usage = await bb.sdk.system.usageLimits({ refresh: true, signal });
-        const rows = Object.entries(usage).map(([id, result]) =>
-          rowSchema.parse({
-            id,
-            status: result.status,
-            plan: result.status === "ok" ? result.planLabel : null,
-            windows: result.status === "ok" ? result.windows : [],
-          }),
-        );
-        const grok = rows.findIndex(({ id }) => id === "acp-grok");
-        const needsCursor =
-          (grok < 0 || rows[grok].status === "not_installed") &&
-          !Object.hasOwn(usage, "acp-cursor") &&
-          config.providers["acp-grok"]?.enabled !== false;
-        const session = readStarimg;
-        const [balances, cursor, gemini] = await Promise.all([
-          config.providers.starimg?.enabled === false ? [] : session(signal).catch(() => []),
-          needsCursor ? readCursor(signal) : null,
-          Object.hasOwn(usage, antigravityProviderId)
-            ? null : readAntigravityUsage(bb.sdk.providers, signal),
-        ]);
-        if (cursor) rows[grok < 0 ? rows.length : grok] = cursor;
-        if (gemini) rows.push(gemini);
-        if (session === readStarimg) {
-          for (const balance of balances) if (balance) rows.push(balance);
-        }
-        cache = {
-          rows: rows.map((row) => {
-            if (row.status !== "error") return row;
-            const previous = cache.rows.find(({ id }) => id === row.id);
-            if (!previous?.windows.length || previous.source !== row.source) return row;
-            return {
-              ...previous,
-              status: "error",
-              observedAt: previous.observedAt ?? cache.updatedAt,
-            };
-          }),
-          updatedAt: Date.now(),
-          error: null,
-        };
-      } catch (error) {
-        const reason = error instanceof Error ? error.name : "Error";
-        bb.log.warn(`Failed to refresh provider usage limits (${reason}).`);
-        cache = {
-          ...cache,
-          error:
-            "Не удалось обновить лимиты. Показаны последние полученные данные.",
-        };
-      }
-      return cache;
-    })().finally(() => {
-      flight = undefined;
+    const due = (id: string, rows: Row[]) =>
+      refreshDue(attempts.get(id), now, intervalFor(config, id), rows, failures.has(id));
+    const previous = new Map(cache.rows.map(row => [row.id, row]));
+    const accounts = cache.rows.filter(row => row.account);
+    const rows = new Map(previous);
+    for (const account of accounts) rows.delete(account.id);
+    const ids = new Set(rows.keys());
+    for (const id of Object.keys(config.providers)) {
+      if (id !== "starimg" && !id.startsWith("starimg:")) ids.add(id);
+    }
+    const pending = [...ids].filter((id) => {
+      const row = rows.get(id);
+      return due(id, row ? [row] : []);
     });
-    return flight;
+    // Discover BB providers together, then only refresh the sources whose clocks have elapsed.
+    const all = !attempts.has("") || (ids.size ? pending.length === ids.size : due("", []));
+    const starimg = config.providers.starimg?.enabled !== false;
+    const pollKeys = starimg && due("starimg", accounts);
+    if (!all && !pending.length && !pollKeys) return cache;
+
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(25_000)]);
+    const changed = new Set<string>();
+    async function request(providerId?: string) {
+      const targets = providerId ? [providerId] : [...ids, ""];
+      for (const id of targets) attempts.set(id, now);
+      try {
+        const usage = await bb.sdk.system.usageLimits({ providerId, refresh: true, signal });
+        const fresh = new Map<string, Row>();
+        for (const [id, result] of Object.entries(usage)) {
+          if (providerId && id !== providerId) continue;
+          fresh.set(
+            id,
+            rowSchema.parse({
+              id,
+              status: result.status,
+              plan: result.status === "ok" ? result.planLabel : null,
+              windows: result.status === "ok" ? result.windows : [],
+            }),
+          );
+        }
+        const grok = "acp-grok";
+        const needCursor =
+          (!providerId || providerId === grok) &&
+          (!fresh.has(grok) || fresh.get(grok)?.status === "not_installed") &&
+          !(providerId ? ids : fresh).has("acp-cursor") &&
+          config.providers[grok]?.enabled !== false;
+        const needGemini =
+          (!providerId || providerId === antigravityProviderId) && !fresh.has(antigravityProviderId);
+        const [cursor, gemini] = await Promise.all([
+          needCursor ? readCursor(signal) : null,
+          needGemini ? readAntigravityUsage(bb.sdk.providers, signal) : null,
+        ]);
+        if (cursor) fresh.set(grok, cursor);
+        if (gemini) fresh.set(gemini.id, gemini);
+        failures.delete("");
+        for (const id of targets) {
+          failures.delete(id);
+          if (!fresh.has(id)) rows.delete(id);
+        }
+        for (const [id, row] of fresh) {
+          attempts.set(id, now);
+          changed.add(id);
+          rows.set(id, row);
+        }
+      } catch {
+        for (const id of targets) {
+          if (id || !ids.size) failures.add(id);
+          const row = rows.get(id);
+          if (row) rows.set(id, { ...row, status: "error" });
+        }
+        bb.log.warn("Failed to refresh provider usage limits.");
+      }
+    }
+    const [balances] = await Promise.all([
+      pollKeys ? session(signal).catch(() => accounts.map(row => ({ ...row, status: "error" as const }))) : accounts,
+      ...(all ? [request()] : pending.map((id) => request(id))),
+    ]);
+    const next = [...rows.values()];
+    if (starimg && session === readStarimg) {
+      if (pollKeys) attempts.set("starimg", now);
+      for (const row of balances) {
+        if (!row) continue;
+        if (pollKeys) changed.add(row.id);
+        next.push(row);
+      }
+    }
+    cache = {
+      rows: next.map((row) => {
+        if (!changed.has(row.id)) {
+          return { ...row, observedAt: row.observedAt ?? cache.updatedAt };
+        }
+        const old = previous.get(row.id);
+        if (row.status !== "error" || !old?.windows.length || old.source !== row.source) return row;
+        return { ...old, status: "error", observedAt: old.observedAt ?? cache.updatedAt };
+      }),
+      updatedAt: changed.size || (all && !failures.size) ? Date.now() : cache.updatedAt,
+      error:
+        failures.size && !next.some((row) => row.status === "ok")
+          ? "Не удалось обновить лимиты. Показаны последние полученные данные."
+          : null,
+    };
+    return cache;
+  }
+
+  function snapshot() {
+    return (flight ??= refresh().finally(() => {
+      flight = undefined;
+    }));
   }
   bb.rpc.register(rpcContract, {
     options: async () => {
+      const keyRevision = revision;
       const config = await options();
       try {
-        const revision = keyRevision;
         const keys = readKeys(await store.get());
-        return { ...config, keyRevision: revision, starimgKeys: keys.map(key => keySchema.parse(key)) };
+        return { ...config, keyRevision, starimgKeys: keys.map((key) => keySchema.parse(key)) };
       } catch {
-        return config;
+        return { ...config, keyRevision };
       }
     },
     save: async ({ keyEdits, keyRevision: expected, ...input }) => {
       if (saving) throw new Error("Настройки уже сохраняются");
-      const revision = keyRevision;
+      const before = revision;
       saving = true;
-      let saved = false;
       try {
         const previous = await options();
-        if (keyEdits) {
-          const value = await store.get();
-          if (expected !== keyRevision) throw new Error("Список ключей Starimg изменился");
-          await store.set(updateKeys(value, keyEdits));
-        }
+        const value = keyEdits ? await store.get() : undefined;
+        if ((keyEdits || expected !== undefined) && expected !== revision)
+          throw new Error("Настройки изменились в другом окне");
+        if (keyEdits) await store.set(updateKeys(value, keyEdits));
         await bb.storage.kv.set("options", input);
-        saved = true;
-        if (["acp-grok", "starimg"].some(id =>
-          previous.providers[id]?.enabled !== input.providers[id]?.enabled
-        )) lastAttempt = null;
+        revision = randomUUID();
+        for (const id of Object.keys(previous.providers)) {
+          if (!input.providers[id]) failures.delete(id);
+        }
+        const toggled = (id: string) =>
+          (previous.providers[id]?.enabled !== false) !== (input.providers[id]?.enabled !== false);
+        if (toggled("acp-grok")) attempts.delete("acp-grok");
+        if (toggled("starimg")) resetStarimg();
         return null;
       } finally {
         saving = false;
-        if (saved || revision !== keyRevision) bb.realtime.publish("options-changed", {});
+        if (before !== revision) bb.realtime.publish("options-changed", {});
       }
     },
     snapshot,

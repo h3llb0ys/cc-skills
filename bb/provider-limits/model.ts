@@ -7,8 +7,9 @@ export const keySchema = z.object({
 });
 export const keyEditSchema = keySchema.extend({ accessCode: z.string().max(512).optional() });
 export type KeyEdit = z.infer<typeof keyEditSchema>;
+const interval = z.number().int().min(30).max(86400);
 export const optionsSchema = z.object({
-  refreshSeconds: z.number().int().min(30).max(86400).default(1800),
+  refreshSeconds: interval.default(1800),
   iconSize: z.number().int().min(28).max(44).default(36),
   onlyAuthenticated: z.boolean().default(true),
   providers: z
@@ -16,6 +17,7 @@ export const optionsSchema = z.object({
       z.string().max(200),
       z.object({
         enabled: z.boolean(),
+        refreshSeconds: interval.optional(),
         windows: z.array(z.string().max(200)).max(50).nullable(),
       }),
     )
@@ -29,6 +31,7 @@ export const saveSchema = optionsSchema.extend({
   keyEdits: z.array(keyEditSchema).optional(),
   keyRevision: z.string().optional(),
 });
+export type Draft = z.infer<typeof saveSchema>;
 export type Options = z.infer<typeof publicOptions>;
 export const windowSchema = z.object({
   label: z.string(),

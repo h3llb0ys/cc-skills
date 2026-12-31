@@ -1,25 +1,19 @@
 import React from "react";
-import { remaining, statusText, type KeyEdit, type Row } from "../model";
+import { remaining, statusText, type Row } from "../model";
 import { formatPercent, QuotaGauge, quotaColor } from "./quota-gauge";
 
-export function StarimgBalance({
-  account,
-  row,
-  hidden,
-}: {
-  account: KeyEdit;
-  row?: Row;
-  hidden?: boolean;
-}) {
-  const window = row?.windows[0];
+export function StarimgBalance({ row }: { row: Row }) {
+  const { account } = row;
+  if (!account) return null;
+  const window = row.windows[0];
   const tokens = window?.tokens;
   const value = tokens ? remaining(window) : null;
   return (
     <div className="pl-balance">
-      <QuotaGauge windows={[{ value }]} star={account.color} stale={row?.status === "error"} />
+      <QuotaGauge windows={[{ value }]} star={account.color} stale={row.status === "error"} />
       <div>
         <div className="pl-line">
-          <strong>{account.name || "Новый ключ"}</strong>
+          <strong>{account.name}</strong>
           <small>Starimg</small>
         </div>
         {tokens && value != null && (
@@ -34,13 +28,7 @@ export function StarimgBalance({
             </small>
           </>
         )}
-        {hidden ? (
-          <small>Кружочек скрыт</small>
-        ) : !row ? (
-          <small>Баланс появится после сохранения</small>
-        ) : (
-          row.status !== "ok" && <small>{statusText[row.status]}</small>
-        )}
+        {row.status !== "ok" && <small>{statusText[row.status]}</small>}
       </div>
     </div>
   );

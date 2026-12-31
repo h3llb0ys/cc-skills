@@ -1,5 +1,5 @@
 import { starimgSession } from "../starimg";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { registerLimits } from "../server";
@@ -101,7 +101,9 @@ test("keeps the existing key, isolates balances and removes a key without exposi
   registerLimits(bb, async () => null);
   const call = (method: string, input: unknown = null) => harness.behavior.callRpc(method, input);
   await harness.behavior.setSettings({ starimgAccessKey: "[broken" });
-  assert.deepEqual(await call("options"), optionsSchema.parse({}));
+  const { keyRevision, ...withoutKeys } = publicOptions.parse(await call("options"));
+  assert.ok(keyRevision);
+  assert.deepEqual(withoutKeys, optionsSchema.parse({}));
   await harness.behavior.setSettings({ starimgAccessKey: "legacy-secret" });
   const initial = publicOptions.parse(await call("options"));
   assert.ok(initial.starimgKeys);
@@ -148,4 +150,104 @@ test("keeps the existing key, isolates balances and removes a key without exposi
   t.after(() => reloaded.harness.lifecycle.dispose());
   const restored = publicOptions.parse(await reloaded.harness.behavior.callRpc("options", null));
   assert.deepEqual(restored.starimgKeys, [first]);
+});
+
+test("Starimg refreshes all keys together without polling OpenCode", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let primary = 0;
+  let telemetry = 0;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: {
+      providers: { list: async () => [] },
+      system: { usageLimits: async () => {
+        primary++;
+        return { "acp-opencode": { status: "ok", accountEmail: null, planLabel: null,
+          windows: [{ label: "Week", usedPercent: 10, resetsAt: null }] } };
+      } },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  registerLimits(bb, async () => null);
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (init.body) return session();
+    if (!url.endsWith("/telemetry")) return loginForm();
+    telemetry++;
+    return balance();
+  });
+  const initial = publicOptions.parse(await harness.behavior.callRpc("options", null));
+  await harness.behavior.callRpc("save", {
+    ...initial,
+    providers: { starimg: { enabled: true, windows: null, refreshSeconds: 60 } },
+    keyEdits: ["Neon","GPT"].map(name => ({
+      name, id: "starimg:" + crypto.randomUUID(), accessCode: "test-" + name, enabled: true, color: "#22c55e",
+    })),
+  });
+  const snapshot = async () => await harness.behavior.callRpc("snapshot", null) as Snapshot;
+  const first = await snapshot();
+  assert.equal(telemetry, 2);
+  now += 59_000;
+  await snapshot();
+  assert.equal(telemetry, 2);
+  now += 1000;
+  const second = await snapshot();
+  assert.equal(primary, 1);
+  assert.equal(telemetry, 4);
+  assert.equal(second.rows[0].observedAt, first.updatedAt);
+  assert.equal(second.rows.length, 3);
+});
+
+async function starimgHost(t: TestContext) {
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: { providers: { list: async () => [] }, system: { usageLimits: async () => ({}) } },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  registerLimits(bb, async () => null);
+  await harness.behavior.setSettings({ starimgAccessKey: "test" });
+  return {
+    snapshot: async () => await harness.behavior.callRpc("snapshot", null) as Snapshot,
+    save: (input: unknown) => harness.behavior.callRpc("save", input),
+  };
+}
+
+test("disabling Starimg discards a pending balance and re-enabling fetches fresh data", async t => {
+  const { snapshot, save } = await starimgHost(t);
+  let release!: () => void;
+  let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (init.body) return session();
+    if (!url.endsWith("/telemetry")) return loginForm();
+    calls++;
+    ready();
+    await blocked;
+    return balance();
+  });
+  const pending = snapshot();
+  await started;
+  await save({ providers: { starimg: { enabled: false, windows: null } } });
+  release();
+  assert.deepEqual((await pending).rows, []);
+  assert.deepEqual((await snapshot()).rows, []);
+  await save({});
+  assert.equal((await snapshot()).rows.length, 1);
+  assert.equal(calls, 2);
+});
+
+test("failed Starimg refresh marks the previous balance stale", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const { snapshot } = await starimgHost(t);
+  const replies = [loginForm, session, balance, () => new Response(null, {status: 503})];
+  t.mock.method(globalThis, "fetch", async () => replies.shift()!());
+  const first = await snapshot();
+  now += 1_800_000;
+  const stale = await snapshot();
+  assert.equal(stale.rows[0].status, "error");
+  assert.equal(stale.rows[0].observedAt, first.updatedAt);
+  assert.deepEqual(stale.rows[0].windows[0].tokens, { total: 200, used: 50 });
 });

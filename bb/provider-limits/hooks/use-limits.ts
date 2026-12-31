@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRpc, useRealtime, useRealtimeConnectionState } from "@get-bb/plugin-sdk/app";
 import { type rpcContract } from "../server";
-import { optionsSchema, type KeyEdit, type Options, type Snapshot } from "../model";
+import { optionsSchema, saveSchema, type Draft, type Options, type Snapshot } from "../model";
 
 const defaultOptions: Options = optionsSchema.parse({});
 
@@ -39,6 +39,7 @@ export function useLimits() {
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      const started = Date.now();
       try {
         const value = await rpc.call("snapshot", null);
         if (live) {
@@ -49,7 +50,7 @@ export function useLimits() {
         if (live) setError("Нет связи с плагином");
       } finally {
         if (live)
-          timer = setTimeout(poll, 30_000);
+          timer = setTimeout(poll, Math.max(1000, 30_000 - (Date.now() - started)));
       }
     };
     void poll();
@@ -58,8 +59,8 @@ export function useLimits() {
       clearTimeout(timer);
     };
   }, [rpc, connection, revision]);
-  async function save(value: Options, changes?: { keyEdits: KeyEdit[]; keyRevision?: string }) {
-    await rpc.call("save", { ...value, ...changes });
+  async function save(value: Draft) {
+    await rpc.call("save", saveSchema.parse(value));
     setOptions(await rpc.call("options", null));
   }
   return {

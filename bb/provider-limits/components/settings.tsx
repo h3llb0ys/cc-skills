@@ -1,32 +1,23 @@
 import { StarimgKeys } from "./starimg-keys";
 import { useState } from "react";
-import { experimental_useProviders } from "@get-bb/plugin-sdk/app";
-import { visibleRows, optionsSchema, statusText, type Options, type KeyEdit } from "../model";
+import { ProviderRow, type Controls } from "./provider-controls";
+import { intervalFor } from "../refresh";
+import {
+  experimental_useProviders,
+  experimental_ProviderIcon as ProviderIcon,
+} from "@get-bb/plugin-sdk/app";
+import type { Draft } from "../model";
 import { useLimits } from "../hooks/use-limits";
-
-type CheckProps = { label: string; checked: boolean; change: (checked: boolean) => void };
-
-function Check({ label, checked, change }: CheckProps) {
-  return (
-    <label>
-      <input type="checkbox" checked={checked} onChange={(e) => change(e.target.checked)} />
-      {label}
-    </label>
-  );
-}
 
 export function Settings() {
   const { options, snapshot, error, save, loaded } = useLimits();
   const { providers } = experimental_useProviders();
-  const [changes, setChanges] = useState<{ keyEdits: KeyEdit[]; keyRevision?: string }>();
-  const [edits, setEdits] = useState<Options>();
-  const [refreshDraft, setRefreshDraft] = useState<string>();
-  const draft = edits ?? options;
-  const refreshInput = refreshDraft ?? String(draft.refreshSeconds / 60);
+  const [edits, setEdits] = useState<Draft>();
+  const draft: Draft = edits ?? options;
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const conflict = changes && changes.keyRevision !== options.keyRevision && !busy;
-  function edit(patch: Partial<Options>) {
+  const conflict = edits && edits.keyRevision !== options.keyRevision && !busy;
+  function edit(patch: Partial<Draft>) {
     setEdits({ ...draft, ...patch });
     setMessage("");
   }
@@ -37,10 +28,14 @@ export function Settings() {
       ...providers.filter((p) => p.available).map((p) => p.id),
     ]),
   ];
-  const name = (id: string) => providers.find((p) => p.id === id)?.displayName ?? id;
-  const names = visibleRows(snapshot.rows, draft)
-    .filter((row) => !row.account)
-    .map((row) => name(row.id));
+  function controls(id: string): Controls {
+    const current = draft.providers[id] ?? { enabled: true, windows: null };
+    return {
+      current,
+      seconds: intervalFor(draft, id),
+      update: patch => edit({ providers: { ...draft.providers, [id]: { ...current, ...patch } } }),
+    };
+  }
   return (
     <form
       className="pl-settings"
@@ -50,11 +45,8 @@ export function Settings() {
         if (!loaded || busy || conflict) return;
         setBusy(true);
         try {
-          const refreshSeconds = Math.round(Number(refreshInput) * 60);
-          await save(optionsSchema.parse({ ...draft, refreshSeconds }), changes);
-          setChanges(undefined);
+          await save(draft);
           setEdits(undefined);
-          setRefreshDraft(undefined);
           setMessage("Сохранено");
         } catch {
           setMessage("Не удалось сохранить настройки. Проверьте значения и соединение.");
@@ -64,88 +56,49 @@ export function Settings() {
       }}
     >
       <fieldset className="pl-settings-fields" disabled={!loaded || busy}>
-        <details className="pl-card pl-main">
-          <summary>
-            <span>
-              Основные провайдеры<small>{names.join(" · ") || "Нет активных провайдеров"}</small>
-            </span>
-            <span className="pl-muted">{names.length}</span>
-          </summary>
+        <h3 className="pl-caption">Основные провайдеры</h3>
+        <section className="pl-card pl-main">
           {ids.map((id) => {
-            const row = snapshot.rows.find((r) => r.id === id);
-            const current = draft.providers[id] ?? { enabled: true, windows: null };
-            const labels = row?.windows.map((w) => w.label) ?? [];
-            const selected = current.windows ?? labels;
-            const update = (patch: Partial<typeof current>) =>
-              edit({ providers: { ...draft.providers, [id]: { ...current, ...patch } } });
+            const provider = providers.find((p) => p.id === id);
             return (
-              <fieldset key={id}>
-                <legend>{name(id)}</legend>
-                <Check label="Показывать провайдера" checked={current.enabled}
-                  change={(enabled) => update({ enabled })} />
-                <p className="pl-muted">
-                  {row ? statusText[row.status] : "Лимиты для этого провайдера недоступны"}
-                </p>
-                <Check label="Все периоды автоматически" checked={current.windows === null}
-                  change={(auto) => update({ windows: auto ? null : labels })} />
-                {labels.map((label) => (
-                  <Check key={label} label={label} checked={selected.includes(label)}
-                    change={(on) => update({
-                      windows: on ? [...selected, label] : selected.filter((item) => item !== label),
-                    })} />
-                ))}
-              </fieldset>
+              <ProviderRow
+                key={id}
+                name={provider?.displayName ?? id}
+                icon={
+                  <ProviderIcon providerKind="agent" provider={provider ?? { id }} className="pl-logo" />
+                }
+                row={snapshot.rows.find((r) => !r.account && r.id === id)}
+                controls={controls(id)}
+              />
             );
           })}
-        </details>
+          {!ids.length && <p className="pl-muted">{loaded ? "Нет доступных провайдеров" : "Загрузка…"}</p>}
+        </section>
         {options.starimgKeys ? (
           <StarimgKeys
-            keys={changes?.keyEdits ?? options.starimgKeys}
+            keys={draft.keyEdits ?? options.starimgKeys}
             existing={options.starimgKeys}
             rows={snapshot.rows}
-            enabled={draft.providers.starimg?.enabled !== false}
-            toggle={(enabled) =>
-              edit({ providers: { ...draft.providers, starimg: { enabled, windows: null } } })
-            }
-            change={(keyEdits) => {
-              setChanges({ keyEdits, keyRevision: changes?.keyRevision ?? options.keyRevision });
-              setMessage("");
-            }}
+            controls={controls("starimg")}
+            change={keyEdits => edit({keyEdits})}
           />
         ) : (
           loaded && <p role="alert">Не удалось загрузить ключи Starimg.</p>
         )}
         {conflict && (
           <div role="alert">
-            Список ключей изменился в другом окне. Ваши правки ключей не сохранены.{" "}
-            <button type="button" onClick={() => setChanges(undefined)}>
-              Загрузить актуальный список
+            Настройки изменились в другом окне. Ваши правки не сохранены.{" "}
+            <button type="button" onClick={() => setEdits(undefined)}>
+              Отменить правки и загрузить настройки
             </button>
           </div>
         )}
         <details className="pl-card pl-general">
           <summary>
             Общие настройки
-            <span className="pl-muted">
-              {draft.refreshSeconds / 60} мин · {draft.iconSize} px
-            </span>
+            <span className="pl-muted">{draft.iconSize} px</span>
           </summary>
           <div className="pl-controls">
-            <label>
-              Общий интервал обновления, минут{" "}
-              <input
-                type="number"
-                min="0.5"
-                step="any"
-                max="1440"
-                required
-                value={refreshInput}
-                onChange={(e) => {
-                  setRefreshDraft(e.target.value);
-                  setMessage("");
-                }}
-              />
-            </label>
             <label>
               Размер иконок с кольцами, px
               <input
@@ -158,8 +111,15 @@ export function Settings() {
               />
               <output>{draft.iconSize}</output>
             </label>
-            <Check label="Только провайдеры с доступными лимитами" checked={draft.onlyAuthenticated}
-              change={(onlyAuthenticated) => edit({ onlyAuthenticated })} />
+            <label>
+              Только провайдеры с доступными лимитами
+              <input
+                type="checkbox"
+                role="switch"
+                checked={draft.onlyAuthenticated}
+                onChange={(e) => edit({ onlyAuthenticated: e.target.checked })}
+              />
+            </label>
           </div>
         </details>
         <button className="pl-save" type="submit" disabled={busy || conflict}>
