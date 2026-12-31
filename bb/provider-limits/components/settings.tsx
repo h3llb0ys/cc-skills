@@ -75,6 +75,34 @@ export function Settings() {
   return (
     <div className="pl-settings" data-bb-plugin="provider-limits">
       <fieldset className="pl-settings-fields" disabled={!loaded || busy}>
+        <details className="pl-card pl-general" inert={!!editor && !!options.starimgKeys}>
+          <summary>
+            Общие настройки<span className="pl-muted">{size ?? options.iconSize} px</span>
+          </summary>
+          <div className="pl-controls">
+            <label>
+              Размер иконок с кольцами, px
+              <input
+                type="range"
+                min="28"
+                max="44"
+                value={size ?? options.iconSize}
+                onChange={(e) => setSize(e.target.valueAsNumber)}
+                onPointerUp={applySize}
+                onKeyUp={applySize}
+                onBlur={applySize}
+              />
+              <output>{size ?? options.iconSize}</output>
+            </label>
+            <label>
+              Только провайдеры с доступными лимитами
+              <Switch
+                checked={options.onlyAuthenticated}
+                change={(onlyAuthenticated) => edit({ onlyAuthenticated })}
+              />
+            </label>
+          </div>
+        </details>
         <h3 className="pl-caption">Основные провайдеры</h3>
         <section className="pl-card pl-main" inert={!!editor && !!options.starimgKeys}>
           <SortableList
@@ -112,34 +140,6 @@ export function Settings() {
         ) : (
           loaded && <p role="alert">Не удалось загрузить ключи Starimg.</p>
         )}
-        <details className="pl-card pl-general" inert={!!editor && !!options.starimgKeys}>
-          <summary>
-            Общие настройки<span className="pl-muted">{size ?? options.iconSize} px</span>
-          </summary>
-          <div className="pl-controls">
-            <label>
-              Размер иконок с кольцами, px
-              <input
-                type="range"
-                min="28"
-                max="44"
-                value={size ?? options.iconSize}
-                onChange={(e) => setSize(e.target.valueAsNumber)}
-                onPointerUp={applySize}
-                onKeyUp={applySize}
-                onBlur={applySize}
-              />
-              <output>{size ?? options.iconSize}</output>
-            </label>
-            <label>
-              Только провайдеры с доступными лимитами
-              <Switch
-                checked={options.onlyAuthenticated}
-                change={(onlyAuthenticated) => edit({ onlyAuthenticated })}
-              />
-            </label>
-          </div>
-        </details>
       </fieldset>
       <small role="status">{message}</small>
       {(error || snapshot.error) && <p role="alert">{error || snapshot.error}</p>}
