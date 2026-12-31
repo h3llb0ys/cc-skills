@@ -15,4 +15,4 @@ The UI displays refresh intervals in minutes; RPC storage remains in seconds. De
 
 On macOS, when acp-grok is missing or not_installed and acp-cursor is absent, the enabled Grok row can show Cursor CLI quotas via Keychain and Cursor Dashboard. Cursor pooled spend is a shared budget.
 
-Starimg appears under Другие провайдеры, independently of OpenCode. Manage individual keys in the plugin UI, never in chat. Do not overwrite the secret store starimgAccessKey. An existing single key appears as Neon. Each enabled key has its own colored star and token balance. options.starimgKeys contains public metadata only. Omit keyEdits in save to preserve all secrets.
+Starimg appears under Другие провайдеры, independently of OpenCode. Manage individual keys in the plugin UI, never in chat. Do not read or edit files/starimg.json or the legacy starimgAccessKey directly. BB versions without plugin file storage still use the legacy secret setting. An existing single key appears as Neon. Each enabled key has its own colored star and token balance. options.starimgKeys contains public metadata only. Omit keyEdits in save to preserve all secrets.

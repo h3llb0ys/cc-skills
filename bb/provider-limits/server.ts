@@ -1,3 +1,4 @@
+import { starimgStore } from "./starimg-store";
 import { randomUUID } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -20,21 +21,16 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flight: Promise<Snapshot> | undefined;
-  const settings = bb.settings.define({
-    starimgAccessKey: { type: "string", label: "Starimg — хранилище ключей", secret: true,
-      description: "Управляйте ключами ниже в разделе «Другие провайдеры». Замена этого поля заменит весь список." },
-  });
-  const getKey = async () => (await settings.get()).starimgAccessKey;
   let keyRevision = randomUUID();
-  let savingKeys = false;
-  let readStarimg = starimgAccounts(getKey);
-  settings.onChange(() => {
+  let saving = false;
+  const store = starimgStore(bb, () => {
     keyRevision = randomUUID();
-    readStarimg = starimgAccounts(getKey);
+    readStarimg = starimgAccounts(store.get);
     cache.rows = cache.rows.filter(row => !row.account);
     lastAttempt = null;
-    bb.realtime.publish("options-changed", {});
+    if (!saving) bb.realtime.publish("options-changed", {});
   });
+  let readStarimg = starimgAccounts(store.get);
   const options = async () => {
     const raw = await bb.storage.kv.get("options");
     const parsed = optionsSchema.safeParse(raw ?? {});
@@ -125,31 +121,35 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     options: async () => {
       const config = await options();
       try {
-        const keys = readKeys(await getKey());
-        return { ...config, keyRevision, starimgKeys: keys.map(key => keySchema.parse(key)) };
+        const revision = keyRevision;
+        const keys = readKeys(await store.get());
+        return { ...config, keyRevision: revision, starimgKeys: keys.map(key => keySchema.parse(key)) };
       } catch {
         return config;
       }
     },
     save: async ({ keyEdits, keyRevision: expected, ...input }) => {
-      if (keyEdits) {
-        if (savingKeys) throw new Error("Список ключей Starimg уже сохраняется");
-        savingKeys = true;
-        try {
-          const value = await getKey();
+      if (saving) throw new Error("Настройки уже сохраняются");
+      const revision = keyRevision;
+      saving = true;
+      let saved = false;
+      try {
+        const previous = await options();
+        if (keyEdits) {
+          const value = await store.get();
           if (expected !== keyRevision) throw new Error("Список ключей Starimg изменился");
-          await settings.experimental_set({ starimgAccessKey: updateKeys(value, keyEdits) });
-        } finally {
-          savingKeys = false;
+          await store.set(updateKeys(value, keyEdits));
         }
+        await bb.storage.kv.set("options", input);
+        saved = true;
+        if (["acp-grok", "starimg"].some(id =>
+          previous.providers[id]?.enabled !== input.providers[id]?.enabled
+        )) lastAttempt = null;
+        return null;
+      } finally {
+        saving = false;
+        if (saved || revision !== keyRevision) bb.realtime.publish("options-changed", {});
       }
-      const previous = await options();
-      await bb.storage.kv.set("options", input);
-      if (["acp-grok", "starimg"].some(id =>
-        previous.providers[id]?.enabled !== input.providers[id]?.enabled
-      )) lastAttempt = null;
-      bb.realtime.publish("options-changed", {});
-      return null;
     },
     snapshot,
   });
