@@ -9,6 +9,7 @@ export const keyEditSchema = keySchema.extend({ accessCode: z.string().max(512).
 export type KeyEdit = z.infer<typeof keyEditSchema>;
 const interval = z.number().int().min(30).max(86400);
 export const optionsSchema = z.object({
+  historyEnabled: z.boolean().default(false),
   providerOrder: z.array(z.string().min(1).max(200)).optional(),
   starimgOrder: z.array(keySchema.shape.id).optional(),
   refreshSeconds: interval.default(1800),
@@ -30,6 +31,7 @@ export const publicOptions = optionsSchema.extend({
   keyRevision: z.string().optional(),
 });
 export const saveSchema = optionsSchema.extend({
+  historyEnabled: z.boolean().optional(),
   keyEdits: z.array(keyEditSchema).optional(),
   keyRevision: z.string().optional(),
 });

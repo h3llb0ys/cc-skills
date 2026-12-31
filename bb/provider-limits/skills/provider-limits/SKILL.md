@@ -5,6 +5,8 @@ description: Inspect or configure the Provider Limits sidebar rings in BB.
 
 Read current settings using `bb plugin rpc call provider-limits options --json` and the cached, sanitized snapshot using `bb plugin rpc call provider-limits snapshot --json`.
 
+The optional historyEnabled setting defaults to false. Turning it off deletes recorded history. The history RPC takes a provider or Starimg row ID string and reads local samples for the last 24 hours without refreshing. Spent is measured in percentage points or Starimg tokens and excludes gaps.
+
 Use the refresh RPC with a provider ID string only for a requested manual refresh. Starimg refreshes all enabled keys together. Snapshot nextAt maps provider IDs to estimated next refresh timestamps in milliseconds.
 
 Drag the left handle in settings or focus it and use ArrowUp / ArrowDown. Preserve providerOrder and starimgOrder on save. They are separate arrays of stable IDs. Reordering does not require keyEdits.

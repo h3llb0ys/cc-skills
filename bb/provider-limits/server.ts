@@ -1,3 +1,5 @@
+import { openHistory } from "./history";
+import { historySeries } from "./history-model";
 import { intervalFor, nextRefresh } from "./refresh";
 import { starimgStore } from "./starimg-store";
 import { randomUUID } from "node:crypto";
@@ -20,6 +22,7 @@ export const rpcContract = defineRpcContract({
   options: { input: z.null(), output: publicOptions },
   save: { input: saveSchema, output: z.null() },
   refresh: { input: z.string().min(1).max(200), output: snapshotSchema },
+  history: { input: z.string().min(1).max(200), output: z.array(historySeries) },
   snapshot: { input: z.null(), output: snapshotSchema },
 });
 export default function plugin(bb: BbPluginApi) {
@@ -27,6 +30,9 @@ export default function plugin(bb: BbPluginApi) {
 }
 
 export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsage) {
+  let storage: ReturnType<typeof openHistory> | undefined;
+  const history = () => (storage ??= openHistory(bb));
+  let historyEpoch = 0;
   let cache: Snapshot = { rows: [], updatedAt: null, error: null };
   const attempts = new Map<string, number>();
   const failures = new Set<string>();
@@ -55,6 +61,7 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     return optionsSchema.parse({});
   };
   async function refresh(only?: string): Promise<Snapshot> {
+    const epoch = historyEpoch;
     const session = readStarimg;
     const config = await options();
     const now = Date.now();
@@ -135,7 +142,10 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
         failures.delete("");
         for (const id of targets) {
           failures.delete(id);
-          if (!fresh.has(id)) rows.delete(id);
+          if (id && !fresh.has(id)) {
+            rows.delete(id);
+            changed.add(id);
+          }
         }
         for (const [id, row] of fresh) {
           attempts.set(id, now);
@@ -181,6 +191,13 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
           ? "Не удалось обновить лимиты. Показаны последние полученные данные."
           : null,
     };
+    if (config.historyEnabled && epoch === historyEpoch) {
+      try {
+        history().record(next, changed, config, Date.now());
+      } catch {
+        bb.log.warn("Could not save quota history.");
+      }
+    }
     return result();
   }
 
@@ -207,6 +224,7 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
   }
   bb.rpc.register(rpcContract, {
     refresh: force,
+    history: async (id) => ((await options()).historyEnabled ? history().read(id, Date.now()) : []),
     options: async () => {
       const keyRevision = revision;
       const config = await options();
@@ -223,15 +241,29 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
       saving = true;
       try {
         const previous = await options();
+        input.historyEnabled ??= previous.historyEnabled;
         const value = keyEdits ? await store.get() : undefined;
         if ((keyEdits || expected !== undefined) && expected !== revision)
           throw new Error("Настройки изменились в другом окне");
         if (keyEdits) {
-          const retained = new Set(keyEdits.map(key => key.id));
-          if (input.starimgOrder) input.starimgOrder = input.starimgOrder.filter(id => retained.has(id));
-          await store.set(updateKeys(value, keyEdits));
+          const retained = new Set(keyEdits.map((key) => key.id));
+          if (input.starimgOrder) input.starimgOrder = input.starimgOrder.filter((id) => retained.has(id));
+          const updated = updateKeys(value, keyEdits);
+          await store.set(updated);
+          if (previous.historyEnabled) {
+            const nextKeys = new Map(readKeys(updated ?? undefined).map((k) => [k.id, k.accessCode]));
+            for (const key of readKeys(value)) {
+              if (nextKeys.get(key.id) !== key.accessCode) history().remove(key.id);
+            }
+          }
         }
+        const toggleHistory = previous.historyEnabled !== input.historyEnabled;
+        if (toggleHistory) history();
         await bb.storage.kv.set("options", input);
+        if (toggleHistory) {
+          historyEpoch++;
+          if (!input.historyEnabled) history().clear();
+        }
         revision = randomUUID();
         for (const id of Object.keys(previous.providers)) {
           if (!input.providers[id]) failures.delete(id);

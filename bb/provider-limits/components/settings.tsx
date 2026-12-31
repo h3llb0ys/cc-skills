@@ -101,6 +101,11 @@ export function Settings() {
                 change={(onlyAuthenticated) => edit({ onlyAuthenticated })}
               />
             </label>
+            <label>
+              История за 24 часа
+              <Switch checked={options.historyEnabled} change={historyEnabled => edit({historyEnabled})} />
+            </label>
+            <small>Графики в подсказках колец. При отключении история удаляется.</small>
           </div>
         </details>
         <h3 className="pl-caption">Основные провайдеры</h3>

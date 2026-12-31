@@ -1,7 +1,7 @@
 import { QuotaGauge, formatPercent } from "./quota-gauge";
 import { QuotaTooltip } from "./quota-tooltip";
 import { periodName } from "./shared";
-import { useState, useId } from "react";
+import { useState, useId, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { experimental_useProviders, experimental_ProviderIcon as ProviderIcon } from "@get-bb/plugin-sdk/app";
 import { remaining, selectedWindows, statusText, type Options, type Row } from "../model";
@@ -27,6 +27,19 @@ export function Ring({
   }));
   const tooltipId = useId();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const tooltip = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = tooltip.current;
+    if (!node || !anchor) return;
+    const position = () => {
+      const bottom = window.innerHeight - node.offsetHeight - 8;
+      node.style.top = Math.max(8, Math.min(anchor.top, bottom)) + "px";
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [anchor]);
   const stale = Boolean(error) || row.status === "error" || windows.some(({ value }) => value === null);
   const summary = windows.map(
     ({ label, value }) =>
@@ -75,14 +88,12 @@ export function Ring({
             id={tooltipId}
             style={{ left: anchor.right }}
             onMouseLeave={() => setAnchor(null)}
-            ref={(tooltip) => {
-              if (tooltip) {
-                const bottom = window.innerHeight - tooltip.offsetHeight - 8;
-                tooltip.style.top = `${Math.max(8, Math.min(anchor.top, bottom))}px`;
-              }
-            }}
+            ref={tooltip}
           >
-            <QuotaTooltip {...{ row, name, windows, updatedAt, error }} />
+            <QuotaTooltip
+              historyEnabled={options.historyEnabled}
+              {...{ row, name, windows, updatedAt, error }}
+            />
           </div>,
           document.body,
         )}

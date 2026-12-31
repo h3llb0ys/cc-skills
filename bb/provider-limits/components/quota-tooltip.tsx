@@ -1,14 +1,21 @@
+import { useEffect, useState } from "react";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "../server";
+import type { HistorySeries } from "../history-model";
+import { HistoryChart } from "./history-chart";
 import { statusText, type Row, type UsageWindow } from "../model";
 import { formatPercent, QuotaGauge } from "./quota-gauge";
 import { periodName, QuotaBar, ResetTime, timestamp } from "./shared";
 
 export function QuotaTooltip({
+  historyEnabled,
   row,
   name,
   windows,
   updatedAt,
   error,
 }: {
+  historyEnabled: boolean;
   row: Row;
   name: string;
   windows: (UsageWindow & { value: number | null })[];
@@ -16,6 +23,24 @@ export function QuotaTooltip({
   error: string | null;
 }) {
   const observed = row.observedAt ?? updatedAt;
+  const rpc = useRpc<typeof rpcContract>();
+  const [history, setHistory] = useState<HistorySeries[] | null>();
+  useEffect(() => {
+    if (!historyEnabled) return;
+    let live = true;
+    void rpc
+      .call("history", row.id)
+      .then((data) => {
+        if (live) setHistory(data);
+      })
+      .catch(() => {
+        if (live) setHistory(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [historyEnabled, observed, row.id, rpc]);
+  const now = Date.now();
   return (
     <>
       <div className="pl-line">
@@ -43,8 +68,12 @@ export function QuotaTooltip({
             </>
           )}
           <ResetTime at={resetsAt} />
+          {historyEnabled && history && (
+            <HistoryChart series={history.find((item) => item.label === label)} now={now} />
+          )}
         </div>
       ))}
+      {historyEnabled && history === null && <small>История недоступна</small>}
       {row.status !== "ok" && <p>{statusText[row.status]}</p>}
       {error && <p>{error}</p>}
       <small className="pl-muted">Обновлено: {observed ? timestamp(observed) : "ещё нет данных"}</small>
