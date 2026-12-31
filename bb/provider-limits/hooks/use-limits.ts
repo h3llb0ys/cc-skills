@@ -17,6 +17,8 @@ export function useLimits() {
   const [optionsError, setOptionsError] = useState("");
   const connection = useRealtimeConnectionState();
   const [revision, setRevision] = useState(0);
+  const [updates, setUpdates] = useState(0);
+  useRealtime("limits-changed", () => setUpdates(n => n + 1));
   useRealtime("options-changed", () => setRevision((n) => n + 1));
   useEffect(() => {
     let live = true;
@@ -58,7 +60,7 @@ export function useLimits() {
       live = false;
       clearTimeout(timer);
     };
-  }, [rpc, connection, revision]);
+  }, [rpc, connection, revision, updates]);
   async function save(value: Draft) {
     await rpc.call("save", saveSchema.parse(value));
     setOptions(await rpc.call("options", null));
@@ -68,6 +70,7 @@ export function useLimits() {
     snapshot,
     error: optionsError || error,
     save,
+    refresh: (id: string) => rpc.call("refresh", id),
     loaded: savedOptions !== undefined,
   };
 }

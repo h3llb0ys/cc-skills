@@ -5,6 +5,8 @@ description: Inspect or configure the Provider Limits sidebar rings in BB.
 
 Read current settings using `bb plugin rpc call provider-limits options --json` and the cached, sanitized snapshot using `bb plugin rpc call provider-limits snapshot --json`.
 
+Use the refresh RPC with a provider ID string only for a requested manual refresh. Starimg refreshes all enabled keys together. Snapshot nextAt maps provider IDs to estimated next refresh timestamps in milliseconds.
+
 Settings are under Plugins → Provider Limits. `save` RPC accepts `{refreshSeconds:30..86400, iconSize:28..44, onlyAuthenticated:boolean, providers:Record<providerId,{enabled:boolean,refreshSeconds?:30..86400,windows:string[]|null}>}`. Read before modifying. Pass the current keyRevision with save to guard the entire draft, and preserve other providers. Use `--input-file` with JSON. `null` windows means all reported periods, an empty array means none. Window names come from the snapshot, never invent them.
 
 Select `provider-limits/rail` in `sidebar.navigationProvider` to show rings. The plugin uses server-host quota data; it cannot infer missing limits or auth from CLI installation alone. Expired reset dates await new data, and errors are not zero remaining.

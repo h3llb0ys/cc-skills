@@ -410,3 +410,32 @@ test("a stale settings window cannot overwrite a saved interval", async t => {
   await assert.rejects(harness.behavior.callRpc("save", { ...second, iconSize: 44 }));
   assert.deepEqual((await options()).providers.codex, codex);
 });
+
+test("manual refresh coalesces clicks and moves only the requested deadline", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const calls: (string | undefined)[] = [];
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-limits",
+    sdk: {
+      providers: { list: async () => [] },
+      system: { usageLimits: async args => {
+        calls.push(args?.providerId);
+        const ok = { status: "ok", accountEmail: null, planLabel: null,
+          windows: [{ label: "Week", usedPercent: calls.length, resetsAt: null }] };
+        return { codex: ok, claude: ok };
+      } },
+    },
+  });
+  t.after(() => harness.lifecycle.dispose());
+  plugin(bb);
+  const initial = await harness.behavior.callRpc("snapshot", null) as Snapshot;
+  now += 10_000;
+  const refresh = async () => await harness.behavior.callRpc("refresh", "codex") as Snapshot;
+  const [a,b] = await Promise.all([refresh(),refresh()]);
+  assert.deepEqual(a,b);
+  assert.deepEqual(calls, [undefined,"codex"]);
+  assert.deepEqual(a.rows.map(r=>r.windows[0].usedPercent),[2,1]);
+  assert.equal(a.nextAt?.codex, now+1800000);
+  assert.equal(a.nextAt?.claude, initial.nextAt?.claude);
+});

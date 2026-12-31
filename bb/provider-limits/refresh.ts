@@ -1,25 +1,16 @@
 import type { Options, Row } from "./model";
 
-export function refreshDue(
-  last: number | undefined,
-  now: number,
-  seconds: number,
-  rows: Row[],
-  failed = false,
-) {
-  if (last == null || now - last >= seconds * 1000) return true;
+export function nextRefresh(last: number, seconds: number, rows: Row[], failed = false) {
+  let next = last + seconds * 1000;
   for (const row of rows) {
     if (row.status === "error") failed = true;
     for (const window of row.windows) {
-      if (!window.resetsAt) continue;
-      const reset = Date.parse(window.resetsAt);
-      if (reset <= now) {
-        if (reset > last) return true;
-        failed = true;
-      }
+      const reset = Date.parse(window.resetsAt ?? "");
+      if (reset <= last) failed = true;
+      if (reset > last) next = Math.min(next, reset);
     }
   }
-  return failed && now - last >= 60_000;
+  return failed ? Math.min(next, last + 60_000) : next;
 }
 
 export function intervalFor(options: Options, id: string) {

@@ -1,4 +1,4 @@
-import { intervalFor, refreshDue } from "./refresh";
+import { intervalFor, nextRefresh } from "./refresh";
 import { starimgStore } from "./starimg-store";
 import { randomUUID } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -19,6 +19,7 @@ import {
 export const rpcContract = defineRpcContract({
   options: { input: z.null(), output: publicOptions },
   save: { input: saveSchema, output: z.null() },
+  refresh: { input: z.string().min(1).max(200), output: snapshotSchema },
   snapshot: { input: z.null(), output: snapshotSchema },
 });
 export default function plugin(bb: BbPluginApi) {
@@ -43,7 +44,7 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
   let readStarimg = starimgAccounts(store.get);
   function resetStarimg() {
     readStarimg = starimgAccounts(store.get);
-    cache.rows = cache.rows.filter(row => !row.account);
+    cache.rows = cache.rows.filter((row) => !row.account);
     attempts.delete("starimg");
   }
   const options = async () => {
@@ -53,29 +54,49 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     bb.log.warn("Invalid stored provider-limits options; falling back to defaults.");
     return optionsSchema.parse({});
   };
-  async function refresh(): Promise<Snapshot> {
+  async function refresh(only?: string): Promise<Snapshot> {
     const session = readStarimg;
     const config = await options();
     const now = Date.now();
-    const due = (id: string, rows: Row[]) =>
-      refreshDue(attempts.get(id), now, intervalFor(config, id), rows, failures.has(id));
-    const previous = new Map(cache.rows.map(row => [row.id, row]));
-    const accounts = cache.rows.filter(row => row.account);
+    const dueAt = (id: string, rows: Row[]) => {
+      const last = attempts.get(id);
+      return last == null ? now : nextRefresh(last, intervalFor(config, id), rows, failures.has(id));
+    };
+    function result() {
+      const groups = new Map<string, Row[]>();
+      for (const row of cache.rows) {
+        const id = row.account ? "starimg" : row.id;
+        const group = groups.get(id) ?? [];
+        group.push(row);
+        groups.set(id, group);
+      }
+      return {
+        ...cache,
+        nextAt: Object.fromEntries([...groups].map(([id, group]) => [id, dueAt(id, group)])),
+      };
+    }
+    const previous = new Map(cache.rows.map((row) => [row.id, row]));
+    const accounts = cache.rows.filter((row) => row.account);
     const rows = new Map(previous);
     for (const account of accounts) rows.delete(account.id);
     const ids = new Set(rows.keys());
     for (const id of Object.keys(config.providers)) {
       if (id !== "starimg" && !id.startsWith("starimg:")) ids.add(id);
     }
-    const pending = [...ids].filter((id) => {
-      const row = rows.get(id);
-      return due(id, row ? [row] : []);
-    });
+    const pending = only
+      ? only === "starimg"
+        ? []
+        : [only]
+      : [...ids].filter((id) => {
+          const row = rows.get(id);
+          return dueAt(id, row ? [row] : []) <= now;
+        });
     // Discover BB providers together, then only refresh the sources whose clocks have elapsed.
-    const all = !attempts.has("") || (ids.size ? pending.length === ids.size : due("", []));
+    const all =
+      !only && (!attempts.has("") || (ids.size ? pending.length === ids.size : dueAt("", []) <= now));
     const starimg = config.providers.starimg?.enabled !== false;
-    const pollKeys = starimg && due("starimg", accounts);
-    if (!all && !pending.length && !pollKeys) return cache;
+    const pollKeys = starimg && (only ? only === "starimg" : dueAt("starimg", accounts) <= now);
+    if (!all && !pending.length && !pollKeys) return result();
 
     const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(25_000)]);
     const changed = new Set<string>();
@@ -131,7 +152,9 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
       }
     }
     const [balances] = await Promise.all([
-      pollKeys ? session(signal).catch(() => accounts.map(row => ({ ...row, status: "error" as const }))) : accounts,
+      pollKeys
+        ? session(signal).catch(() => accounts.map((row) => ({ ...row, status: "error" as const })))
+        : accounts,
       ...(all ? [request()] : pending.map((id) => request(id))),
     ]);
     const next = [...rows.values()];
@@ -158,7 +181,7 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
           ? "Не удалось обновить лимиты. Показаны последние полученные данные."
           : null,
     };
-    return cache;
+    return result();
   }
 
   function snapshot() {
@@ -166,7 +189,24 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
       flight = undefined;
     }));
   }
+  const manual = new Map<string, Promise<Snapshot>>();
+  function force(id: string) {
+    const active = manual.get(id);
+    if (active) return active;
+    const run = (async () => {
+      while (flight) await flight;
+      flight = refresh(id).finally(() => {
+        flight = undefined;
+      });
+      const value = await flight;
+      bb.realtime.publish("limits-changed", {});
+      return value;
+    })().finally(() => manual.delete(id));
+    manual.set(id, run);
+    return run;
+  }
   bb.rpc.register(rpcContract, {
+    refresh: force,
     options: async () => {
       const keyRevision = revision;
       const config = await options();

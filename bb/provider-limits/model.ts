@@ -66,6 +66,7 @@ export const statusText: Record<Row["status"], string> = {
 };
 
 export const snapshotSchema = z.object({
+  nextAt: z.record(z.string(), z.number()).optional(),
   rows: z.array(rowSchema),
   updatedAt: z.number().nullable(),
   error: z.string().nullable(),

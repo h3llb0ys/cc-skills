@@ -1,11 +1,9 @@
 import { QuotaGauge, formatPercent } from "./quota-gauge";
-import { StarimgBalance } from "./starimg-balance";
+import { QuotaTooltip } from "./quota-tooltip";
+import { periodName } from "./shared";
 import { useState, useId } from "react";
 import { createPortal } from "react-dom";
-import {
-  experimental_useProviders,
-  experimental_ProviderIcon as ProviderIcon,
-} from "@get-bb/plugin-sdk/app";
+import { experimental_useProviders, experimental_ProviderIcon as ProviderIcon } from "@get-bb/plugin-sdk/app";
 import { remaining, selectedWindows, statusText, type Options, type Row } from "../model";
 
 export function Ring({
@@ -30,13 +28,12 @@ export function Ring({
   const tooltipId = useId();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const stale = Boolean(error) || row.status === "error" || windows.some(({ value }) => value === null);
-  const percent = (value: number) => formatPercent(value, row.account ? 2 : 0);
   const summary = windows.map(
     ({ label, value }) =>
-      `${label}: ${value === null ? "ожидаем обновления" : `${percent(value)} осталось`}`,
+      `${periodName(label)}: ${value === null ? "ожидаем обновления" : `${formatPercent(value)} осталось`}`,
   );
   if (row.status !== "ok") summary.push(statusText[row.status]);
-  const lastUpdate = row.observedAt ?? updatedAt;
+
   return (
     <>
       <button
@@ -47,8 +44,7 @@ export function Ring({
         onMouseEnter={(e) => setAnchor(e.currentTarget.getBoundingClientRect())}
         onMouseLeave={(e) => {
           if (!(
-            e.relatedTarget instanceof Node &&
-            document.getElementById(tooltipId)?.contains(e.relatedTarget)
+            e.relatedTarget instanceof Node && document.getElementById(tooltipId)?.contains(e.relatedTarget)
           )) {
             setAnchor(null);
           }
@@ -86,33 +82,7 @@ export function Ring({
               }
             }}
           >
-            {row.account ? (
-              <StarimgBalance row={row} />
-            ) : (
-              <>
-                <strong>{name}</strong>
-                {row.plan && <span className="pl-muted">{row.plan}</span>}
-                {windows.map((w) => (
-                  <div className="pl-window" key={w.label}>
-                    <b>{w.label}</b>
-                    <span>
-                      {w.value === null
-                        ? "Ожидаем обновления после сброса"
-                        : `Осталось ${percent(w.value)} · использовано ${percent(w.usedPercent)}`}
-                    </span>
-                    <span className="pl-muted">
-                      Сброс:{" "}
-                      {w.resetsAt ? new Date(w.resetsAt).toLocaleString() : "время не предоставлено"}
-                    </span>
-                  </div>
-                ))}
-                {row.status !== "ok" && <p>{statusText[row.status]}</p>}
-              </>
-            )}
-            {error && <p>{error}</p>}
-            <small className="pl-muted">
-              Обновлено: {lastUpdate ? new Date(lastUpdate).toLocaleTimeString() : "ещё нет данных"}
-            </small>
+            <QuotaTooltip {...{ row, name, windows, updatedAt, error }} />
           </div>,
           document.body,
         )}

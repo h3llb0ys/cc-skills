@@ -1,37 +1,112 @@
-import React, { useState } from "react";
 import { ColorPalette } from "../../shared-ui/color-palette";
 import { Balance, ProviderControls, type Controls } from "./provider-controls";
+import { Switch } from "./shared";
 import { remaining, statusText, type KeyEdit, type Row } from "../model";
 
 const colors = ["#22c55e", "#8b5cf6", "#87aecb", "#f97316", "#ec4899", "#14b8a6"];
+export type KeyEditor = { key: KeyEdit; remove?: boolean; revision?: string };
 
 export function StarimgKeys({
+  edit,
+  setEdit,
   keys,
   rows,
   controls,
   change,
-  existing,
+  revision,
 }: {
+  edit?: KeyEditor;
+  setEdit: (v?: KeyEditor) => void;
   keys: KeyEdit[];
   rows: Row[];
   controls: Controls;
-  change: (keys: KeyEdit[]) => void;
-  existing: KeyEdit[];
+  revision?: string;
+  change: (keys: KeyEdit[]) => Promise<boolean>;
 }) {
-  const { enabled } = controls.current;
-  const [palette, setPalette] = useState<string>();
-  const add = () => {
-    const id = "starimg:" + crypto.randomUUID();
-    const color = colors.find((c) => !keys.some((k) => k.color === c)) ?? colors[0];
-    change([...keys, { id, name: keys.length ? "Новый ключ" : "Neon", color, enabled: true }]);
-    setPalette(id);
-  };
   const suffix = new Intl.PluralRules("ru").select(keys.length);
+  const existing = keys.some((k) => k.id === edit?.key.id);
+  const cancel = () => setEdit(undefined);
+  function add() {
+    const color = colors.find((c) => !keys.some((k) => k.color === c)) ?? colors[0];
+    setEdit({
+      revision,
+      key: {
+        id: "starimg:" + crypto.randomUUID(),
+        color,
+        enabled: true,
+        name: keys.length ? "Новый ключ" : "Neon",
+      },
+    });
+  }
+  async function commit() {
+    if (!edit || revision !== edit.revision) return;
+    const next = edit.remove
+      ? keys.filter((k) => k.id !== edit.key.id)
+      : existing
+        ? keys.map((k) => (k.id === edit.key.id ? edit.key : k))
+        : [...keys, edit.key];
+    if (await change(next)) cancel();
+  }
+  const editor = edit && (
+    <form
+      className="pl-editor"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void commit();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") cancel();
+      }}
+    >
+      {edit.revision !== revision ? (
+        <small role="alert">Настройки изменились. Откройте ключ заново.</small>
+      ) : edit.remove ? (
+        <strong>Удалить «{edit.key.name}» из плагина?</strong>
+      ) : (
+        <>
+          <input
+            aria-label="Название ключа"
+            required
+            autoFocus
+            pattern=".*\S.*"
+            maxLength={48}
+            value={edit.key.name}
+            onChange={(e) => setEdit({ ...edit, key: { ...edit.key, name: e.target.value } })}
+          />
+          <input
+            type="password"
+            autoComplete="new-password"
+            aria-label="Ключ доступа Starimg"
+            placeholder={existing ? "Новый ключ доступа (необязательно)" : "Ключ доступа Starimg"}
+            required={!existing}
+            pattern=".*\S.*"
+            maxLength={512}
+            value={edit.key.accessCode ?? ""}
+            onChange={(e) => setEdit({ ...edit, key: { ...edit.key, accessCode: e.target.value } })}
+          />
+          <ColorPalette
+            color={edit.key.color}
+            onChange={(color) => setEdit({ ...edit, key: { ...edit.key, color: color ?? colors[0] } })}
+          />
+        </>
+      )}
+      <div className="pl-actions">
+        <button type="button" onClick={cancel}>
+          Отменить
+        </button>
+        {edit.revision === revision && (
+          <button className="pl-save" type="submit">
+            {edit.remove ? "Удалить" : "Сохранить ключ"}
+          </button>
+        )}
+      </div>
+    </form>
+  );
   return (
     <>
       <h3 className="pl-caption">Другие провайдеры</h3>
       <section className="pl-card pl-keys" aria-label="Starimg">
-        <div className="pl-title">
+        <div className="pl-title" inert={!!edit}>
           <span aria-hidden="true">✦</span>
           <div className="pl-grow">
             <strong>Starimg</strong>
@@ -41,85 +116,90 @@ export function StarimgKeys({
           </div>
           <ProviderControls name="Starimg" {...controls} />
         </div>
-        {keys.map((key) => {
-          const stored = existing.some((k) => k.id === key.id);
-          const row = key.accessCode?.trim() ? undefined : rows.find((r) => r.account?.id === key.id);
-          const left = row?.windows[0] && remaining(row.windows[0]);
-          const patch = (value: Partial<KeyEdit>) => {
-            change(keys.map((k) => (k.id === key.id ? { ...k, ...value } : k)));
-          };
-          const name = key.name || "Starimg";
-          return (
-            <div className="pl-entry" key={key.id}>
-              <div className="pl-key" data-off={!enabled || !key.enabled}>
-                <button
-                  type="button"
-                  className="pl-star"
-                  style={{ color: key.color }}
-                  aria-label={`Цвет · ${name}`}
-                  title="Изменить цвет"
-                  aria-expanded={palette === key.id}
-                  onClick={() => setPalette(palette === key.id ? undefined : key.id)}
-                >
-                  ✦
-                </button>
-                <div className="pl-key-name">
-                  <input
-                    aria-label="Название ключа"
-                    required
-                    pattern=".*\S.*"
-                    maxLength={48}
-                    value={key.name}
-                    onChange={(e) => patch({ name: e.target.value })}
-                  />
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    aria-label={`Ключ доступа · ${name}`}
-                    placeholder={stored ? "••••••••" : "Ключ доступа"}
-                    pattern=".*\S.*"
-                    required={!stored}
-                    maxLength={512}
-                    value={key.accessCode ?? ""}
-                    onChange={(e) => patch({ accessCode: e.target.value })}
-                  />
-                </div>
-                <Balance value={left} />
-                <input
-                  type="checkbox"
-                  role="switch"
-                  disabled={!enabled}
-                  checked={key.enabled}
-                  aria-label={`Показывать · ${name}`}
-                  onChange={(e) => patch({ enabled: e.target.checked })}
-                />
-                <button
-                  type="button"
-                  className="pl-remove"
-                  aria-label={`Удалить · ${name}`}
-                  onClick={() => change(keys.filter((k) => k.id !== key.id))}
-                >
-                  ×
-                </button>
-              </div>
-              {row && row.status !== "ok" && (
-                <small className="pl-key-warning">
-                  {left != null ? "Не удалось обновить баланс. Показан последний остаток." : statusText[row.status]}
-                </small>
-              )}
-              {palette === key.id && (
-                <ColorPalette
-                  color={key.color}
-                  onChange={(color) => patch({ color: color ?? colors[0] })}
-                />
-              )}
-            </div>
-          );
-        })}
-        <button className="pl-add" type="button" onClick={add}>
-          ＋　Добавить ключ
-        </button>
+        {keys.map((key) => (
+          <div key={key.id} className="pl-entry">
+            {edit?.key.id === key.id ? (
+              editor
+            ) : (
+              <StarimgKeyRow
+                account={key}
+                row={rows.find((r) => r.account?.id === key.id)}
+                disabled={!!edit}
+                enabled={controls.current.enabled}
+                open={(remove) => setEdit({ key, remove, revision })}
+                toggle={(enabled) => change(keys.map((k) => (k.id === key.id ? { ...k, enabled } : k)))}
+              />
+            )}
+          </div>
+        ))}
+        {!existing && editor}
+        {!edit && (
+          <button className="pl-add" type="button" onClick={add}>
+            ＋　Добавить ключ
+          </button>
+        )}
       </section>
+    </>
+  );
+}
+
+function StarimgKeyRow({
+  account,
+  row,
+  enabled,
+  disabled,
+  open,
+  toggle,
+}: {
+  account: KeyEdit;
+  row?: Row;
+  enabled: boolean;
+  disabled: boolean;
+  open: (remove: boolean) => void;
+  toggle: (enabled: boolean) => void;
+}) {
+  const left = row?.windows[0] && remaining(row.windows[0]);
+  return (
+    <>
+      <div className="pl-key" data-off={!enabled || !account.enabled}>
+        <button
+          type="button"
+          className="pl-name"
+          disabled={disabled}
+          onClick={() => open(false)}
+          aria-label={"Изменить · " + account.name}
+          title="Изменить название, цвет или ключ доступа"
+        >
+          <span className="pl-star" style={{ color: account.color }}>
+            ✦
+          </span>
+          <span>
+            <strong>{account.name}</strong>
+            <small>••••••••</small>
+          </span>
+        </button>
+        <Balance value={left} />
+        <Switch
+          disabled={!enabled || disabled}
+          checked={account.enabled}
+          label={"Показывать · " + account.name}
+          change={toggle}
+        />
+        <button
+          className="pl-remove"
+          type="button"
+          aria-label={"Удалить · " + account.name}
+          disabled={disabled}
+          onClick={() => open(true)}
+        >
+          ×
+        </button>
+      </div>
+      {row && row.status !== "ok" && (
+        <small className="pl-key-warning" title={statusText[row.status]}>
+          ⚠ {left != null ? "Данные устарели" : statusText[row.status]}
+        </small>
+      )}
     </>
   );
 }
