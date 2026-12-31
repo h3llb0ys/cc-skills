@@ -1,5 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { starimgSession } from "./starimg";
 import { readCursorUsage } from "./cursor";
 import { antigravityProviderId, readAntigravityUsage } from "./antigravity";
 import { optionsSchema, rowSchema, snapshotSchema, type Snapshot } from "./model";
@@ -18,6 +19,17 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
   const lifecycle = new AbortController();
   bb.onDispose(() => lifecycle.abort());
   let flight: Promise<Snapshot> | undefined;
+  const settings = bb.settings.define({
+    starimgAccessKey: { type: "string", label: "Starimg — ключ доступа", secret: true },
+  });
+  const getKey = async () => (await settings.get()).starimgAccessKey;
+  let readStarimg = starimgSession(getKey);
+  settings.onChange(() => {
+    readStarimg = starimgSession(getKey);
+    cache.rows = cache.rows.filter(row => row.id !== "starimg");
+    lastAttempt = null;
+    bb.realtime.publish("options-changed", {});
+  });
   const options = async () => {
     const raw = await bb.storage.kv.get("options");
     const parsed = optionsSchema.safeParse(raw ?? {});
@@ -30,24 +42,16 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     const config = await options();
     if (flight) return flight;
     const now = Date.now();
-    const hasExpiredWindow = cache.rows.some((row) =>
-      row.windows.some((window) => {
-        const reset = Date.parse(window.resetsAt ?? "");
-        return Number.isFinite(reset) && reset <= now;
-      }),
+    const expired = cache.rows.flatMap(row =>
+      row.windows.map(w => Date.parse(w.resetsAt ?? "")).filter(reset => reset <= now),
     );
     const retryMs =
       cache.error ||
       cache.rows.some((row) => row.status === "error") ||
-      hasExpiredWindow
+      expired.length > 0
         ? Math.min(config.refreshSeconds * 1000, 60_000)
         : config.refreshSeconds * 1000;
-    const resetDue = cache.rows.some((row) =>
-      row.windows.some((window) => {
-        const reset = Date.parse(window.resetsAt ?? "");
-        return Number.isFinite(reset) && reset <= now && reset > (lastAttempt ?? 0);
-      }),
-    );
+    const resetDue = expired.some(reset => reset > (lastAttempt ?? 0));
     if (lastAttempt !== null && now - lastAttempt < retryMs && !resetDue)
       return cache;
     lastAttempt = now;
@@ -71,13 +75,16 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
           (grok < 0 || rows[grok].status === "not_installed") &&
           !Object.hasOwn(usage, "acp-cursor") &&
           config.providers["acp-grok"]?.enabled !== false;
-        const [cursor, gemini] = await Promise.all([
+        const session = readStarimg;
+        const [balance, cursor, gemini] = await Promise.all([
+          config.providers.starimg?.enabled === false ? null : session(signal),
           needsCursor ? readCursor(signal) : null,
           Object.hasOwn(usage, antigravityProviderId)
             ? null : readAntigravityUsage(bb.sdk.providers, signal),
         ]);
         if (cursor) rows[grok < 0 ? rows.length : grok] = cursor;
         if (gemini) rows.push(gemini);
+        if (balance && session === readStarimg) rows.push(balance);
         cache = {
           rows: rows.map((row) => {
             if (row.status !== "error") return row;
@@ -112,8 +119,9 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
     save: async (input) => {
       const previous = await options();
       await bb.storage.kv.set("options", input);
-      if (previous.providers["acp-grok"]?.enabled === false &&
-          input.providers["acp-grok"]?.enabled !== false) lastAttempt = null;
+      if (["acp-grok", "starimg"].some(id =>
+        previous.providers[id]?.enabled !== input.providers[id]?.enabled
+      )) lastAttempt = null;
       bb.realtime.publish("options-changed", {});
       return null;
     },

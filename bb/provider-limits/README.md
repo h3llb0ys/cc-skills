@@ -31,3 +31,9 @@ npm run build
 bb plugin rpc call provider-limits snapshot --json
 bb plugin rpc call provider-limits options --json
 ```
+
+### Starimg
+
+В Settings → Installed plugins → Provider Limits укажите «Starimg — ключ доступа» из кабинета ai.starimg.ru. API-ключ OpenCode для входа в кабинет не подходит. Ключ доступа даёт полный доступ к кабинету. BB хранит его в секретной настройке на сервере, сессия живёт в памяти плагина.
+
+Отдельная звезда показывает остаток пакета. Наведите курсор для просмотра количества токенов. Без ключа и при отключённой строке Starimg запросы не выполняются. При смене ключа прежний баланс сбрасывается.

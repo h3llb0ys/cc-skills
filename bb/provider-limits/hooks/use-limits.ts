@@ -57,7 +57,7 @@ export function useLimits() {
       live = false;
       clearTimeout(timer);
     };
-  }, [rpc, connection]);
+  }, [rpc, connection, revision]);
   async function save(value: Options) {
     await rpc.call("save", value);
     setOptions(value);

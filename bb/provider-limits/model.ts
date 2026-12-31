@@ -16,6 +16,7 @@ export const optionsSchema = z.object({
 export type Options = z.infer<typeof optionsSchema>;
 export const windowSchema = z.object({
   label: z.string(),
+  tokens: z.object({ total: z.int().positive(), used: z.int().nonnegative() }).optional(),
   usedPercent: z.number().finite(),
   resetsAt: z.string().nullable(),
 });

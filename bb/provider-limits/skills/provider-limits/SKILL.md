@@ -14,3 +14,5 @@ For Antigravity CLI (`acp-antigravity-cli`), the plugin can read Gemini quota wi
 The UI displays refresh intervals in minutes; RPC storage remains in seconds. Defaults: 1800 seconds (30 minutes), iconSize 36 px.
 
 On macOS, when acp-grok is missing or not_installed and acp-cursor is absent, the enabled Grok row can show Cursor CLI quotas via Keychain and Cursor Dashboard. Cursor pooled spend is a shared budget.
+
+Starimg has its own row (starimg) independent of OpenCode. Configure the dashboard access key in the plugin's secret setting starimgAccessKey via BB settings. Never ask for it in chat. The OpenCode API key is different. The tokens window reports total and used counts without a scheduled reset.

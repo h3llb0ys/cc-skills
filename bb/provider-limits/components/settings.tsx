@@ -19,6 +19,7 @@ export function Settings() {
   const ids = [
     ...new Set([
       ...snapshot.rows.map((r) => r.id),
+      ...(draft.providers.starimg ? ["starimg"] : []),
       ...(draft.providers["acp-grok"] ? ["acp-grok"] : []),
       ...providers.filter((p) => p.available).map((p) => p.id),
     ]),
@@ -107,7 +108,7 @@ export function Settings() {
           return (
             <fieldset key={id}>
               <legend>
-                {providers.find((p) => p.id === id)?.displayName ?? id}
+                {id === "starimg" ? "Starimg" : providers.find((p) => p.id === id)?.displayName ?? id}
               </legend>
               <label>
                 <input

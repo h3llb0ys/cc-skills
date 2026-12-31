@@ -16,7 +16,8 @@ export function Ring({
 }) {
   const { providers } = experimental_useProviders();
   const provider = providers.find((p) => p.id === row.id);
-  const name = provider?.displayName ?? row.id;
+  const isStarimg = row.id === "starimg";
+  const name = isStarimg ? "Starimg" : provider?.displayName ?? row.id;
   const now = Date.now();
   const windows = selectedWindows(row, options).map((window) => ({
     ...window,
@@ -89,12 +90,13 @@ export function Ring({
               </g>
             );
           })}
+          {isStarimg && (
+            <path fill="currentColor" d="M24 14l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" />
+          )}
         </svg>
-        <ProviderIcon
-          providerKind="agent"
-          provider={provider ?? { id: row.id }}
-          className="pl-provider-icon"
-        />
+        {!isStarimg && (
+          <ProviderIcon providerKind="agent" provider={provider ?? { id: row.id }} className="pl-provider-icon" />
+        )}
         {(stale || row.status !== "ok") && (
           <span className="pl-warning">!</span>
         )}
@@ -126,10 +128,9 @@ export function Ring({
                     : `Осталось ${Math.round(w.value)}% · использовано ${Math.round(w.usedPercent)}%`}
                 </span>
                 <span className="pl-muted">
-                  Сброс:{" "}
-                  {w.resetsAt
-                    ? new Date(w.resetsAt).toLocaleString()
-                    : "время не предоставлено"}
+                  {w.tokens
+                    ? `${Math.max(0, w.tokens.total - w.tokens.used).toLocaleString("ru-RU")} из ${w.tokens.total.toLocaleString("ru-RU")} токенов`
+                    : `Сброс: ${w.resetsAt ? new Date(w.resetsAt).toLocaleString() : "время не предоставлено"}`}
                 </span>
               </div>
             ))}
