@@ -1,3 +1,4 @@
+import { SortableList } from "./sortable-list";
 import { useState } from "react";
 import { experimental_useProviders, experimental_ProviderIcon as ProviderIcon } from "@get-bb/plugin-sdk/app";
 import { intervalFor } from "../refresh";
@@ -76,18 +77,24 @@ export function Settings() {
       <fieldset className="pl-settings-fields" disabled={!loaded || busy}>
         <h3 className="pl-caption">Основные провайдеры</h3>
         <section className="pl-card pl-main" inert={!!editor && !!options.starimgKeys}>
-          {[...ids].map((id) => {
-            const provider = providers.find((p) => p.id === id);
-            return (
+          <SortableList
+            items={[...ids].map((id) => {
+              const provider = providers.find((p) => p.id === id);
+              return { id, provider, name: provider?.displayName ?? id };
+            })}
+            order={options.providerOrder}
+            disabled={!!editor}
+            save={(providerOrder) => edit({ providerOrder })}
+          >
+            {({ id, name, provider }) => (
               <ProviderRow
-                key={id}
-                name={provider?.displayName ?? id}
+                name={name}
                 icon={<ProviderIcon providerKind="agent" provider={provider ?? { id }} className="pl-logo" />}
                 row={snapshot.rows.find((r) => !r.account && r.id === id)}
                 controls={controls(id)}
               />
-            );
-          })}
+            )}
+          </SortableList>
           {!ids.size && <p className="pl-muted">{loaded ? "Нет доступных провайдеров" : "Загрузка…"}</p>}
         </section>
         {options.starimgKeys ? (
@@ -95,6 +102,8 @@ export function Settings() {
             edit={editor}
             setEdit={setEditor}
             keys={options.starimgKeys}
+            order={options.starimgOrder}
+            reorder={(starimgOrder) => edit({ starimgOrder })}
             revision={options.keyRevision}
             rows={snapshot.rows}
             controls={controls("starimg")}

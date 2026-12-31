@@ -1,3 +1,4 @@
+import { SortableList } from "./sortable-list";
 import { ColorPalette } from "../../shared-ui/color-palette";
 import { Balance, ProviderControls, type Controls } from "./provider-controls";
 import { Switch } from "./shared";
@@ -10,6 +11,8 @@ export function StarimgKeys({
   edit,
   setEdit,
   keys,
+  order,
+  reorder,
   rows,
   controls,
   change,
@@ -18,6 +21,8 @@ export function StarimgKeys({
   edit?: KeyEditor;
   setEdit: (v?: KeyEditor) => void;
   keys: KeyEdit[];
+  order?: string[];
+  reorder: (ids: string[]) => Promise<boolean>;
   rows: Row[];
   controls: Controls;
   revision?: string;
@@ -116,22 +121,24 @@ export function StarimgKeys({
           </div>
           <ProviderControls name="Starimg" {...controls} />
         </div>
-        {keys.map((key) => (
-          <div key={key.id} className="pl-entry">
-            {edit?.key.id === key.id ? (
-              editor
-            ) : (
-              <StarimgKeyRow
-                account={key}
-                row={rows.find((r) => r.account?.id === key.id)}
-                disabled={!!edit}
-                enabled={controls.current.enabled}
-                open={(remove) => setEdit({ key, remove, revision })}
-                toggle={(enabled) => change(keys.map((k) => (k.id === key.id ? { ...k, enabled } : k)))}
-              />
-            )}
-          </div>
-        ))}
+        <SortableList items={keys} order={order} disabled={!!edit} save={reorder}>
+          {(key) => (
+            <div className="pl-entry">
+              {edit?.key.id === key.id ? (
+                editor
+              ) : (
+                <StarimgKeyRow
+                  account={key}
+                  row={rows.find((r) => r.account?.id === key.id)}
+                  disabled={!!edit}
+                  enabled={controls.current.enabled}
+                  open={(remove) => setEdit({ key, remove, revision })}
+                  toggle={(enabled) => change(keys.map((k) => (k.id === key.id ? { ...k, enabled } : k)))}
+                />
+              )}
+            </div>
+          )}
+        </SortableList>
         {!existing && editor}
         {!edit && (
           <button className="pl-add" type="button" onClick={add}>

@@ -1,3 +1,4 @@
+import { ordered } from "../order";
 import { useState } from "react";
 import {
   experimental_useSidebarNavigation,
@@ -52,8 +53,8 @@ export function Rail() {
   const [overflow, setOverflow] = useState(false);
   const warning = error || snapshot.error;
   const rows = visibleRows(snapshot.rows, options);
-  const primary = rows.filter(row => !row.account);
-  const other = rows.filter(row => row.account);
+  const primary = ordered(rows.filter(row => !row.account), options.providerOrder);
+  const other = ordered(rows.filter(row => row.account), options.starimgOrder);
   const ring = (row: typeof rows[number]) => (
     <Ring key={row.id} row={row} options={options} updatedAt={snapshot.updatedAt} error={warning} />
   );

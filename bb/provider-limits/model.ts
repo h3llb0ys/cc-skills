@@ -9,6 +9,8 @@ export const keyEditSchema = keySchema.extend({ accessCode: z.string().max(512).
 export type KeyEdit = z.infer<typeof keyEditSchema>;
 const interval = z.number().int().min(30).max(86400);
 export const optionsSchema = z.object({
+  providerOrder: z.array(z.string().min(1).max(200)).optional(),
+  starimgOrder: z.array(keySchema.shape.id).optional(),
   refreshSeconds: interval.default(1800),
   iconSize: z.number().int().min(28).max(44).default(36),
   onlyAuthenticated: z.boolean().default(true),

@@ -226,7 +226,11 @@ export function registerLimits(bb: BbPluginApi, readCursor: typeof readCursorUsa
         const value = keyEdits ? await store.get() : undefined;
         if ((keyEdits || expected !== undefined) && expected !== revision)
           throw new Error("Настройки изменились в другом окне");
-        if (keyEdits) await store.set(updateKeys(value, keyEdits));
+        if (keyEdits) {
+          const retained = new Set(keyEdits.map(key => key.id));
+          if (input.starimgOrder) input.starimgOrder = input.starimgOrder.filter(id => retained.has(id));
+          await store.set(updateKeys(value, keyEdits));
+        }
         await bb.storage.kv.set("options", input);
         revision = randomUUID();
         for (const id of Object.keys(previous.providers)) {
