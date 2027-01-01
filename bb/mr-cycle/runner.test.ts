@@ -1117,7 +1117,9 @@ it.each(["HTTP 409: Other conflict", "lost acknowledgement"])("never retries unc
   const h = harness();
   h.send.mockRejectedValueOnce(new Error(message));
   const r = await h.start();
-  expect(r).toMatchObject({ paused: true, error: message, pending: { actor: author } });
+  expect(card(r)).toMatchObject({ paused: true, error: message, pending: { actor: author, sendFailed: true } });
+  await expect(h.engine.command({ id: r.id, action: "retry", value: "checked", expected: r.updated - 1 }))
+    .rejects.toThrow("изменилось");
   await h.engine.retryWaiting();
   await h.idle(author);
   expect(h.send).toHaveBeenCalledOnce();
@@ -1129,7 +1131,7 @@ it("inspects after two minutes, keeps the wait across reload and never double-se
   try {
     h.working.add(author);
     const r = await h.start();
-    expect(r.wait).toMatchObject({ since: 10000, reason: "Автор · тред занят" });
+    expect(r.wait).toMatchObject({ since: 10000, reason: "Автор работает", queued: false });
     h.reload();
     clock.mockReturnValue(129999);
     await h.engine.retryWaiting();
@@ -1144,6 +1146,7 @@ it("inspects after two minutes, keeps the wait across reload and never double-se
     const waiting = await h.state();
     expect(waiting.wait?.since).toBe(10000);
     expect(waiting.wait?.reason).toContain("other");
+    expect(waiting.wait?.queued).toBe(true);
     const cmd = { id: r.id, action: "recheck", expected: waiting.updated } as const;
     h.queued.clear();
     const sent = await h.engine.command(cmd);

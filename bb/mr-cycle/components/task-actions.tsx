@@ -203,7 +203,8 @@ export function TaskMenu({ run, disabled, act }: Actions & { run: Card }) {
         e.preventDefault();
         e.stopPropagation();
         const step = new FormData(e.currentTarget).get("step") as Step | null;
-        void act(step ? { action, value, step } : { action, value });
+        if (action === "retry") void act({ action, value, expected: run.updated });
+        else void act(step ? { action, value, step } : { action, value });
       }}
     >
       <select

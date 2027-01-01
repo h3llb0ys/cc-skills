@@ -301,6 +301,7 @@ export const runSchema = z.object({
       report: reportSchema.optional(),
       answered: z.string().optional(),
       missingReport: z.boolean().optional(),
+      sendFailed: z.literal(true).optional(),
     })
     .optional(),
   history: z.array(
@@ -336,7 +337,7 @@ export const runSchema = z.object({
   links: z.array(z.string()),
   resumed: z.boolean(),
   waitingForThread: z.literal(true).optional(),
-  wait: z.object({ since: z.number(), reason: z.string() }).optional(),
+  wait: z.object({ since: z.number(), reason: z.string(), queued: z.boolean().optional() }).optional(),
   nextRole: role.optional(),
 });
 export type Run = z.infer<typeof runSchema>;
@@ -409,6 +410,7 @@ export const cardSchema = runSchema
         startedAt: z.number().optional(),
         submitted: z.boolean(),
         missingReport: z.boolean().optional(),
+        sendFailed: z.literal(true).optional(),
       })
       .optional(),
     repeatable: z.array(stepSchema),
@@ -466,6 +468,7 @@ export function card(r: Run): Card {
         startedAt: r.pending.startedAt,
         submitted: !!r.pending.report,
         missingReport: r.pending.missingReport,
+        sendFailed: r.pending.sendFailed,
       },
       repeatable: repeatable(r),
       lastSummary: pendingDecision(r) || nextStops(r).length ? r.history.at(-1)?.report.summary : undefined,

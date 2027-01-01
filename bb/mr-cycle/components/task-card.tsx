@@ -52,19 +52,12 @@ function useClock(live: boolean) {
   return now;
 }
 
-function ThreadWait({ run, busy, retry }: { run: Card; busy: boolean; retry: () => void }) {
-  const now = useClock(true);
-  const elapsed = now - (run.wait?.since ?? run.updated);
-  const overdue = elapsed >= 300_000;
+function ThreadWait({ run }: { run: Card }) {
+  const elapsed = useClock(true) - (run.wait?.since ?? run.updated);
   return (
-    <div className={overdue ? "pc-wait pc-error" : "pc-wait pc-sub"}>
+    <div className={run.wait?.queued ? "pc-wait pc-error" : "pc-wait pc-sub"}>
       <span role="status">{run.wait?.reason ?? "Ожидает освобождения треда"}</span>
-      <span>{duration(elapsed)}</span>
-      {overdue && (
-        <Button disabled={busy} onClick={retry} title="Проверить тред и очередь ещё раз">
-          {busy ? "Проверяю…" : "Повторить"}
-        </Button>
-      )}
+      <span title="Время ожидания этапа">{duration(elapsed)}</span>
     </div>
   );
 }
@@ -128,12 +121,14 @@ export function TaskCard({
     submit: act,
   } = useRunCommand(r, (input) => {
     if (input.action === "answer" && r.issue) drafts?.delete(r.id + "#" + r.issue.question);
-    if (input.action !== "recheck") setView(expanded ? "detail" : "");
+    setView(expanded ? "detail" : "");
   });
   const done = !isActive(r);
   const busyThread = !done && !r.paused && r.waitingForThread;
+  const deliveryError = !!r.error && r.pending?.sendFailed && !r.pending.submitted;
   const signal = pipelineStatus(r);
-  const label = status(r, signal);
+  const label = deliveryError ? "Ошибка отправки" : status(r, signal);
+  const attention = r.paused || r.wait?.queued || signal.reason;
   const modeName = r.recipe?.name ?? (r.profile.mode === "cycle" ? "MR Cycle" : "Task Pipeline");
   const hint = !done && (r.paused || r.error) ? stepLabel(r, r.step) : r.request.goal;
   const waiting = !!pendingDecision(r);
@@ -174,7 +169,7 @@ export function TaskCard({
             >
               <i
                 className="pc-dot"
-                data-state={done ? "done" : r.paused || busyThread || signal.reason ? "attention" : "active"}
+                data-state={done ? "done" : deliveryError ? "failed" : attention ? "attention" : "active"}
               />
               <strong>{r.request.key}</strong>
               {(!path || label !== stepLabel(r, r.step)) && <span className="pc-label">{label}</span>}
@@ -195,7 +190,7 @@ export function TaskCard({
                 <Icon name="ArrowRight" />
               </Button>
             )}
-            {assist && (
+            {assist && !deliveryError && (
               <Button className="pc-warn" onClick={() => toggle("help")}>
                 {r.assistance === "uncertain" ? "Сверить тред" : r.assistance ? "Отправлено" : "Разобраться"}
               </Button>
@@ -236,8 +231,12 @@ export function TaskCard({
           </Button>
         )}
       </div>
-      {busyThread && (
-        <ThreadWait run={r} busy={busy} retry={() => void act({ action: "recheck", expected: r.updated })} />
+      {busyThread && <ThreadWait run={r} />}
+      {deliveryError && view !== "menu" && (
+        <div className="pc-wait pc-delivery">
+          <span>Сверьте историю треда перед повтором</span>
+          <Button disabled={busy} onClick={() => toggle("menu")}>Повторить</Button>
+        </div>
       )}
       {(error || ((!assist || view) && (r.error || r.warning))) && (
         <div role="status" className="pc-error">
@@ -356,7 +355,7 @@ export function TaskCard({
           {view === "menu" && menuPause && pauseButton}
           {view === "menu" && !r.stopped && (
             <TaskMenu
-              key={[r.step, r.kind, r.round, !!r.pending, !!r.pending?.submitted].join("-")}
+              key={[r.step, r.kind, r.round, !!r.pending, r.pending?.startedAt, !!r.pending?.submitted].join("-")}
               run={r}
               act={act}
               disabled={busy}

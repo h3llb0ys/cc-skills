@@ -261,7 +261,10 @@
   padding: 0 12px 7px;
   font-variant-numeric: tabular-nums;
 }
-.pc-wait button {
+.pc-dot[data-state="failed"], .pc-delivery {
+  color: var(--destructive-text, #d65c50);
+}
+.pc-delivery button {
   margin-left: auto;
   text-decoration: underline;
 }

@@ -125,19 +125,33 @@ it("shows thread contention without asking the user to intervene", () => {
   expect(screen.queryByText("Ожидает освобождения треда")).toBeNull();
 });
 
-it("offers a guarded recheck only after five minutes of waiting", async () => {
+it.each([false, true])("shows the actual wait state without a time-based retry (queued=%s)", queued => {
   const data = run();
   data.waitingForThread = true;
-  data.wait = { since: Date.now() - 290000, reason: "Автор · тред занят" };
+  data.wait = { since: Date.now() - 360000, reason: queued ? "В очереди сообщение" : "Автор работает", queued };
   const view = render(<TaskCard run={card(data)} />);
   expect(screen.getByText(data.wait.reason)).toBeTruthy();
+  expect(view.container.querySelector(".pc-dot")?.getAttribute("data-state")).toBe(queued ? "attention" : "active");
   expect(screen.queryByText("Повторить")).toBeNull();
-  data.wait.since -= 11000;
-  view.rerender(<TaskCard run={card(data)} />);
+});
+
+it("asks to verify delivery before retrying and removes retry after a receipt", async () => {
+  const data = run();
+  data.paused = true;
+  data.error = "lost acknowledgement";
+  data.pending = { actor: "thr_a", token: "secret", sendFailed: true };
+  const task = card(data);
+  const view = render(<TaskCard run={task} />);
+  expect(screen.getByText("Ошибка отправки")).toBeTruthy();
   fireEvent.click(screen.getByText("Повторить"));
+  expect(call).not.toHaveBeenCalledWith("change", expect.anything());
+  fireEvent.change(screen.getByPlaceholderText("Что проверено перед повтором?"), { target: { value: "Сверил" } });
+  fireEvent.click(screen.getByText("Подтвердить действие"));
   await waitFor(() => expect(call).toHaveBeenCalledWith("change", {
-    id: data.id, action: "recheck", expected: data.updated,
+    id: task.id, action: "retry", value: "Сверил", expected: task.updated,
   }));
+  view.rerender(<TaskCard run={{ ...task, pending: { ...task.pending!, submitted: true } }} />);
+  expect(screen.queryByText("Повторить")).toBeNull();
 });
 
 it("shows the nested path and global progress in the compact and expanded card", () => {

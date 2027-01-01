@@ -171,10 +171,10 @@ export function runner(bb: BbPluginApi) {
     delete r.wait;
   }
 
-  async function waitForThread(r: Run, reason: string) {
-    if (r.waitingForThread && r.wait?.reason === reason) return;
+  async function waitForThread(r: Run, reason: string, queued = false) {
+    if (r.waitingForThread && r.wait?.reason === reason && r.wait.queued === queued) return;
     const since = r.wait?.since ?? (r.waitingForThread ? r.updated : Date.now());
-    r.wait = { since, reason };
+    r.wait = { since, reason, queued };
     r.waitingForThread = true;
     await persist(r);
   }
@@ -203,7 +203,7 @@ export function runner(bb: BbPluginApi) {
     if (review && !target && r.request.reviewerThread !== "new") {
       // Do not create a second shared reviewer while its first spawn is unconfirmed.
       if (active().some((x) => x.project === r.project && missingParticipant(x) === "reviewer"))
-        return waitForThread(r, "BB ещё не подтвердил создание треда ревьюера");
+        return waitForThread(r, "BB ещё не подтвердил создание треда ревьюера", true);
       const saved = await kv.get<string>(key);
       if (saved && !nonReviewer(saved)) {
         const t = await lookup(saved);
@@ -215,7 +215,7 @@ export function runner(bb: BbPluginApi) {
       const name = { author: "Автор", reviewer: "Ревьюер", coordinator: "Координатор" }[role];
       // BB can be idle before an earlier assignment has a receipt.
       const owner = active().find(x => x.pending?.actor === target.id);
-      if (owner) return waitForThread(r, name + " занят задачей " + owner.request.key);
+      if (owner) return waitForThread(r, name + " занят задачей " + owner.request.key, true);
       if (target.status === "error" && !r.resumed)
         throw Error("Ошибка треда. Проверьте состояние и повторите этап.");
       const occupied = target.status !== "idle" && target.status !== "error";
@@ -223,9 +223,10 @@ export function runner(bb: BbPluginApi) {
       const prolonged = r.wait && Date.now() - r.wait.since >= 120_000;
       if (manual || prolonged || (!occupied && (r.waitingForThread || target.queuedMessageCount))) {
         const blocker = await queueBlocker(target.id, target.queuedMessageCount ?? 0);
-        if (blocker) return waitForThread(r, name + " · " + blocker);
+        if (blocker) return waitForThread(r, name + " · " + blocker, true);
       }
-      if (occupied) return waitForThread(r, name + " · тред занят");
+      if (occupied)
+        return waitForThread(r, target.status === "active" ? name + " работает" : name + " · ожидание треда");
       if (config.providerId && target.providerId !== config.providerId)
         throw Error("У треда другой провайдер. Выберите совместимый тред.");
       if (review) {
@@ -273,7 +274,10 @@ export function runner(bb: BbPluginApi) {
           ...(message ? [{ type: "text" as const, mentions: [], text: message }] : []),
           { type: "text", visibility: "agent-only", mentions: [], text },
         ],
-      }).catch(onBusyThread);
+      }).catch(error => {
+        r.pending!.sendFailed = true;
+        return onBusyThread(error);
+      });
       if (sent !== busy) return;
       r.pending = undefined;
       r.nextRole = nextRole;
@@ -311,7 +315,7 @@ export function runner(bb: BbPluginApi) {
       if ((manual && manual !== r) || r.paused || r.pending || pendingDecision(r)) continue;
       try {
         const owner = r.kind === "review" && list.find(x => x.kind === "review" && x.pending && !x.error);
-        if (owner) await waitForThread(r, "Ревьюер занят задачей " + owner.request.key);
+        if (owner) await waitForThread(r, "Ревьюер занят задачей " + owner.request.key, true);
         else await dispatch(r, !!manual);
       } catch (error) {
         await interrupt(r, errorText(error));
@@ -725,6 +729,8 @@ export function runner(bb: BbPluginApi) {
       r.paused = true;
       r.pending = undefined;
     }
+    if (action === "retry" && input.expected !== undefined && input.expected !== r.updated)
+      throw Error("Состояние поручения изменилось. Сверьте тред перед повтором.");
     if (action === "resume" || action === "retry") await resume(r, input);
     if (action === "approve") await approve(r, input);
     if (action === "answer") {
