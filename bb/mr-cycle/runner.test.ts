@@ -860,11 +860,53 @@ it("rereads only the selected phases and honors strict and warning gates", async
   expect((await h.state()).warning).toBeUndefined();
 });
 
+it("settles a late final receipt once after a failed turn, reload and missed idle", async () => {
+  const h = harness();
+  const r = await h.engine.launch(launchSchema.parse({ key: "X", goal: "API", endAt: "0" }), author);
+  await h.engine.fail(author);
+  await h.idle(author);
+  expect((await h.state()).paused).toBe(true);
+  h.working.add(author);
+  await h.submit(r);
+  h.reload();
+  await h.engine.recover();
+  expect((await h.state()).step).toBe("0");
+  h.working.clear();
+  await Promise.all([h.engine.retryWaiting(), h.engine.idle(author)]);
+  const done = await h.state();
+  expect(done).toMatchObject({ step: "done", paused: false });
+  expect(done.error).toBeUndefined();
+  expect(done.history).toHaveLength(1);
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it("respects a coordinator pause while settling a late receipt", async () => {
+  const h = harness();
+  const r = await h.start();
+  await h.engine.command({ id: r.id, action: "pause" });
+  await h.engine.fail(author);
+  await h.submit(r);
+  await h.idle(author);
+  expect(await h.state()).toMatchObject({ step: "1", paused: true, heldBy: "coordinator" });
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it("keeps the blocker from a late report instead of the earlier turn error", async () => {
+  const h = harness();
+  const r = await h.start();
+  await h.engine.fail(author);
+  await h.submit(r, { outcome: "blocked", summary: "Missing input" });
+  await h.idle(author);
+  expect(await h.state()).toMatchObject({ step: "0", paused: true, error: "Missing input" });
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
 it("does not settle a reported turn that subsequently failed without reconciliation", async () => {
   const h = harness();
   const r = await h.start();
   await h.submit(r);
-  await h.engine.fail(author, "failed");
+  await h.engine.fail(author);
+  expect(await h.submit(r)).toBe("Отчёт уже принят.");
   await h.idle(author);
   expect((await h.state()).step).toBe("0");
   expect(h.send).toHaveBeenCalledOnce();

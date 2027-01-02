@@ -490,6 +490,11 @@ export function runner(bb: BbPluginApi) {
     }
     if (r.pending!.report) return "Отчёт уже принят.";
     r.warning = checkReport(r, result);
+    // Only a new validated receipt supersedes an earlier turn failure. Still wait for idle.
+    if (r.error === FAILED_TURN) {
+      r.error = undefined;
+      r.paused = !!r.heldBy;
+    }
     r.pending!.missingReport = undefined;
     r.pending!.report = result;
     await persist(r);
