@@ -211,16 +211,15 @@
 [data-sidebar-solo-thread-state="dimmed"]:hover { opacity: 0.82; }
 [data-sidebar-solo-thread-state="picked"] { background: color-mix(in srgb, var(--bb-solo-accent) 10%, transparent); border-radius: 6px; }
 
-/* Collapse non-selected thread rows to 0px so @tanstack/react-virtual re-measures cleanly */
+/* Hide filtered thread rows / windowed wrappers cleanly without leaving placeholder gaps */
 [data-sidebar-solo-hidden="true"] {
-  height: 0 !important;
-  min-height: 0 !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  overflow: hidden !important;
-  visibility: hidden !important;
-  pointer-events: none !important;
+  display: none !important;
+}
+
+div:has(> [data-sidebar-windowed-item][data-sidebar-solo-hidden="true"]):not(
+  :has(> [data-sidebar-windowed-item]:not([data-sidebar-solo-hidden="true"]))
+) {
+  display: none !important;
 }
 
 /* Context menu entry */

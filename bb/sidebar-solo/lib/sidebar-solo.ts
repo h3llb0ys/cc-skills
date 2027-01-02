@@ -24,6 +24,7 @@ const groupRootSelector = '[data-sidebar-section-id], [data-sidebar-project-id],
 const pinnedSelector = '[data-sidebar-visibility-group="pinned"]';
 const rowSelector = '[data-sidebar-rename-row]';
 const threadAnchorSelector = '[data-sidebar-thread-id]';
+const windowedItemSelector = '[data-sidebar-windowed-item]';
 
 const targetIcons: Record<PickState, string> = {
   all:
@@ -69,7 +70,6 @@ interface ThreadRowRef {
   id: string;
   row: HTMLElement;
   dotHost: HTMLElement;
-  hideTarget: HTMLElement;
 }
 
 type ActiveMenuTarget =
@@ -137,9 +137,21 @@ function collectVisibleThreads(sidebar: HTMLElement, index: SidebarThreadIndex):
     if (!index.groupOfThread.has(id)) continue;
     seen.add(id);
     const dotHost = anchor.parentElement && row.contains(anchor.parentElement) ? anchor.parentElement : row;
-    rows.push({ id, row, dotHost, hideTarget: row.closest<HTMLElement>('[data-index]') ?? row });
+    rows.push({ id, row, dotHost });
   }
   return rows;
+}
+
+function getWindowedItemRawThreadIds(item: HTMLElement): string[] {
+  const rawIds: string[] = [];
+  if (item.dataset.sidebarSelectionThreadIds) {
+    rawIds.push(...item.dataset.sidebarSelectionThreadIds.split(/\s+/));
+  }
+  for (const el of item.querySelectorAll<HTMLElement>('[data-sidebar-thread-id], [data-sidebar-selection-thread-ids]')) {
+    if (el.dataset.sidebarThreadId) rawIds.push(el.dataset.sidebarThreadId);
+    if (el.dataset.sidebarSelectionThreadIds) rawIds.push(...el.dataset.sidebarSelectionThreadIds.split(/\s+/));
+  }
+  return [...new Set(rawIds.filter(Boolean))];
 }
 
 function expandVisibleSoloThreads(soloThreads: readonly string[], index: SidebarThreadIndex): Set<string> {
@@ -590,18 +602,31 @@ export function mountSidebarSolo(doc: Document) {
     }
 
     const visibleSolo = filterBySolo ? expandVisibleSoloThreads(soloIds, threadIndex) : null;
-    const liveHidden = new Set<HTMLElement>();
+    const shouldHideThread = (id: string) =>
+      threadIndex.groupOfThread.has(id) &&
+      ((visibleSolo !== null && !visibleSolo.has(id)) || (filterByCompleted && completedThreadIds.has(id)));
 
-    for (const item of collectVisibleThreads(sidebar, threadIndex)) {
-      const hiddenBySolo = visibleSolo !== null && !visibleSolo.has(item.id);
-      const hiddenByCompleted = filterByCompleted && completedThreadIds.has(item.id);
-      if (hiddenBySolo || hiddenByCompleted) {
-        if (item.hideTarget.dataset.sidebarSoloHidden !== 'true') {
-          item.hideTarget.dataset.sidebarSoloHidden = 'true';
-        }
-        liveHidden.add(item.hideTarget);
-        hiddenTargets.add(item.hideTarget);
+    const liveHidden = new Set<HTMLElement>();
+    const markHidden = (target: HTMLElement) => {
+      if (target.dataset.sidebarSoloHidden !== 'true') target.dataset.sidebarSoloHidden = 'true';
+      liveHidden.add(target);
+      hiddenTargets.add(target);
+    };
+
+    // Hide entire windowed wrappers (mounted or unmounted placeholders) when every thread inside them is hidden.
+    for (const item of sidebar.querySelectorAll<HTMLElement>(windowedItemSelector)) {
+      if (item.closest(pinnedSelector) || item.parentElement?.closest('[data-sidebar-solo-hidden="true"]')) continue;
+      const ids = getWindowedItemRawThreadIds(item);
+      if (ids.length > 0 && ids.every(shouldHideThread)) {
+        markHidden(item);
       }
+    }
+
+    // Fallback for standalone thread rows not wrapped in their own hidden windowed item (e.g. mixed env groups or tests).
+    for (const item of collectVisibleThreads(sidebar, threadIndex)) {
+      if (!shouldHideThread(item.id)) continue;
+      if (item.row.closest('[data-sidebar-solo-hidden="true"]')) continue;
+      markHidden(item.row);
     }
 
     pruneAttrSet(hiddenTargets, 'data-sidebar-solo-hidden', liveHidden);
@@ -635,9 +660,7 @@ export function mountSidebarSolo(doc: Document) {
       const id = anchor.dataset.sidebarThreadId;
       if (!id) continue;
       const row = anchor.closest<HTMLElement>(rowSelector);
-      if (!row) continue;
-      const hideTarget = row.closest<HTMLElement>('[data-index]') ?? row;
-      if (hideTarget.dataset.sidebarSoloHidden === 'true') continue;
+      if (!row || row.closest('[data-sidebar-solo-hidden="true"]')) continue;
 
       const isActive = activeThreadIds.has(id);
       const isCurrent = currentThreadId !== null && id === currentThreadId;
@@ -934,6 +957,7 @@ export function mountSidebarSolo(doc: Document) {
       'data-sidebar-project-id',
       'data-sidebar-visibility-group',
       'data-sidebar-thread-id',
+      'data-sidebar-selection-thread-ids',
     ],
   });
 

@@ -308,3 +308,40 @@ test('hideCompleted button toggles mode and hides completed threads (with subthr
   assert.equal(doc.querySelector('[data-sidebar-solo-hide-completed-trigger]'), null);
   assert.equal(rowT1.getAttribute('data-sidebar-solo-hidden'), null);
 });
+
+test('hides mounted and unmounted windowed wrappers without hiding mixed parent/env wrappers', () => {
+  const dom = new JSDOM(`<!DOCTYPE html><body>
+    <div data-testid="app-sidebar-body">
+      <div data-testid="app-sidebar-top-reserve-row"><div data-testid="sidebar-header-slot"></div></div>
+      <div data-sidebar-visibility-group="section:s1" data-sidebar-section-id="s1" data-sidebar-rename-row="">
+        <div class="flex items-center"><button type="button" class="text-left"><span class="truncate">Fraudcore</span></button></div>
+        <div id="env-outer" data-sidebar-windowed-item="">
+          <div id="mounted-done" data-sidebar-windowed-item="">
+            <div data-sidebar-rename-row=""><a data-sidebar-thread-id="t1">Done mounted</a></div>
+          </div>
+          <div id="unmounted-done" data-sidebar-windowed-item="" data-sidebar-selection-thread-ids="t2" style="height: 30px"></div>
+          <div id="unmounted-live" data-sidebar-windowed-item="" data-sidebar-selection-thread-ids="t3" style="height: 30px"></div>
+        </div>
+      </div>
+    </div>
+  </body>`);
+  const doc = dom.window.document;
+  const controller = mountSidebarSolo(doc);
+
+  controller.update(
+    { ...inactiveState, hideCompleted: true },
+    sampleIndex,
+    false,
+    new Set(),
+    null,
+    new Set(['t1', 't2']),
+  );
+
+  assert.equal(doc.getElementById('env-outer')!.getAttribute('data-sidebar-solo-hidden'), null);
+  assert.equal(doc.getElementById('mounted-done')!.getAttribute('data-sidebar-solo-hidden'), 'true');
+  assert.equal(doc.getElementById('unmounted-done')!.getAttribute('data-sidebar-solo-hidden'), 'true');
+  assert.equal(doc.getElementById('unmounted-live')!.getAttribute('data-sidebar-solo-hidden'), null);
+
+  controller.dispose();
+  assert.equal(doc.getElementById('unmounted-done')!.getAttribute('data-sidebar-solo-hidden'), null);
+});
